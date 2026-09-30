@@ -3,6 +3,7 @@
 
 mod compact;
 mod file;
+#[allow(deprecated)]
 mod file_tests;
 pub(crate) mod memory;
 mod tripwires;
@@ -36,6 +37,7 @@ use crate::mem::memory_region::MemoryRegionFlags;
 use crate::mem::mgr::{BackingSource, GuestBacking, GuestPageTableBuffer, GuestPhysicalMemoryView};
 use crate::mem::shared_mem::ExclusiveSharedMemory;
 use crate::mem::virtq::VirtqSnapshot;
+#[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::uninitialized::GuestBinary;
 
@@ -567,6 +569,7 @@ fn map_specials(pt_buf: &GuestPageTableBuffer, scratch_size: usize) {
 
 impl Snapshot {
     /// Create a snapshot from a guest binary with the configuration in `cfg`.
+    #[allow(deprecated)]
     pub(crate) fn from_binary(mut bin: GuestBinary, cfg: SandboxConfiguration) -> Result<Self> {
         bin.canonicalize()?;
 
@@ -1211,6 +1214,7 @@ impl Snapshot {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::sync::Arc;
 
