@@ -10,7 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 * `SandboxBuilder` exposes sandbox configuration defaults.
-  `SandboxConfiguration` and `UninitializedSandbox` are deprecated.
+  `SandboxConfiguration`, `UninitializedSandbox` and
+  `MultiUseSandbox::from_snapshot` are deprecated.
 
 ## [v0.20.0] - 2026-12-09
 
