@@ -568,35 +568,22 @@ fn map_specials(pt_buf: &GuestPageTableBuffer, scratch_size: usize) {
 }
 
 impl Snapshot {
-    /// Create a snapshot from a guest binary with the configuration in `cfg`.
+    /// Lay out guest memory and build page tables without allocating the snapshot image.
+    ///
+    /// [`Self::from_binary`] fills the image. [`Self::mem_size_for_binary`] only needs its size.
     #[allow(deprecated)]
-    pub(crate) fn from_binary(mut bin: GuestBinary, cfg: SandboxConfiguration) -> Result<Self> {
-        bin.canonicalize()?;
-
-        let exe_info = match bin {
-            GuestBinary::FilePath(bin_path) => ExeInfo::from_file(&bin_path)?,
-            GuestBinary::Buffer(buffer) => ExeInfo::from_buf(buffer)?,
-        };
-
-        // Check guest/host version compatibility.
-        let host_version = env!("CARGO_PKG_VERSION");
-        if let Some(v) = exe_info.guest_bin_version()
-            && v != host_version
-        {
-            return Err(crate::HyperlightError::GuestBinVersionMismatch {
-                guest_bin_version: v.to_string(),
-                host_version: host_version.to_string(),
-            });
-        }
-
+    fn layout_and_page_tables(
+        exe_info: &ExeInfo,
+        cfg: SandboxConfiguration,
+    ) -> Result<(crate::mem::layout::SandboxMemoryLayout, Box<[u8]>)> {
         let mut layout = crate::mem::layout::SandboxMemoryLayout::new(cfg, exe_info.loaded_size())?;
 
         let load_addr = layout.get_guest_code_gpa() as u64;
-        let base_va = exe_info.base_va();
-        let entrypoint_va: u64 = exe_info.entrypoint().into();
-        let is_pie = exe_info.is_pie();
-
-        let code_gva = if is_pie { load_addr } else { base_va };
+        let code_gva = if exe_info.is_pie() {
+            load_addr
+        } else {
+            exe_info.base_va()
+        };
         layout.set_code_gva(code_gva)?;
         let regions = layout.get_memory_regions()?;
 
@@ -635,6 +622,52 @@ impl Snapshot {
 
         let pt_bytes = pt_buf.into_bytes();
         layout.ensure_page_tables_fit(pt_bytes.len())?;
+
+        Ok((layout, pt_bytes))
+    }
+
+    /// The guest physical span of the binary's primary shared memory region.
+    #[allow(deprecated)]
+    pub(crate) fn mem_size_for_binary(
+        bin: &GuestBinary,
+        cfg: SandboxConfiguration,
+    ) -> Result<usize> {
+        let exe_info = match bin {
+            GuestBinary::FilePath(bin_path) => ExeInfo::from_file(bin_path)?,
+            GuestBinary::Buffer(buffer) => ExeInfo::from_buf(buffer.as_slice())?,
+        };
+
+        let (layout, _) = Self::layout_and_page_tables(&exe_info, cfg)?;
+
+        layout.get_memory_size()
+    }
+
+    /// Create a snapshot from a guest binary with the configuration in `cfg`.
+    #[allow(deprecated)]
+    pub(crate) fn from_binary(mut bin: GuestBinary, cfg: SandboxConfiguration) -> Result<Self> {
+        bin.canonicalize()?;
+
+        let exe_info = match bin {
+            GuestBinary::FilePath(bin_path) => ExeInfo::from_file(&bin_path)?,
+            GuestBinary::Buffer(buffer) => ExeInfo::from_buf(buffer)?,
+        };
+
+        // Check guest/host version compatibility.
+        let host_version = env!("CARGO_PKG_VERSION");
+        if let Some(v) = exe_info.guest_bin_version()
+            && v != host_version
+        {
+            return Err(crate::HyperlightError::GuestBinVersionMismatch {
+                guest_bin_version: v.to_string(),
+                host_version: host_version.to_string(),
+            });
+        }
+
+        let (layout, pt_bytes) = Self::layout_and_page_tables(&exe_info, cfg)?;
+
+        let base_va = exe_info.base_va();
+        let entrypoint_va: u64 = exe_info.entrypoint().into();
+
 
         let exn_stack_top_gva = hyperlight_common::layout::SCRATCH_TOP_GVA as u64
             - hyperlight_common::layout::SCRATCH_TOP_EXN_STACK_OFFSET

@@ -222,27 +222,14 @@ impl SandboxBuilder {
     /// The region starts at `0x4000`. Guest addresses passed to
     /// [`Self::mapped_file_cow`] must lie outside it.
     ///
-    /// The size depends on the guest binary and on the memory settings, so
-    /// this lays out guest memory to compute it and discards the result. Call
-    /// it once, after the memory settings are final.
+    /// The size depends on the guest binary, so
+    /// this loads the guest binary and lays out guest memory to compute it.
+    /// Call it once, after the memory settings are final.
     pub fn shared_mem_size(&self) -> Result<usize> {
-        use crate::mem::shared_mem::SharedMemory;
-
         match &self.source {
-            Source::Snapshot(snapshot) => Ok(snapshot.memory().mem_size()),
+            Source::Snapshot(snapshot) => Ok(snapshot.snapshot_memory().gpa_span_len()),
             Source::GuestBinary(guest_binary) => {
-                let guest_binary = match guest_binary {
-                    GuestBinary::FilePath(path) => GuestBinary::FilePath(path.clone()),
-                    GuestBinary::Buffer(buffer) => GuestBinary::Buffer(buffer.clone()),
-                };
-                let env = GuestEnvironment {
-                    guest_binary,
-                    init_data: self.init_data.as_ref().map(|(data, flags)| GuestBlob {
-                        data,
-                        permissions: *flags,
-                    }),
-                };
-                Ok(Snapshot::from_env(env, self.cfg)?.memory().mem_size())
+                Snapshot::mem_size_for_binary(guest_binary, self.cfg)
             }
         }
     }
@@ -520,7 +507,6 @@ mod tests {
             Duration::from_micros(500)
         );
         assert_eq!(SandboxBuilder::INTERRUPT_VCPU_SIGRTMIN_OFFSET, 0);
-        assert_eq!(SandboxBuilder::DEFAULT_HEAP_SIZE, 131_072);
         assert_eq!(SandboxBuilder::DEFAULT_SCRATCH_SIZE, 0x58000);
         assert_eq!(SandboxBuilder::DEFAULT_G2H_QUEUE_SIZE, 64);
         assert_eq!(SandboxBuilder::DEFAULT_H2G_QUEUE_SIZE, 32);
@@ -537,11 +523,11 @@ mod tests {
     fn shared_mem_size_matches_the_built_sandbox() {
         let path = simple_guest_as_string().unwrap();
 
-        let builder = SandboxBuilder::from_file(&path).heap_size(256 * 1024);
+        let builder = SandboxBuilder::from_file(&path).scratch_size(1024 * 1024);
         let reported = builder.shared_mem_size().unwrap();
 
         let mut cfg = crate::sandbox::SandboxConfiguration::default();
-        cfg.set_heap_size(256 * 1024);
+        cfg.set_scratch_size(1024 * 1024);
         let uninit =
             crate::UninitializedSandbox::new(crate::GuestBinary::FilePath(path.into()), Some(cfg))
                 .unwrap();
@@ -550,16 +536,29 @@ mod tests {
     }
 
     #[test]
-    fn shared_mem_size_tracks_memory_settings() {
+    fn shared_mem_size_handles_multi_gigabyte_layouts() {
+        let path = simple_guest_as_string().unwrap();
+        let expected = SandboxBuilder::from_file(&path).shared_mem_size().unwrap();
+
+        let size = SandboxBuilder::from_file(&path)
+            .scratch_size(4 * 1024 * 1024 * 1024)
+            .shared_mem_size()
+            .unwrap();
+
+        assert_eq!(size, expected);
+    }
+
+    #[test]
+    fn shared_mem_size_is_independent_of_scratch_size() {
         let path = simple_guest_as_string().unwrap();
 
         let small = SandboxBuilder::from_file(&path).shared_mem_size().unwrap();
         let large = SandboxBuilder::from_file(&path)
-            .heap_size(8 * 1024 * 1024)
+            .scratch_size(8 * 1024 * 1024)
             .shared_mem_size()
             .unwrap();
 
-        assert!(large > small);
+        assert_eq!(large, small);
     }
 
     #[test]
