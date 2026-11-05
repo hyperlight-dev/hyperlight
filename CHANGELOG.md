@@ -4,6 +4,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Prerelease] - Unreleased
 
+### Added
+* Cross-boundary byte streams require the `streams` Cargo feature on `hyperlight-host` and `hyperlight-guest-bin`. It is off by default. Poisoning the sandbox wakes stream waiters, closes host writes, and aborts unfinished reads after their buffered bytes.
+* Add `hyperlight_guest::stream::produce`, which returns a stream reader and fills the stream in a guest task. The task lends the writer to an async closure. `Ok` closes the stream, `Err` aborts it, and closing the reader drops the closure's future. A guest function call polls ready tasks after the function returns. `hyperlight_guest::stream` re-exports the stream endpoints.
+* Add `Sandbox::block_on`, which runs a future on the calling thread and drives stream traffic and ready guest tasks until it completes. The future returns `Result<T, E>`, and sandbox failures convert into `E`. `InterruptHandle::kill()` ends the drive, and poisons the sandbox only when it interrupts the guest. `hyperlight_host::stream` re-exports the stream endpoints.
+* Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
+* Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
+
+### Changed
+* **Breaking:** Function calls, results and their values are not `Clone`, since a value can hold a stream reader. `SupportedParameterType`, `SupportedReturnType` and `ParameterTuple` do not require `Clone`. `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue` have `StreamReader` variants.
+* **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
+* `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
+* A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
+
 ## [v0.20.0] - 2026-12-09
 
 ### Added
