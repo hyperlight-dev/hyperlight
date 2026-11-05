@@ -70,6 +70,10 @@ ABI 14 requires config v8. A call lists its return types in order, and a
 result lists its values. Rebuild guests and regenerate earlier snapshots. The
 memory-layer encoding is unchanged.
 
+ABI 15 limits x86-64 MSHV and WHP guests to the CPU features in
+`partition_features.rs`. Regenerate earlier snapshots that can hold MSRs
+outside this policy.
+
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
 
