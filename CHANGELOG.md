@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `Sandbox::block_on`, which runs a future on the calling thread and drives stream traffic and ready guest tasks until it completes. The future returns `Result<T, E>`, and sandbox failures convert into `E`. `InterruptHandle::kill()` ends the drive, and poisons the sandbox only when it interrupts the guest. `hyperlight_host::stream` re-exports the stream endpoints.
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
+* Windows ARM64 WHP guest debugging supports software and hardware breakpoints, register and memory access, and hardware single-step.
 
 ### Changed
 * Sandboxes configured for debugging cannot create snapshots on x86_64 or ARM64, including after debugger detach.
@@ -87,6 +88,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Fix C# component bindings keeping an entry for every resource handle passed to or from the guest.
 * GDB memory reads and writes translate each guest page on hosts with larger pages.
 * GDB snapshot recovery handles cancellation and crash detach. Restore rejects installed software breakpoints in ready sandboxes on x86_64 and ARM64.
+* WHP ARM64 cache synchronization code is read-only to guests.
 
 ### Removed
 * **Breaking:** `SandboxBuilder::init_data`, `GuestEnvironment`, `GuestBlob`,
