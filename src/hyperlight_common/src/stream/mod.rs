@@ -30,6 +30,9 @@ pub use record::{BatchEncoder, Record, StatusFlags};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+// The pipe is used by future directly
+pub(crate) use self::pipe::Pipe;
+
 // Each session sets its window size. The other limits are fixed.
 
 /// Streams per side with a reader on the peer.
