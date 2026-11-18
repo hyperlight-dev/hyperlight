@@ -89,8 +89,8 @@ mod tests {
     use super::*;
     use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
     use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, ReturnValue};
-    use crate::func::{ParameterTuple, ReturnType};
-    use crate::future;
+    use crate::func::{ParameterTuple, ReturnType, check_return_type};
+    use crate::future::{self, FutureReader};
     use crate::stream::{self, DEFAULT_WINDOW};
     use crate::transport::PendingMessage;
     use crate::virtq::Segments;
@@ -129,6 +129,23 @@ mod tests {
 
         let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
         assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn rejects_a_reader_tuple_result() {
+        let err = check_return_type::<(u32, StreamReader<u8>)>().unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn rejects_a_future_tuple_result() {
+        let err = check_return_type::<(FutureReader<()>, u32)>().unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn accepts_a_scalar_tuple_result() {
+        assert!(check_return_type::<(u32, bool)>().is_ok());
     }
 
     #[test]

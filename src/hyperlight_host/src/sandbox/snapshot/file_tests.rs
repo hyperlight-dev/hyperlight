@@ -558,16 +558,16 @@ fn layered_writer_preserves_blobs_and_transport_geometry() {
     let layers = manifest["layers"].as_array().unwrap();
     assert_eq!(
         manifest["config"]["mediaType"],
-        "application/vnd.hyperlight.snapshot.config.v7+json"
+        "application/vnd.hyperlight.snapshot.config.v8+json"
     );
     // `artifactType` mirrors `config.mediaType` so registries that surface
     // the distribution-spec referrers API report a useful type, and tooling
     // that falls back to `config.mediaType` sees the same value.
     assert_eq!(
         manifest["artifactType"],
-        "application/vnd.hyperlight.snapshot.config.v7+json"
+        "application/vnd.hyperlight.snapshot.config.v8+json"
     );
-    assert_eq!(config["abi_version"], 13);
+    assert_eq!(config["abi_version"], 14);
     let blobs = snapshot.snapshot_memory().blobs().collect::<Vec<_>>();
     assert_eq!(layers.len(), blobs.len());
 
@@ -3294,6 +3294,7 @@ fn legacy_config_versions_rejected() {
         "application/vnd.hyperlight.snapshot.config.v4+json",
         "application/vnd.hyperlight.snapshot.config.v5+json",
         "application/vnd.hyperlight.snapshot.config.v6+json",
+        "application/vnd.hyperlight.snapshot.config.v7+json",
     ] {
         let (_dir, path) = save_for_mutation();
         rewrite_manifest(&path, |m| {
@@ -4324,6 +4325,37 @@ fn round_trip_preserves_host_function_signatures() {
     // Loading and using the snapshot must accept the same signature.
     let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
     let _ = Sandbox::from_snapshot(Arc::new(loaded), host_funcs_with_matching_add(), None).unwrap();
+}
+
+#[test]
+fn round_trip_preserves_tuple_return_types() {
+    let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+        .host_function("Pair", || (1u32, true))
+        .build()
+        .unwrap();
+
+    let snap = sbox.snapshot().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layout");
+
+    snap.save(&path, &OciTag::new("latest").unwrap()).unwrap();
+
+    let cfg: Value =
+        serde_json::from_slice(&std::fs::read(find_config_blob(&path)).unwrap()).unwrap();
+
+    let funcs = cfg["host_functions"].as_array().unwrap();
+    let pair = funcs
+        .iter()
+        .find(|f| f["function_name"].as_str().unwrap() == "Pair")
+        .expect("Pair must be recorded");
+    assert_eq!(pair["return_types"], serde_json::json!(["u_int", "bool"]));
+
+    // Loading must accept the same element types in the same order.
+    let mut hf = HostFunctions::default();
+    hf.register_host_function("Pair", || Ok((2u32, false)))
+        .unwrap();
+    let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
+    let _ = Sandbox::from_snapshot(Arc::new(loaded), hf, None).unwrap();
 }
 
 #[test]

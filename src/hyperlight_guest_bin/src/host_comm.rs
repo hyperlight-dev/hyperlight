@@ -4,13 +4,14 @@
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::slice;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     ParameterValue, ReturnType, ReturnValue,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::func::{ParameterTuple, SupportedReturnType};
+use hyperlight_common::func::{ParameterTuple, SupportedReturnType, check_return_type};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::{bail, transport};
 
@@ -23,8 +24,9 @@ pub fn call_host_function<T>(
 where
     T: TryFrom<ReturnValue>,
 {
+    let return_types = slice::from_ref(&return_type);
     let val =
-        transport::with_ctx(|ctx| ctx.call_host_function(function_name, parameters, return_type))?;
+        transport::with_ctx(|ctx| ctx.call_host_function(function_name, parameters, return_types))?;
 
     let Ok(val) = T::try_from(val) else {
         bail!("G2H: host return value type mismatch");
@@ -37,7 +39,17 @@ pub fn call_host<T>(function_name: impl AsRef<str>, args: impl ParameterTuple) -
 where
     T: SupportedReturnType + TryFrom<ReturnValue>,
 {
-    call_host_function::<T>(function_name.as_ref(), Some(args.into_value()), T::TYPE)
+    check_return_type::<T>()?;
+
+    let func = function_name.as_ref();
+    let params = Some(args.into_value());
+
+    let val = transport::with_ctx(|ctx| ctx.call_host_function(func, params, T::TYPES))?;
+    let Ok(val) = T::try_from(val) else {
+        bail!("G2H: host return value type mismatch");
+    };
+
+    Ok(val)
 }
 
 /// Print a message using the host's print function.

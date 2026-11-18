@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 
@@ -99,8 +100,8 @@ impl From<&FunctionRegistry> for HostFunctionDetails {
             .iter()
             .map(|(name, entry)| HostFunctionDefinition {
                 function_name: name.clone(),
-                parameter_types: Some(entry.parameter_types.to_vec()),
-                return_type: entry.return_type,
+                parameter_types: Cow::Borrowed(entry.parameter_types),
+                return_types: Cow::Borrowed(entry.return_types),
             })
             .collect();
 
@@ -113,7 +114,7 @@ impl From<&FunctionRegistry> for HostFunctionDetails {
 pub struct FunctionEntry {
     pub function: TypeErasedHostFunction,
     pub parameter_types: &'static [ParameterType],
-    pub return_type: ReturnType,
+    pub return_types: &'static [ReturnType],
 }
 
 impl FunctionRegistry {
@@ -127,10 +128,10 @@ impl FunctionRegistry {
     pub(crate) fn function_signature(
         &self,
         name: &str,
-    ) -> Option<(&'static [ParameterType], ReturnType)> {
+    ) -> Option<(&'static [ParameterType], &'static [ReturnType])> {
         self.functions_map
             .get(name)
-            .map(|entry| (entry.parameter_types, entry.return_type))
+            .map(|entry| (entry.parameter_types, entry.return_types))
     }
 
     /// Create a `FunctionRegistry` pre-populated with the default
@@ -144,7 +145,7 @@ impl FunctionRegistry {
         let entry = FunctionEntry {
             function: hf.into(),
             parameter_types: <(String,)>::TYPE,
-            return_type: <i32 as SupportedReturnType>::TYPE,
+            return_types: <i32 as SupportedReturnType>::TYPES,
         };
         registry.register_host_function("HostPrint".to_string(), entry);
         registry
@@ -183,7 +184,7 @@ impl FunctionRegistry {
         let FunctionEntry {
             function,
             parameter_types: _,
-            return_type: _,
+            return_types: _,
         } = self
             .functions_map
             .get(name)

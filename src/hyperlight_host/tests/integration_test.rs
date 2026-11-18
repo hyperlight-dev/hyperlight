@@ -856,6 +856,29 @@ fn test_if_guest_is_able_to_get_string_return_values_from_host() {
     });
 }
 
+/// A host without streams rejects a tuple with a reader before the guest runs.
+#[test]
+#[cfg(not(feature = "streams"))]
+fn reader_tuple_result_requires_streams() {
+    use std::assert_matches;
+
+    use hyperlight_common::stream::ProtocolError;
+    use hyperlight_host::future::FutureReader;
+    use hyperlight_host::stream::StreamReader;
+
+    with_rust_sandbox(|mut sandbox| {
+        let res = sandbox
+            .call::<(StreamReader<u8>, FutureReader<()>)>("StreamWithOutcome", 1u32)
+            .unwrap_err();
+
+        assert_matches!(
+            &res,
+            HyperlightError::AnyhowError(err) if err.downcast_ref() == Some(&ProtocolError::Disabled)
+        );
+        assert!(!sandbox.status().is_poisoned());
+    });
+}
+
 #[test]
 fn c_guest_accesses_byte_chunks() {
     let configure = |builder: SandboxBuilder| {

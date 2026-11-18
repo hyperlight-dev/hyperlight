@@ -163,7 +163,7 @@ impl CpuVendor {
 
 /// Top-level Hyperlight snapshot config JSON. Lives at
 /// `blobs/sha256/<config-digest>` with media type
-/// `application/vnd.hyperlight.snapshot.config.v7+json`.
+/// `application/vnd.hyperlight.snapshot.config.v8+json`.
 ///
 /// In OCI terms this is the "image config" blob that the manifest's
 /// `config` descriptor points to. It describes the accompanying
@@ -273,7 +273,7 @@ impl From<&Arc<SnapshotBlob>> for OciSnapshotLayer {
 pub(super) struct HostFunction {
     function_name: String,
     parameter_types: Vec<ParameterTypeRepr>,
-    return_type: ReturnTypeRepr,
+    return_types: Vec<ReturnTypeRepr>,
 }
 
 /// JSON-friendly mirror of
@@ -314,6 +314,7 @@ enum ReturnTypeRepr {
     VecBytes,
     ByteChunks,
     StreamReader,
+    Tuple,
 }
 
 impl From<&ParameterType> for ParameterTypeRepr {
@@ -367,6 +368,7 @@ impl From<&ReturnType> for ReturnTypeRepr {
             ReturnType::VecBytes => Self::VecBytes,
             ReturnType::ByteChunks => Self::ByteChunks,
             ReturnType::StreamReader => Self::StreamReader,
+            ReturnType::Tuple => Self::Tuple,
         }
     }
 }
@@ -386,21 +388,21 @@ impl From<ReturnTypeRepr> for ReturnType {
             ReturnTypeRepr::VecBytes => Self::VecBytes,
             ReturnTypeRepr::ByteChunks => Self::ByteChunks,
             ReturnTypeRepr::StreamReader => Self::StreamReader,
+            ReturnTypeRepr::Tuple => Self::Tuple,
         }
     }
 }
 
 impl From<&HostFunctionDefinition> for HostFunction {
     fn from(d: &HostFunctionDefinition) -> Self {
-        let parameter_types = d
-            .parameter_types
-            .as_ref()
-            .map(|v| v.iter().map(ParameterTypeRepr::from).collect())
-            .unwrap_or_default();
         Self {
             function_name: d.function_name.clone(),
-            parameter_types,
-            return_type: ReturnTypeRepr::from(&d.return_type),
+            parameter_types: d
+                .parameter_types
+                .iter()
+                .map(ParameterTypeRepr::from)
+                .collect(),
+            return_types: d.return_types.iter().map(ReturnTypeRepr::from).collect(),
         }
     }
 }
@@ -409,8 +411,8 @@ impl From<HostFunction> for HostFunctionDefinition {
     fn from(r: HostFunction) -> Self {
         Self {
             function_name: r.function_name,
-            parameter_types: Some(r.parameter_types.into_iter().map(Into::into).collect()),
-            return_type: r.return_type.into(),
+            parameter_types: r.parameter_types.into_iter().map(Into::into).collect(),
+            return_types: r.return_types.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -787,6 +789,7 @@ mod tests {
             ReturnType::VecBytes,
             ReturnType::ByteChunks,
             ReturnType::StreamReader,
+            ReturnType::Tuple,
         ];
         for r in variants {
             let back: ReturnType = ReturnTypeRepr::from(&r).into();
@@ -1135,7 +1138,15 @@ mod schema_pin {
       "parameter_types": [
         "bool"
       ],
-      "return_type": "void"
+      "return_types": []
+    },
+    {
+      "function_name": "fn_pair",
+      "parameter_types": [],
+      "return_types": [
+        "u_int",
+        "bool"
+      ]
     }
   ],
   "snapshot_generation": 42,
@@ -1187,7 +1198,15 @@ mod schema_pin {
       "parameter_types": [
         "bool"
       ],
-      "return_type": "void"
+      "return_types": []
+    },
+    {
+      "function_name": "fn_pair",
+      "parameter_types": [],
+      "return_types": [
+        "u_int",
+        "bool"
+      ]
     }
   ],
   "snapshot_generation": 42,

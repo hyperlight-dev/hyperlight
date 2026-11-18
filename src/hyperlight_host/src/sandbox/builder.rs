@@ -283,7 +283,7 @@ impl SandboxBuilder {
         let entry = FunctionEntry {
             function: func,
             parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            return_types: Output::TYPES,
         };
 
         self.host_funcs

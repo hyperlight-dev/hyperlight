@@ -38,7 +38,7 @@ impl Registerable for UninitializedSandbox {
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            return_types: Output::TYPES,
         };
 
         (*hfs).register_host_function(name.to_string(), entry);
@@ -79,7 +79,7 @@ impl Registerable for crate::Sandbox {
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            return_types: Output::TYPES,
         };
 
         (*hfs).register_host_function(name.to_string(), entry);
@@ -101,7 +101,7 @@ impl Registerable for crate::HostFunctions {
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            return_types: Output::TYPES,
         };
 
         self.inner_mut()
@@ -244,7 +244,7 @@ pub(crate) fn register_host_function<Args: ParameterTuple, Output: SupportedRetu
     let entry = FunctionEntry {
         function: func,
         parameter_types: Args::TYPE,
-        return_type: Output::TYPE,
+        return_types: Output::TYPES,
     };
 
     sandbox

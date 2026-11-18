@@ -1213,22 +1213,17 @@ impl Snapshot {
                 // Function name is absent from the provided registry.
                 None => missing.push(req.function_name.clone()),
                 // Function exists, but signature does not match.
-                Some((found_parameter_types, found_return_type))
-                    if {
-                        let params_match = match req.parameter_types.as_deref() {
-                            Some(params) => params == found_parameter_types,
-                            None => found_parameter_types.is_empty(),
-                        };
-                        !params_match || req.return_type != found_return_type
-                    } =>
+                Some((found_parameter_types, found_return_types))
+                    if req.parameter_types != found_parameter_types
+                        || req.return_types != found_return_types =>
                 {
                     signature_mismatches.push(format!(
                         "{}: snapshot has {:?} -> {:?}, registered {:?} -> {:?}",
                         req.function_name,
                         req.parameter_types,
-                        req.return_type,
-                        Some(found_parameter_types.to_vec()),
-                        found_return_type,
+                        req.return_types,
+                        found_parameter_types,
+                        found_return_types,
                     ));
                 }
                 // Function exists and signature matches.

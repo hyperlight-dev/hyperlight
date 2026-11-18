@@ -19,6 +19,7 @@ use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, Functi
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     ParameterValue, ReturnType, ReturnValue,
 };
+use hyperlight_common::func::check_return_type;
 use hyperlight_common::stream::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -1075,6 +1076,7 @@ impl Sandbox {
         args: impl ParameterTuple,
     ) -> Result<Output> {
         self.check_ready()?;
+        check_return_type::<Output>()?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
@@ -6955,6 +6957,7 @@ mod tests {
 
     /// Tests for [`Sandbox::from_snapshot`] in-memory.
     mod from_snapshot {
+        use std::assert_matches;
         use std::sync::Arc;
 
         use hyperlight_common::layout;
@@ -7427,6 +7430,53 @@ mod tests {
                 "got: {:?}",
                 err
             );
+        }
+
+        /// `restore` rejects a snapshot whose tuple result has the
+        /// registered element types in another order.
+        #[test]
+        fn restore_rejects_reordered_tuple_elements() {
+            let mut source = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .host_function("Pair", || (1u32, true))
+                .build()
+                .unwrap();
+
+            let snap = source.snapshot().unwrap();
+            let mut target = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .host_function("Pair", || (true, 1u32))
+                .build()
+                .unwrap();
+
+            let err = target
+                .restore(snap)
+                .expect_err("reordered tuple elements on `Pair` must be rejected on restore");
+
+            assert_matches!(
+                &err,
+                HyperlightError::SnapshotHostFunctionMismatch { missing, signature_mismatches }
+                    if missing.is_empty() && signature_mismatches.iter().any(|s| s.contains("Pair"))
+            );
+        }
+
+        /// `restore` accepts a snapshot whose tuple result has the
+        /// registered element types in the same order.
+        #[test]
+        fn restore_accepts_matching_tuple_elements() {
+            let mut source = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .host_function("Pair", || (1u32, true))
+                .build()
+                .unwrap();
+
+            source.call::<i32>("AddToStatic", 4i32).unwrap();
+            let snap = source.snapshot().unwrap();
+
+            let mut target = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .host_function("Pair", || (2u32, false))
+                .build()
+                .unwrap();
+
+            target.restore(snap).unwrap();
+            assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 4);
         }
 
         /// Cross-instance `restore` succeeds when the target registers

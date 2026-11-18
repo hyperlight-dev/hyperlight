@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `Sandbox::block_on`, which runs a future on the calling thread and drives stream traffic and ready guest tasks until it completes. The future returns `Result<T, E>`, and sandbox failures convert into `E`. `InterruptHandle::kill()` ends the drive, and poisons the sandbox only when it interrupts the guest. `hyperlight_host::stream` re-exports the stream endpoints.
 * Add `hyperlight_common::future`, futures that carry one value over a stream. `future::new` returns a `FutureReader<T>` and a `FutureWriter<T>`. `FutureWriter::write` writes the value and ends the future without waiting for room. Awaiting the reader returns the value. Completing or dropping the read closes the reader. Dropping an unwritten writer aborts the future. `()`, `Bytes`, `Vec<u8>`, and `String` implement `FutureValue`, which encodes values of at most `MAX_VALUE` bytes. Guest and host functions take and return a `FutureReader<T>`. `hyperlight_guest::future` and `hyperlight_host::future` re-export the future types.
 * Add `hyperlight_guest::future::produce`, which runs an async block in a guest task and returns a future of its outcome. `Ok` writes the value, and `Err` aborts the future. The task runs to completion even after the reader closes, so it never cuts short a stream it writes.
+* Guest and host functions return tuples of 2 to 32 values, such as a stream with a future of its outcome. An element is any built-in return type except `()` and tuples. A result moves at most `MAX_TRANSFERS` readers.
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 
@@ -25,12 +26,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `SandboxBuilder` exposes sandbox configuration defaults.
   `SandboxConfiguration`, `UninitializedSandbox` and
   `MultiUseSandbox::from_snapshot` are deprecated.
-* **Breaking:** Function calls, results and their values are not `Clone`, since a value can hold a stream reader. `SupportedParameterType`, `SupportedReturnType` and `ParameterTuple` do not require `Clone`. `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue` have `StreamReader` variants.
+* **Breaking:** Function calls, results and their values are not `Clone`, since a value can hold a stream reader. `SupportedParameterType`, `SupportedReturnType` and `ParameterTuple` do not require `Clone`. `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue` have `StreamReader` variants, and `ReturnType` and `ReturnValue` have `Tuple` variants.
+* **Breaking:** `HostFunctionDefinition::parameter_types` is a `Cow<'static, [ParameterType]>` instead of an `Option<Vec<ParameterType>>`. `return_types: Cow<'static, [ReturnType]>` replaces `return_type` and lists one type per returned value. It is empty for `()`.
+* **Breaking:** `GuestContext::call_host_function` takes `return_types: &[ReturnType]`, one type per returned value, instead of `return_type`. A reply holding no string or bytes reserves only its maximum size.
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
 * Restoring, recreating, or dropping a sandbox fails host readers of guest streams with `StreamError::Aborted` after their buffered bytes, unless the stream already ended.
-* **Breaking:** Snapshots use ABI 13 and config v7. Regenerate earlier snapshots.
+* **Breaking:** Snapshots use ABI 14 and config v8. Regenerate earlier snapshots.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -16,10 +16,10 @@ use super::function_types::{ParameterType, ReturnType};
 pub struct HostFunctionDefinition {
     /// The function name
     pub function_name: String,
-    /// The type of the parameter values for the host function call.
-    pub parameter_types: Option<Vec<ParameterType>>,
-    /// The type of the return value from the host function call
-    pub return_type: ReturnType,
+    /// The type of each parameter value in order.
+    pub parameter_types: Cow<'static, [ParameterType]>,
+    /// The type of each returned value in order. Empty for `()`. One per element for a tuple.
+    pub return_types: Cow<'static, [ReturnType]>,
 }
 
 impl HostFunctionDefinition {
@@ -27,13 +27,13 @@ impl HostFunctionDefinition {
     #[cfg_attr(feature = "tracing", instrument(skip_all, parent = Span::current(), level= "Trace"))]
     pub fn new(
         function_name: String,
-        parameter_types: Option<Vec<ParameterType>>,
-        return_type: ReturnType,
+        parameter_types: impl Into<Cow<'static, [ParameterType]>>,
+        return_types: impl Into<Cow<'static, [ReturnType]>>,
     ) -> Self {
         Self {
             function_name,
-            parameter_types,
-            return_type,
+            parameter_types: parameter_types.into(),
+            return_types: return_types.into(),
         }
     }
 
@@ -43,11 +43,9 @@ impl HostFunctionDefinition {
         &self,
         function_call_parameter_types: &[ParameterType],
     ) -> Result<()> {
-        if let Some(parameter_types) = &self.parameter_types {
-            for (i, parameter_type) in parameter_types.iter().enumerate() {
-                if parameter_type != &function_call_parameter_types[i] {
-                    return Err(anyhow!("Incorrect parameter type for parameter {}", i + 1));
-                }
+        for (i, parameter_type) in self.parameter_types.iter().enumerate() {
+            if parameter_type != &function_call_parameter_types[i] {
+                return Err(anyhow!("Incorrect parameter type for parameter {}", i + 1));
             }
         }
         Ok(())
