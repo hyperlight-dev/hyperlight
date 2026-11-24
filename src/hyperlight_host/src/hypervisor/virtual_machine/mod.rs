@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use tracing::{Span, instrument};
 
+use crate::MemoryResetStrategy;
 #[cfg(gdb)]
 use crate::hypervisor::gdb::DebugError;
 use crate::hypervisor::regs::{
@@ -107,6 +108,57 @@ pub(crate) enum HypervisorType {
 
     #[cfg(hvf)]
     Hvf,
+}
+
+#[derive(Debug)]
+pub(crate) enum ScratchReset {
+    /// Write zeros to the existing scratch mapping.
+    ZeroInPlace,
+    /// Drop backing pages with `MADV_DONTNEED` and keep the mapping.
+    #[cfg(kvm)]
+    Discard {
+        /// Clear scratch in place if discard fails.
+        fallback_to_zero: bool,
+    },
+    /// Allocate fresh zeroed scratch and remap it in the VM.
+    Replace,
+}
+
+impl HypervisorType {
+    pub(crate) fn resolve_memory_reset_strategy(
+        self,
+        requested: MemoryResetStrategy,
+    ) -> crate::Result<ScratchReset> {
+        // Some gives the backend's discard operation. None means discard is unsupported.
+        let discard = match self {
+            #[cfg(kvm)]
+            Self::Kvm => Some(ScratchReset::Discard {
+                fallback_to_zero: requested == MemoryResetStrategy::PlatformDefault,
+            }),
+            #[cfg(mshv3)]
+            Self::Mshv => None,
+            #[cfg(target_os = "windows")]
+            // Demand-zero allocation avoids clearing large scratch regions up front.
+            Self::Whp => Some(ScratchReset::Replace),
+            #[cfg(hvf)]
+            Self::Hvf => None,
+        };
+
+        // TODO: Measure break-even scratch sizes to choose a size-based default per backend.
+        match requested {
+            MemoryResetStrategy::PlatformDefault => {
+                Ok(discard.unwrap_or(ScratchReset::ZeroInPlace))
+            }
+            MemoryResetStrategy::ZeroInPlace => Ok(ScratchReset::ZeroInPlace),
+            MemoryResetStrategy::Discard => discard.ok_or_else(|| {
+                let error = crate::HyperlightError::UnsupportedMemoryResetStrategy {
+                    strategy: requested,
+                };
+                tracing::error!(%error);
+                error
+            }),
+        }
+    }
 }
 
 /// Minimum XSAVE buffer size: 512 bytes legacy region + 64 bytes header.
@@ -656,6 +708,26 @@ pub(crate) fn hyperv_msr_reset_indices(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(any(mshv3, hvf))]
+    fn rejects_unsupported_memory_reset_strategy() {
+        use super::HypervisorType;
+        use crate::MemoryResetStrategy;
+
+        #[cfg(mshv3)]
+        let hypervisor = HypervisorType::Mshv;
+        #[cfg(hvf)]
+        let hypervisor = HypervisorType::Hvf;
+        let error = hypervisor
+            .resolve_memory_reset_strategy(MemoryResetStrategy::Discard)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::HyperlightError::UnsupportedMemoryResetStrategy {
+                strategy: MemoryResetStrategy::Discard,
+            }
+        ));
+    }
 
     #[test]
     // TODO: add support for testing on WHP
