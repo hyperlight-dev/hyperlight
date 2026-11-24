@@ -75,7 +75,7 @@ Found 1 outliers among 100 measurements (1.00%)
 
 ## Running benchmarks locally
 
-Use `just bench` to run benchmarks with release builds (the only supported configuration). Comparing local benchmark results to the ones CI measures doesn't say much, since you'd be using different hardware, but `cargo ci bench-report` fetches them for you.
+Use `just bench` to run benchmarks with release builds (the only supported configuration). The `g2h_streams` and `h2g_streams` groups need the `streams` feature, so run them with `just bench streams`. Comparing local benchmark results to the ones CI measures doesn't say much, since you'd be using different hardware, but `cargo ci bench-report` fetches them for you.
 
 `cargo ci bench-report` renders the comparison. `--candidate` and `--baseline` say where each side comes from: a criterion directory, `run:<ID>` for a CI run, `pr:<NUMBER>` for the latest run of a pull request, `commit:<SHA>` for the benchmarks of the default branch taken at or before a commit, `base-of:<NUMBER>` for the ones taken where a pull request branched, or `release:<TAG>` for the ones a release carries. Criterion keeps the last run of a directory in `new` and the one before it in `base`, so a directory on its own reports the last run against the previous one.
 

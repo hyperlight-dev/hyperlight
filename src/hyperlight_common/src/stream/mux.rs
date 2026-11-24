@@ -212,6 +212,23 @@ impl Mux {
         !self.send.is_empty() || !self.recv.is_empty()
     }
 
+    /// Whether a flush has a record to send, including CREDIT that [`Self::poll_pending`] batches.
+    pub fn has_outgoing_records(&self) -> bool {
+        let window = self.window.get() as usize;
+
+        let recv_pend = self
+            .recv
+            .iter()
+            .any(|(&sid, stream)| stream.control(sid).is_some());
+
+        let send_pend = self
+            .send
+            .iter()
+            .any(|(&sid, stream)| stream.ready(sid, window).is_pending());
+
+        recv_pend || send_pend
+    }
+
     /// The last STATUS the guest sent or the host received.
     pub fn status(&self) -> StatusFlags {
         self.status
@@ -1052,6 +1069,26 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_records_include_batched_credit() {
+        let (mut host, mut guest) = pair();
+        let reader = transfer(&mut host, &mut guest, local(b"a").1);
+
+        assert!(host.has_outgoing_records());
+        assert!(transmit(&mut host, &mut guest, MAX_LEN).is_some());
+        assert!(!host.has_outgoing_records());
+        assert!(!guest.has_outgoing_records());
+
+        assert_eq!(read(&reader), Poll::Ready(Ok(b"a".to_vec())));
+        assert_matches!(guest.poll_pending(&mut noop()), Poll::Pending);
+        assert!(guest.has_outgoing_records());
+        assert_eq!(
+            transmit(&mut guest, &mut host, MAX_LEN),
+            Some(vec![Record::Credit { sid: H1, bytes: 1 }])
+        );
+        assert!(!guest.has_outgoing_records());
+    }
+
+    #[test]
     fn streams_take_turns_sending_data() {
         let (mut host, mut guest) = pair();
         let _readers =
@@ -1065,6 +1102,29 @@ mod tests {
         let data = |sid| vec![Record::Data { sid, len: 4 }];
 
         assert_eq!(messages, [data(H1), data(H2), data(H1), data(H2)]);
+    }
+
+    #[test]
+    fn data_resumes_after_the_last_stream_served() {
+        let (mut host, mut guest) = pair();
+        let _readers = [b"aaaaaaaa", b"bbbbbbbb", b"cccccccc", b"dddddddd"]
+            .map(|data| transfer(&mut host, &mut guest, local(data).1));
+
+        let h3 = StreamId::new(Side::Host, 3).unwrap();
+        let h4 = StreamId::new(Side::Host, 4).unwrap();
+        let data = |sid, len| Record::Data { sid, len };
+
+        // Two whole DATA records and half of a third.
+        let max_len = MsgHeader::SIZE + 2 * (3 + 8) + 3 + 4;
+
+        assert_eq!(
+            transmit(&mut host, &mut guest, max_len),
+            Some(vec![data(H1, 8), data(H2, 8), data(h3, 4)])
+        );
+        assert_eq!(
+            transmit(&mut host, &mut guest, max_len),
+            Some(vec![data(h4, 8), data(h3, 4)])
+        );
     }
 
     #[test]
