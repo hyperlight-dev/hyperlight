@@ -1073,6 +1073,29 @@ mod tests {
     }
 
     #[test]
+    fn data_resumes_after_the_last_stream_served() {
+        let (mut host, mut guest) = pair();
+        let _readers = [b"aaaaaaaa", b"bbbbbbbb", b"cccccccc", b"dddddddd"]
+            .map(|data| transfer(&mut host, &mut guest, local(data).1));
+
+        let h3 = StreamId::new(Side::Host, 3).unwrap();
+        let h4 = StreamId::new(Side::Host, 4).unwrap();
+        let data = |sid, len| Record::Data { sid, len };
+
+        // Two whole DATA records and half of a third.
+        let max_len = MsgHeader::SIZE + 2 * (3 + 8) + 3 + 4;
+
+        assert_eq!(
+            transmit(&mut host, &mut guest, max_len),
+            Some(vec![data(H1, 8), data(H2, 8), data(h3, 4)])
+        );
+        assert_eq!(
+            transmit(&mut host, &mut guest, max_len),
+            Some(vec![data(h4, 8), data(h3, 4)])
+        );
+    }
+
+    #[test]
     fn control_records_go_before_data() {
         let (mut host, mut guest) = pair();
         let credited = transfer(&mut host, &mut guest, local(b"ab").1);

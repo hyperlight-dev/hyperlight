@@ -781,24 +781,42 @@ impl SandboxMemoryManager<HostSharedMemory> {
         Ok(cid)
     }
 
-    /// Publish pending stream records into the posted H2G buffers, one buffer per message.
+    /// Publish pending stream records into the posted H2G buffers. Each message can fill every
+    /// posted buffer.
     pub(crate) fn flush_h2g_streams(&mut self) -> Result<()> {
+        // Calls without streams skip counting buffers.
+        if !self.mux.has_live_streams() {
+            return Ok(());
+        }
+
         let bufsz = self.layout.get_h2g_buffer_size();
         let consumer = attached(&mut self.h2g_consumer)?;
 
-        while let Some(pending) = PendingMessage::next_stream(&mut self.mux, bufsz) {
+        // The guest only adds posted buffers, so one count is a lower bound for the whole flush.
+        let mut posted = consumer.avail_count()?;
+
+        loop {
+            let max_len = posted.saturating_mul(bufsz);
+            let Some(pending) = PendingMessage::next_stream(&mut self.mux, max_len) else {
+                break;
+            };
+
             let encoded = pending.encode(&mut self.encode_buffer).map_err(|err| {
                 HyperlightError::TransportError(format!(
                     "Failed to encode H2G stream message: {err}"
                 ))
             })?;
 
+            let used = encoded.total_len().div_ceil(bufsz);
             let res = Self::try_write_h2g_message(consumer, bufsz, 0, &encoded);
             drop(encoded);
 
             match res {
                 // Commit outgoing stream changes.
-                Ok(true) => pending.settle(Ok(()))?,
+                Ok(true) => {
+                    posted = posted.saturating_sub(used);
+                    pending.settle(Ok(()))?;
+                }
                 // Dropping the message leaves its records pending.
                 Ok(false) => break,
                 Err(err) => {
@@ -1682,6 +1700,32 @@ mod tests {
 
         let data = &wire[MsgHeader::SIZE + header.control_len as usize..];
         assert_eq!(data, b"hello");
+    }
+
+    /// A Stream message fills every posted buffer, and the records left over stay pending.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn flushes_h2g_stream_message_across_buffers() {
+        let case = TestCase::new();
+        let mut mgr = manager(&case);
+        let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
+        let data = vec![0x5a; H2G_BUFFER_SIZE * 3];
+        let (call, _writer) = h2g_stream_call(Vec::new(), &data);
+
+        mgr.write_guest_function_call(call).unwrap();
+        assert_eq!(mgr.h2g_consumer.as_ref().unwrap().avail_cursor().head(), 4);
+
+        let wire: Vec<u8> = (1..4)
+            .flat_map(|index| case.h2g_buffer(index, buffers[index as usize]))
+            .collect();
+
+        let header = MsgHeader::from_bytes(&wire[..MsgHeader::SIZE]).unwrap();
+        assert_eq!(header.kind, MsgKind::Stream);
+        assert_eq!(header.payload_len as usize, wire.len() - MsgHeader::SIZE);
+
+        let sent = &wire[MsgHeader::SIZE + header.control_len as usize..];
+        assert_eq!(sent, &data[..sent.len()]);
+        assert!(PendingMessage::next_stream(&mut mgr.mux, H2G_BUFFER_SIZE).is_some());
     }
 
     /// The Request is already published, so a failed stream write poisons and fails the Mux.
