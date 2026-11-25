@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* Sandboxes configured for debugging cannot create snapshots on x86_64 or ARM64, including after debugger detach.
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
   instead of `windows::Win32::Foundation::HANDLE`. Windows error variants use
   `windows-result` 0.101.
@@ -60,6 +61,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 
 ### Fixed
+* GDB memory reads and writes translate each guest page on hosts with larger pages.
+* GDB snapshot recovery handles cancellation and crash detach. Restore rejects installed software breakpoints in ready sandboxes on x86_64 and ARM64.
 * Component bindings return an error when a guest passes an invalid `char` to a host function.
 * Dropping an owned host resource handle in a native Rust guest now removes the value from the host table. The `[resource-drop]R` call requires Rust or C# host bindings from the same Hyperlight version. See https://github.com/hyperlight-dev/hyperlight/issues/810.
 * Component bindings return an error instead of panicking when a guest sends a malformed value, such as a truncated buffer, invalid UTF-8, an unknown enum or variant case, or an invalid resource handle.
@@ -122,8 +125,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Host-written snapshot memory has instruction-cache coherence before guest execution.
 * Fix slow scratch zeroing on restore under KVM in default builds.
 * Fix C# component bindings keeping an entry for every resource handle passed to or from the guest.
-* GDB memory reads and writes translate each guest page on hosts with larger pages.
-* GDB snapshot recovery handles cancellation and crash detach. Snapshot capture and restore reject installed software breakpoints on x86_64 and ARM64.
 
 ### Removed
 * **Breaking:** `SandboxBuilder::init_data`, `GuestEnvironment`, `GuestBlob`,
