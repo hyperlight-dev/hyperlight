@@ -227,7 +227,7 @@ jobs:
           just test ${{ inputs.config }} ${{ runner.os == 'Linux' && (inputs.hypervisor == 'mshv3' && 'mshv3,hw-interrupts,acknowledge-hw-interrupts-removal' || 'kvm,hw-interrupts,acknowledge-hw-interrupts-removal') || 'hw-interrupts,acknowledge-hw-interrupts-removal' }}
 
       - name: Run Rust Gdb tests
-        if: inputs.arch == 'X64'
+        if: inputs.arch == 'X64' || (inputs.arch == 'arm64' && inputs.hypervisor == 'hyperv-ws2025' && inputs.config == 'debug')
         env:
           RUST_LOG: debug
         run: just test-rust-gdb-debugging ${{ inputs.config }}
