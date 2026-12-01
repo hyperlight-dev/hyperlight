@@ -1465,6 +1465,19 @@ mod tests {
         assert!(sbox.mem_mgr.h2g_consumer.is_some());
     }
 
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn assert_scratch_matches_gpa_offset(sbox: &Sandbox) {
+        use crate::mem::shared_mem::GUEST_MEMORY_ALIGNMENT;
+        let scratch = &sbox.mem_mgr.scratch_mem;
+        let gpa = hyperlight_common::layout::scratch_base_gpa(scratch.mem_size()) as usize;
+        if scratch.mem_size() >= GUEST_MEMORY_ALIGNMENT && gpa.is_multiple_of(page_size::get()) {
+            assert_eq!(
+                scratch.base_addr() % GUEST_MEMORY_ALIGNMENT,
+                gpa % GUEST_MEMORY_ALIGNMENT
+            );
+        }
+    }
+
     /// The page between the transport arena and the reserved top pages is
     /// unmapped at boot, after a resized capture, and after restoring it, so
     /// an exception stack overrun faults before it reaches the arena.
@@ -1496,10 +1509,14 @@ mod tests {
     /// original size.
     #[test]
     fn snapshot_scratch_size_resizes_on_restore() {
+        let page = crate::mem::layout::SandboxMemoryLayout::host_page_size();
+        let small_size = (2 << 20) + page;
         let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .scratch_size(8 << 20)
             .build()
             .unwrap();
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         let full = sbox.snapshot().unwrap();
         // Default options and the sandbox's own size are a plain snapshot,
         // already taken.
@@ -1509,8 +1526,10 @@ mod tests {
         assert!(Arc::ptr_eq(&default, &full));
         let same = sbox.snapshot_with_options(&scratch(8 << 20)).unwrap();
         assert!(Arc::ptr_eq(&same, &full));
-        let small = sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+        let small = sbox.snapshot_with_options(&scratch(small_size)).unwrap();
+        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         assert!(Arc::ptr_eq(&sbox.snapshot().unwrap(), &small));
         assert!(matches!(
             sbox.snapshot_with_options(&scratch(4096)),
@@ -1527,7 +1546,6 @@ mod tests {
 
         // A size with room for the transport but not the page tables fails
         // when the snapshot is built, and leaves the sandbox usable.
-        let page = crate::mem::layout::SandboxMemoryLayout::host_page_size();
         let no_pt_room = sbox.mem_mgr.layout.min_scratch().next_multiple_of(page);
         assert!(matches!(
             sbox.snapshot_with_options(&scratch(no_pt_room)),
@@ -1538,7 +1556,9 @@ mod tests {
 
         for _ in 0..3 {
             sbox.restore(small.clone()).unwrap();
-            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+            #[cfg(all(target_os = "linux", not(miri)))]
+            assert_scratch_matches_gpa_offset(&sbox);
             let echo: String = sbox.call("Echo", "hello".to_string()).unwrap();
             assert_eq!(echo, "hello");
             sbox.call::<()>("AllocAndWritePattern", 32u64 << 10)
@@ -1546,7 +1566,7 @@ mod tests {
         }
         // A snapshot of the resized sandbox keeps its size.
         let again = sbox.snapshot().unwrap();
-        assert_eq!(again.layout().get_scratch_size(), 2 << 20);
+        assert_eq!(again.layout().get_scratch_size(), small_size);
 
         // So does one saved to a file and loaded back.
         let dir = tempfile::tempdir().unwrap();
@@ -1554,12 +1574,16 @@ mod tests {
         small.save(dir.path(), &tag).unwrap();
         let loaded = crate::sandbox::snapshot::Snapshot::checked_load(dir.path(), tag).unwrap();
         sbox.restore(Arc::new(loaded)).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         let echo: String = sbox.call("Echo", "loaded".to_string()).unwrap();
         assert_eq!(echo, "loaded");
 
         sbox.restore(full).unwrap();
         assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         let echo: String = sbox.call("Echo", "back".to_string()).unwrap();
         assert_eq!(echo, "back");
     }
