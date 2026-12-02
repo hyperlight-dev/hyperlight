@@ -13,6 +13,7 @@ use alloc::string::String;
 use spin::Mutex;
 
 mod bindings;
+mod streams;
 use bindings::*;
 use hyperlight_common::component::{Negative, Positive};
 
@@ -290,6 +291,7 @@ impl bindings::Guest for Guest {
 #[no_mangle]
 pub extern "C" fn hyperlight_main() {
     bindings::hyperlight_guest_init::<Guest>();
+    streams::bindings::hyperlight_guest_init::<streams::Guest>();
 }
 
 use ::alloc::vec::Vec;

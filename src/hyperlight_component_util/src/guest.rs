@@ -11,8 +11,8 @@ use crate::emit::{
 };
 use crate::etypes::{Component, Defined, ExternDecl, ExternDesc, Handleable, Instance, Tyvar};
 use crate::hl::{
-    emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_result,
+    emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers, emit_hl_marshal_result,
+    emit_hl_unmarshal_param, emit_hl_unmarshal_readers, emit_hl_unmarshal_result, has_stream,
 };
 use crate::{resource, rtypes};
 
@@ -38,7 +38,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             let result_decl = rtypes::emit_func_result(s, &ft.result);
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             let ret = format_ident!("ret");
-            let marshal = ft
+            let mut marshal = ft
                 .params
                 .iter()
                 .map(|p| {
@@ -47,6 +47,30 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 })
                 .collect::<Vec<_>>();
             let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
+
+            let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
+                marshal.push(quote! {
+                    args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(hl_readers));
+                });
+                emit_hl_marshal_readers()
+            } else {
+                TokenStream::new()
+            };
+
+            let (ret_type, unmarshal_readers) = if ft.result.as_ref().is_some_and(has_stream) {
+                let unmarshal_readers = emit_hl_unmarshal_readers();
+
+                (
+                    quote! { (::alloc::vec::Vec<u8>, ::alloc::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>) },
+                    quote! {
+                        let (#ret, hl_readers) = #ret;
+                        #unmarshal_readers
+                    },
+                )
+            } else {
+                (quote! { ::alloc::vec::Vec<u8> }, TokenStream::new())
+            };
+
             let fnname = kebab_to_fn(ed.kebab_name);
             let n = match &fnname {
                 FnName::Plain(n) => quote! { #n },
@@ -59,14 +83,16 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             let decl = quote! {
                 fn #n(&mut self, #(#param_decls),*) -> #result_decl {
                     let mut args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
+                    #marshal_readers
                     #(#marshal)*
                     let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
                         #hln,
                         args,
-                        &[::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
+                        <#ret_type as ::hyperlight_common::func::ValueTuple>::TYPES,
                     )
-                    .and_then(|values| ::core::result::Result::Ok(<::alloc::vec::Vec<u8> as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
+                    .and_then(|values| ::core::result::Result::Ok(<#ret_type as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
                     let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
+                    #unmarshal_readers
                     #[allow(clippy::unused_unit)]
                     #unmarshal
                 }
@@ -168,7 +194,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     panic!("resources exported from wasm not yet supported")
                 }
             };
-            let pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
+            let mut pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
             let (pds, pus) = ft.params.iter().enumerate()
                 .map(|(i, p)| {
                     let id = kebab_to_var(p.name.name);
@@ -177,6 +203,24 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     (pd, pu)
                 })
                 .unzip::<_, _, Vec<_>, Vec<_>>();
+
+            let (fc, unmarshal_readers) = if ft.params.iter().any(|p| has_stream(&p.ty)) {
+                let unmarshal_readers = emit_hl_unmarshal_readers();
+                pts.push(quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::StreamReaders });
+
+                (
+                    quote! { mut fc },
+                    quote! {
+                        let ::core::option::Option::Some(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(hl_readers)) = fc.parameters.pop() else {
+                            panic!("invariant violation: host passed no StreamReaders core hyperlight argument");
+                        };
+                        #unmarshal_readers
+                    },
+                )
+            } else {
+                (quote! { fc }, TokenStream::new())
+            };
+
             let get_instance = path
                 .iter()
                 .map(|export| {
@@ -193,21 +237,48 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                 .collect::<Vec<_>>();
             let ret = format_ident!("ret");
             let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+
+            let (ret_value, ret_types) = if ft.result.as_ref().is_some_and(has_stream) {
+                let marshal_readers = emit_hl_marshal_readers();
+
+                (
+                    quote! {
+                        {
+                            #marshal_readers
+                            ::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![
+                                ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result),
+                                ::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(hl_readers),
+                            ]
+                        }
+                    },
+                    quote! {
+                        ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes,
+                        ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::StreamReaders
+                    },
+                )
+            } else {
+                (
+                    quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result)] },
+                    quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes },
+                )
+            };
+
             let trait_path = s.cur_trait_path();
             quote! {
-                fn #n<T: Guest>(fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                    #unmarshal_readers
                     <T as Guest>::with_guest_state(|state| {
                         #(#pds)*
                         #(#get_instance)*
                         let #ret = #trait_path::#n(state, #(#pus,)*);
-                        ::core::result::Result::Ok(::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result)])
+                        ::core::result::Result::Ok(#ret_value)
                     })
                 }
                 ::hyperlight_guest_bin::guest_function::register::register_function(
                     ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
                         ::alloc::string::ToString::to_string(#fname),
                         ::alloc::vec![#(#pts),*],
-                        ::alloc::vec![::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
+                        ::alloc::vec![#ret_types],
                         #n::<T>
                     )
                 );

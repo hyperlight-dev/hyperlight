@@ -394,6 +394,13 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 }
             }
         }
+        Value::Stream => quote! {
+            let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+            let Some(r) = hl_readers.get_mut(i as usize).and_then(::core::option::Option::take) else {
+                panic!("invalid stream index {i}");
+            };
+            (r, 4)
+        },
         Value::Var(tv, _) => {
             let Some(Tyvar::Bound(n)) = tv else {
                 panic!("impossible tyvar")
@@ -707,6 +714,11 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                 }
             }
         }
+        Value::Stream => quote! {
+            let i = hl_readers.len();
+            hl_readers.push(#id);
+            alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
+        },
         Value::Var(tv, _) => {
             let Some(Tyvar::Bound(n)) = tv else {
                 panic!("impossible tyvar")
@@ -785,5 +797,53 @@ pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> 
             let toks = emit_hl_marshal_value(s, id, vt);
             quote! { { #toks } }
         }
+    }
+}
+
+/// Whether a value of type `vt` holds a stream.
+///
+/// A call passes the streams of its parameters in a reader list after them, and returns the
+/// streams of its result in a reader list next to the result bytes. A stream marshals as its
+/// u32 index in the list named `hl_readers`.
+pub fn has_stream(vt: &Value) -> bool {
+    match vt {
+        Value::Stream => true,
+        Value::List(vt) | Value::FixList(vt, _) | Value::Option(vt) | Value::Var(_, vt) => {
+            has_stream(vt)
+        }
+        Value::Record(rfs) => rfs.iter().any(|rf| has_stream(&rf.ty)),
+        Value::Tuple(vts) => vts.iter().any(has_stream),
+        Value::Variant(vcs) => vcs.iter().filter_map(|vc| vc.ty.as_ref()).any(has_stream),
+        Value::Result(vt1, vt2) => [vt1, vt2]
+            .into_iter()
+            .filter_map(|vt| vt.as_ref().as_ref())
+            .any(has_stream),
+        Value::Bool
+        | Value::S(_)
+        | Value::U(_)
+        | Value::F(_)
+        | Value::Char
+        | Value::String
+        | Value::Flags(_)
+        | Value::Enum(_)
+        | Value::Own(_)
+        | Value::Borrow(_) => false,
+    }
+}
+
+/// Emit a statement that declares the empty reader list `hl_readers`, which marshaled streams
+/// are pushed to.
+pub fn emit_hl_marshal_readers() -> TokenStream {
+    quote! { let mut hl_readers = alloc::vec::Vec::new(); }
+}
+
+/// Emit a statement that turns the received reader list `hl_readers` into the slots that
+/// unmarshaled streams are taken from.
+pub fn emit_hl_unmarshal_readers() -> TokenStream {
+    quote! {
+        let mut hl_readers = hl_readers
+            .into_iter()
+            .map(::core::option::Option::Some)
+            .collect::<alloc::vec::Vec<_>>();
     }
 }
