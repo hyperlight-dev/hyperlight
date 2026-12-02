@@ -242,7 +242,7 @@ fn compaction_resets_ancestry_and_can_recover_config_save_capacity() {
     assert!(cleared.snapshot_memory().bases.is_empty());
     cleared.save(directory.path(), &tag).unwrap();
     cleared.checked_save(directory.path(), &tag).unwrap();
-    assert!(root.load_overlay(directory.path(), tag.clone()).is_err());
+    assert!(root.load_in_lineage(directory.path(), tag.clone()).is_err());
 
     // Base-relative compaction retains only the chosen base's ancestry and ID.
     let anchored = bloated.compact(Some(&selected)).unwrap();
@@ -250,11 +250,11 @@ fn compaction_resets_ancestry_and_can_recover_config_save_capacity() {
     expected.push(selected.snapshot_memory().id);
     assert_eq!(anchored.snapshot_memory().bases, expected);
     anchored.save(directory.path(), &tag).unwrap();
-    root.load_overlay(directory.path(), tag.clone()).unwrap();
+    root.load_in_lineage(directory.path(), tag.clone()).unwrap();
     selected
-        .checked_load_overlay(directory.path(), tag.clone())
+        .checked_load_in_lineage(directory.path(), tag.clone())
         .unwrap();
-    assert!(bloated.load_overlay(directory.path(), tag).is_err());
+    assert!(bloated.load_in_lineage(directory.path(), tag).is_err());
 }
 
 #[test]
@@ -864,26 +864,26 @@ fn save_reuses_hashes_across_saves_and_checked_loads() {
 }
 
 #[test]
-fn overlay_requires_whole_base_provenance_without_retaining_unused_layers() {
+fn lineage_requires_whole_base_provenance_without_retaining_unused_layers() {
     let base = create_snapshot();
     let unrelated = snapshot_with_shared_blobs(&base, None);
     let dir = tempfile::tempdir().unwrap();
     let tag = OciTag::new("latest").unwrap();
     unrelated.save(dir.path(), &tag).unwrap();
 
-    // Identical shared blobs do not make an unrelated snapshot a valid overlay.
+    // Identical shared blobs do not establish lineage.
     for checked in [false, true] {
         let result = if checked {
-            base.checked_load_overlay(dir.path(), tag.clone())
+            base.checked_load_in_lineage(dir.path(), tag.clone())
         } else {
-            base.load_overlay(dir.path(), tag.clone())
+            base.load_in_lineage(dir.path(), tag.clone())
         };
         assert!(
             result
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("does not declare")
+                .contains("ancestor relationship")
         );
     }
 
@@ -893,27 +893,28 @@ fn overlay_requires_whole_base_provenance_without_retaining_unused_layers() {
 
     // A declared base remains eligible even when none of its blobs are retained.
     let descendant = snapshot_with_shared_blobs(&packed, Some(&base));
-    let overlay = descendant.compact(Some(&base)).unwrap();
-    assert!(overlay.snapshot_memory().blobs().all(|blob| {
+    let compacted = descendant.compact(Some(&base)).unwrap();
+    assert!(compacted.snapshot_memory().blobs().all(|blob| {
         !base
             .snapshot_memory()
             .blobs()
             .any(|base| Arc::ptr_eq(blob, base))
     }));
-    overlay.save(dir.path(), &tag).unwrap();
-    base.load_overlay(dir.path(), tag.clone()).unwrap();
-    base.checked_load_overlay(dir.path(), tag.clone()).unwrap();
+    compacted.save(dir.path(), &tag).unwrap();
+    base.load_in_lineage(dir.path(), tag.clone()).unwrap();
+    base.checked_load_in_lineage(dir.path(), tag.clone())
+        .unwrap();
 
     // Removing provenance must revoke eligibility despite compatible memory.
     rewrite_config(dir.path(), |config| {
         config.as_object_mut().unwrap().remove("bases");
     });
-    assert!(base.load_overlay(dir.path(), tag.clone()).is_err());
-    assert!(base.checked_load_overlay(dir.path(), tag).is_err());
+    assert!(base.load_in_lineage(dir.path(), tag.clone()).is_err());
+    assert!(base.checked_load_in_lineage(dir.path(), tag).is_err());
 }
 
 #[test]
-fn overlay_preserves_saved_base_identity_through_uncompacted_captures() {
+fn lineage_preserves_saved_base_identity_through_uncompacted_captures() {
     let mut sandbox = create_test_sandbox();
     let base = sandbox.snapshot().unwrap();
     let base_dir = tempfile::tempdir().unwrap();
@@ -929,9 +930,11 @@ fn overlay_preserves_saved_base_identity_through_uncompacted_captures() {
         let captured = restored.snapshot().unwrap();
         let dir = tempfile::tempdir().unwrap();
         captured.save(dir.path(), &tag).unwrap();
-        let ordinary = loaded_base.load_overlay(dir.path(), tag.clone()).unwrap();
+        let ordinary = loaded_base
+            .load_in_lineage(dir.path(), tag.clone())
+            .unwrap();
         let checked = loaded_base
-            .checked_load_overlay(dir.path(), tag.clone())
+            .checked_load_in_lineage(dir.path(), tag.clone())
             .unwrap();
         assert_eq!(ordinary.snapshot_memory().id, captured.snapshot_memory().id);
         assert_eq!(checked.snapshot_memory().id, captured.snapshot_memory().id);
@@ -949,11 +952,112 @@ fn overlay_preserves_saved_base_identity_through_uncompacted_captures() {
         let captured = sandbox.snapshot().unwrap();
         let dir = tempfile::tempdir().unwrap();
         captured.save(dir.path(), &tag).unwrap();
-        loaded_base.load_overlay(dir.path(), tag.clone()).unwrap();
+        loaded_base
+            .load_in_lineage(dir.path(), tag.clone())
+            .unwrap();
         previous
-            .checked_load_overlay(dir.path(), tag.clone())
+            .checked_load_in_lineage(dir.path(), tag.clone())
             .unwrap();
         previous = captured;
+    }
+}
+
+#[test]
+fn lineage_loads_ancestors_with_missing_blobs_and_preserves_target_state() {
+    let ancestor = create_snapshot().with_metadata("state", &1_u32).unwrap();
+    let child = snapshot_with_shared_blobs(&ancestor, Some(&ancestor));
+    let descendant = snapshot_with_shared_blobs(&child, Some(&child))
+        .with_metadata("state", &2_u32)
+        .unwrap();
+    let descendant_dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    descendant.save(descendant_dir.path(), &tag).unwrap();
+
+    for checked in [false, true] {
+        let source = if checked {
+            Snapshot::checked_load(descendant_dir.path(), tag.clone())
+        } else {
+            Snapshot::load(descendant_dir.path(), tag.clone())
+        }
+        .unwrap();
+        let ancestor_dir = tempfile::tempdir().unwrap();
+        ancestor.save(ancestor_dir.path(), &tag).unwrap();
+        let mut memory_bytes = 0;
+        for blob in source.snapshot_memory().blobs() {
+            let digest = blob.hash.get().unwrap().as_digest().unwrap();
+            std::fs::remove_file(ancestor_dir.path().join("blobs/sha256").join(digest)).unwrap();
+            memory_bytes += blob.memory().as_slice().len();
+        }
+        assert!(Snapshot::load(ancestor_dir.path(), tag.clone()).is_err());
+        let before = super::file::test_hashed_bytes();
+        let loaded = if checked {
+            source.checked_load_in_lineage(ancestor_dir.path(), tag.clone())
+        } else {
+            source.load_in_lineage(ancestor_dir.path(), tag.clone())
+        }
+        .unwrap();
+        assert!(super::file::test_hashed_bytes() - before < memory_bytes);
+        assert_eq!(loaded.snapshot_memory().id, ancestor.snapshot_memory().id);
+        assert_eq!(
+            loaded.snapshot_memory().bases,
+            ancestor.snapshot_memory().bases
+        );
+        assert_eq!(loaded.metadata::<u32>("state").unwrap(), Some(1));
+        for (loaded, source) in loaded
+            .snapshot_memory()
+            .blobs()
+            .zip(source.snapshot_memory().blobs())
+        {
+            assert!(Arc::ptr_eq(loaded, source));
+        }
+    }
+}
+
+#[test]
+fn lineage_rejects_siblings_with_shared_ancestry_and_memory() {
+    let ancestor = create_snapshot();
+    let first = snapshot_with_shared_blobs(&ancestor, Some(&ancestor));
+    let second = snapshot_with_shared_blobs(&ancestor, Some(&ancestor));
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    second.save(dir.path(), &tag).unwrap();
+
+    for checked in [false, true] {
+        let error = if checked {
+            first.checked_load_in_lineage(dir.path(), tag.clone())
+        } else {
+            first.load_in_lineage(dir.path(), tag.clone())
+        }
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("ancestor relationship"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn lineage_restores_ancestor_execution_state() {
+    let mut sandbox = create_test_sandbox();
+    let ancestor = sandbox.snapshot().unwrap();
+    assert_eq!(sandbox.call::<i32>("AddToStatic", 1_i32).unwrap(), 1);
+    let descendant = sandbox.snapshot().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    ancestor.save(dir.path(), &tag).unwrap();
+
+    for checked in [false, true] {
+        let loaded = if checked {
+            descendant.checked_load_in_lineage(dir.path(), tag.clone())
+        } else {
+            descendant.load_in_lineage(dir.path(), tag.clone())
+        }
+        .unwrap();
+        let mut restored = SandboxBuilder::from_snapshot(Arc::new(loaded))
+            .build()
+            .unwrap();
+        assert_eq!(restored.call::<i32>("GetStatic", ()).unwrap(), 0);
     }
 }
 
@@ -1021,7 +1125,7 @@ fn load_reuses_declared_digests_without_promoting_them_to_verified() {
             .all(|blob| { matches!(blob.hash.get().unwrap(), HashState::Declared(_)) })
     );
 
-    // Omit the base files: ordinary overlay loading can reuse declarations,
+    // Omit the base files: ordinary lineage loading can reuse declarations,
     // whereas checked loading requires verified digests.
     let other = tempfile::tempdir().unwrap();
     let before = super::file::test_hashed_bytes();
@@ -1035,10 +1139,10 @@ fn load_reuses_declared_digests_without_promoting_them_to_verified() {
         std::fs::remove_file(other.path().join("blobs/sha256").join(digest)).unwrap();
     }
     assert!(
-        base.checked_load_overlay(other.path(), tag.clone())
+        base.checked_load_in_lineage(other.path(), tag.clone())
             .is_err()
     );
-    let loaded = base.load_overlay(other.path(), tag.clone()).unwrap();
+    let loaded = base.load_in_lineage(other.path(), tag.clone()).unwrap();
     for (layer, base) in loaded
         .snapshot_memory()
         .blobs()
@@ -1078,7 +1182,7 @@ fn load_accepts_wrong_content_digest_but_rejects_wrong_size() {
     derived.save(derived_dir.path(), &tag).unwrap();
     assert!(
         trusted
-            .checked_load_overlay(derived_dir.path(), tag.clone())
+            .checked_load_in_lineage(derived_dir.path(), tag.clone())
             .is_err()
     );
     // Ordinary save preserves the declaration; checked save rejects the mismatch.
@@ -1134,9 +1238,12 @@ fn checked_save_rejects_bad_declaration_and_blocks_shared_reuse() {
     // Shared references must not fall back to trusting the rejected declaration.
     let error = derived.save(output.path(), &tag).unwrap_err();
     assert!(error.to_string().contains("digest mismatch"), "{error}");
-    assert!(base.load_overlay(declared_dir.path(), tag.clone()).is_err());
     assert!(
-        base.checked_load_overlay(declared_dir.path(), tag.clone())
+        base.load_in_lineage(declared_dir.path(), tag.clone())
+            .is_err()
+    );
+    assert!(
+        base.checked_load_in_lineage(declared_dir.path(), tag.clone())
             .is_err()
     );
 
@@ -1144,7 +1251,7 @@ fn checked_save_rejects_bad_declaration_and_blocks_shared_reuse() {
 }
 
 #[test]
-fn checked_overlay_resolves_missing_blobs_without_rehashing() {
+fn checked_lineage_resolves_missing_blobs_without_rehashing() {
     let snapshot = create_snapshot();
     let dir = tempfile::tempdir().unwrap();
     let tag = OciTag::new("latest").unwrap();
@@ -1171,14 +1278,14 @@ fn checked_overlay_resolves_missing_blobs_without_rehashing() {
     assert!(Snapshot::checked_load(other.path(), tag.clone()).is_err());
     assert!(
         uncached
-            .checked_load_overlay(other.path(), tag.clone())
+            .checked_load_in_lineage(other.path(), tag.clone())
             .is_err()
     );
 
     // Reuse the verified base without rehashing, then restore the complete target state.
     let before = super::file::test_hashed_bytes();
     let loaded = base
-        .checked_load_overlay(other.path(), tag.clone())
+        .checked_load_in_lineage(other.path(), tag.clone())
         .unwrap();
     assert!(super::file::test_hashed_bytes() - before < memory_bytes);
     for (loaded, base) in loaded
@@ -1199,7 +1306,7 @@ fn checked_overlay_resolves_missing_blobs_without_rehashing() {
 
 #[test]
 #[cfg(not(unshared_snapshot_mem))]
-fn checked_overlay_retains_shared_layers_and_verifies_new_memory() {
+fn checked_lineage_retains_shared_layers_and_verifies_new_memory() {
     let mut sandbox = create_test_sandbox();
     let base = sandbox.snapshot().unwrap();
     let base_dir = tempfile::tempdir().unwrap();
@@ -1222,7 +1329,10 @@ fn checked_overlay_retains_shared_layers_and_verifies_new_memory() {
         let compacted = captured.compact(Some(&base)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         compacted.save(dir.path(), &tag).unwrap();
-        let loaded = Arc::new(base.checked_load_overlay(dir.path(), tag.clone()).unwrap());
+        let loaded = Arc::new(
+            base.checked_load_in_lineage(dir.path(), tag.clone())
+                .unwrap(),
+        );
         assert!(loaded.snapshot_memory().layers().iter().any(|layer| {
             base.snapshot_memory()
                 .layers()
@@ -1240,7 +1350,9 @@ fn checked_overlay_retains_shared_layers_and_verifies_new_memory() {
 
     // New layers are not covered by the base's verification and must be checked.
     let dir = last_dir.unwrap();
-    let loaded = base.checked_load_overlay(dir.path(), tag.clone()).unwrap();
+    let loaded = base
+        .checked_load_in_lineage(dir.path(), tag.clone())
+        .unwrap();
     let new_blob = loaded
         .snapshot_memory()
         .blobs()
@@ -1252,14 +1364,14 @@ fn checked_overlay_retains_shared_layers_and_verifies_new_memory() {
         })
         .unwrap();
     let HashState::Verified(digest) = new_blob.hash.get().unwrap() else {
-        panic!("checked overlay must verify the new blob hash");
+        panic!("checked lineage loading must verify the new blob hash");
     };
     let path = dir.path().join("blobs/sha256").join(digest);
     drop(loaded);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[0] ^= 1;
     std::fs::write(path, bytes).unwrap();
-    let error = base.checked_load_overlay(dir.path(), tag).err().unwrap();
+    let error = base.checked_load_in_lineage(dir.path(), tag).err().unwrap();
     assert!(error.to_string().contains("digest mismatch"), "{error}");
 }
 

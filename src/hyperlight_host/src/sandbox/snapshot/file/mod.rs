@@ -409,7 +409,7 @@ impl Snapshot {
     /// mismatched existing blob contents. No repair is attempted; existing
     /// memory blobs and the published index remain unchanged on these errors.
     /// A rejected layer hash cannot subsequently be reused by ordinary saves
-    /// or overlay loading through snapshots sharing that layer.
+    /// or lineage loading through snapshots sharing that layer.
     /// It uses the same layout, tag semantics, durability guarantees and return
     /// value as [`Self::save`]; it does not sync files or directories.
     ///
@@ -824,28 +824,12 @@ impl Snapshot {
         Self::load_inner(path.as_ref(), &reference.into(), true, None)
     }
 
-    /// Loads and verifies a descendant snapshot, sharing matching memory blobs with `self`.
+    /// Loads an ancestor or descendant like [`Snapshot::load_in_lineage`], verifying digests.
     ///
-    /// Unlike [`Snapshot::load`], this method requires a declared base relationship
-    /// with `self`, can reuse its memory layers instead of loading their files
-    /// from `path`, and verifies content digests. See [`Snapshot::load_overlay`]
-    /// for how base sharing differs from loading a self-contained snapshot.
-    ///
-    /// Layers with the same geometry and a matching cached SHA-256 digest are
-    /// shared with `self` without opening or reading their files in `path`.
-    /// These files may be omitted from the layout. Other blobs are loaded and
-    /// verified as in [`Snapshot::checked_load`]. A base with an incompatible
-    /// memory layout is rejected.
-    ///
-    /// Only computed or verified digests are reused. Ordinary loading retains
-    /// declarations, which ordinary saving does not promote to verified identity.
-    /// Layers without computed or verified digests are not reused. Keep the base's backing
-    /// files immutable for the lifetime of the returned snapshot and any derived
-    /// sandboxes, as described in [`Snapshot::load`].
-    /// The persisted provenance must declare `self` as a base, as recorded by
-    /// compaction or restore/capture. This declaration is trusted, not a proof
-    /// of ancestry; digest verification only checks content consistency.
-    pub fn checked_load_overlay(
+    /// Only layers with computed or verified digests are shared without reading
+    /// their files. Other blobs are loaded and verified as in [`Snapshot::checked_load`].
+    /// Declared digests alone cannot supply missing files.
+    pub fn checked_load_in_lineage(
         &self,
         path: impl AsRef<Path>,
         reference: impl Into<OciReference>,
@@ -853,41 +837,26 @@ impl Snapshot {
         Self::load_inner(path.as_ref(), &reference.into(), true, Some(self))
     }
 
-    /// Loads a descendant snapshot like [`Snapshot::load`], sharing memory with `self`.
+    /// Loads an ancestor or descendant, sharing matching memory layers with `self`.
     ///
-    /// Unlike [`Snapshot::load`], which loads every memory layer from `path`
-    /// without requiring a base relationship, this method uses `self` as the
-    /// declared base and can reuse its matching layers when their files are
-    /// absent from `path`. Both methods trust declared content digests.
+    /// One snapshot must declare the other's ID in its ancestry. Siblings and
+    /// unrelated snapshots are rejected, even when they share memory. Compaction
+    /// can clear ancestry or restrict it to a chosen base's lineage.
     ///
-    /// The saved snapshot supplies the complete target state, including its
-    /// registers, metadata, and layer list. This method reuses backing memory;
-    /// it does not merge state or append otherwise unused layers from `self`.
-    ///
-    /// The persisted provenance must declare `self` as a base. Compaction with
-    /// an explicit base and capture after restoration record this relationship,
-    /// including inherited bases, without retaining unused memory layers.
-    /// Compaction replaces provenance with the chosen base's inherited list
-    /// and ID; compaction without a base clears provenance entirely.
-    ///
-    /// Matching layers are shared by digest and geometry without opening their
-    /// files, which may be omitted from the layout. A base with an incompatible
-    /// memory layout is rejected. Ordinary saves reuse declared digests without
-    /// hashing memory, as with [`Snapshot::load`].
+    /// Layers with matching digests and geometry reuse `self`'s backing memory
+    /// without opening their files, which may be omitted from `path`. Other
+    /// layers load as in [`Snapshot::load`]. Memory layouts must match.
+    /// The saved snapshot supplies all execution state, metadata, and provenance.
     ///
     /// # Trust
     ///
-    /// A declared digest is not verified content identity or authorization.
-    /// Only supply bases the caller is allowed to read; do not admit these
-    /// declarations into a cross-actor content cache. Keep backing files
-    /// immutable as required by [`Snapshot::load`]. Incorrect declarations may
-    /// substitute guest state or publish blobs under incorrect filenames.
-    ///
-    /// Declared digests remain separate from verified digest caches:
-    /// [`Snapshot::checked_load_overlay`] does not reuse them, and
-    /// [`Snapshot::checked_save`] still verifies all memory bytes.
-    /// Base provenance is also a trusted declaration, not a proof of ancestry.
-    pub fn load_overlay(
+    /// Digests and ancestry are trusted declarations, not authentication or
+    /// authorization. Only supply snapshots the caller may read. Keep backing
+    /// files immutable as required by [`Snapshot::load`]. Incorrect declarations
+    /// may substitute guest state or publish blobs under incorrect filenames.
+    /// [`Snapshot::checked_load_in_lineage`] requires verified layer digests for reuse.
+    /// [`Snapshot::checked_save`] verifies all memory bytes.
+    pub fn load_in_lineage(
         &self,
         path: impl AsRef<Path>,
         reference: impl Into<OciReference>,
@@ -969,9 +938,10 @@ impl Snapshot {
         let cfg = load_config(&blobs_dir, cfg_desc, verify_blobs)?;
         if let Some(base) = base
             && !cfg.bases.contains(&base.state.memory.id)
+            && !base.state.memory.bases.contains(&cfg.snapshot_id)
         {
             return Err(crate::new_error!(
-                "snapshot does not declare the supplied snapshot as a base"
+                "snapshot and supplied snapshot do not declare an ancestor relationship"
             ));
         }
         let data_descs = manifest.layers();
@@ -1077,7 +1047,7 @@ impl Snapshot {
             && base.state.layout != layout
         {
             return Err(crate::new_error!(
-                "snapshot base has an incompatible memory layout"
+                "supplied snapshot has an incompatible memory layout"
             ));
         }
 
@@ -1109,7 +1079,7 @@ impl Snapshot {
                             && blob.page_table_len() == layer.page_table_len
                             && blob.memory().as_slice().len() as u64 == desc.size()
                         {
-                            // A checked overlay may skip reading a base blob
+                            // Checked lineage loading may skip reading a shared blob
                             // only if its immutable bytes were already verified.
                             let hash = match blob.hash.get()? {
                                 HashState::Verified(hex) => Some(hex),

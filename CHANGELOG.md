@@ -41,9 +41,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `Snapshot::load` retains declared memory-layer digests for ordinary saves
   instead of hashing the loaded bytes on first save. Incorrect declarations
   are preserved; use `checked_load` or `checked_save` for content consistency.
-  `base.load_overlay` and `base.checked_load_overlay` resolve matching layers from
-  a caller-authorized, declared whole-snapshot base, keeping declared and
-  verified digests separate. Persisted snapshot IDs and inherited base
+  `snapshot.load_in_lineage` and `snapshot.checked_load_in_lineage` load ancestors or
+  descendants using matching layers from a caller-authorized snapshot.
+  Declared and verified digests remain separate. Persisted snapshot IDs and inherited base
   declarations support both compacted and uncompacted descendants without
   retaining unused base layers.
 

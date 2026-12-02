@@ -83,18 +83,18 @@ wrong-length files are rejected in both save modes.
 retains declared digests separately for reuse on save without hashing memory.
 Metadata blobs retain their normal write path.
 
-`base.checked_load_overlay(path, reference)` resolves memory layers from an existing base
+`snapshot.checked_load_in_lineage(path, reference)` resolves memory layers from an existing snapshot
 when their cached SHA-256, size, GPA and data/page-table geometry match. It shares
-the base's layer objects without opening or reading those files from the new
+the supplied snapshot's layer objects without opening or reading those files from the new
 layout; the matching files may be omitted. Other blobs are verified normally.
-This is explicit content resolution from the supplied base, not validation of
+This is explicit content resolution from the supplied snapshot, not validation of
 an on-disk copy of a reused blob. Retaining the same objects through restore,
 capture and base-preserving compaction avoids both byte comparisons and repeated
 hashing of immutable base memory.
 
 `Snapshot::load` trusts declared memory digests without reading memory to verify
 them. Ordinary saves preserve those declarations, and
-`base.load_overlay(path, reference)` resolves matching layers
+`snapshot.load_in_lineage(path, reference)` resolves matching layers
 by digest and geometry. `BlobHash` stores one immutable digest with an atomic
 status. `get()` reconstructs `Unknown`, `Declared(&str)`, or `Verified(&str)`;
 permanent invalidation is returned as an error.
@@ -109,18 +109,19 @@ checking and updating the state. Recording a computed digest is private.
 Computing a hash that differs
 from the declaration or a previous computation is an error, not a correction.
 Once such a mismatch is detected, all later hash access through that shared
-layer fails, including ordinary saves and overlay matching. Checked base loading
+layer fails, including ordinary saves and lineage matching. Checked lineage loading
 never reuses a mere declaration, and
 checked saving still hashes every layer. This changes prior ordinary
 `load`-then-`save` behavior: it preserves declared digests instead of computing
 them from actual bytes, including when the declared digest is incorrect.
 Structural validation remains enabled in all modes. A declaration is neither
 content authentication nor permission to read another actor's memory; callers
-must restrict base sharing to authorized, immutable objects. Incorrect digests
+must restrict layer sharing to authorized, immutable objects. Incorrect digests
 can substitute guest state or publish bytes under an incorrect name.
 
-Both overlay methods require persisted provenance declaring the supplied whole
-snapshot as a base; a matching memory layer alone is insufficient. Each new VM
+Both lineage methods require one snapshot to declare the other's ID in its
+ancestry. Ancestors and descendants are eligible. Siblings with a common ancestor
+and unrelated snapshots are rejected, even with matching memory layers. Each new VM
 snapshot has a stable UUID stored as `snapshot_id` in the OCI config, with
 ancestor IDs in `bases`. Metadata-only copies retain the VM snapshot's ID.
 Restore/capture inherits the restored snapshot and its bases, including without
@@ -142,7 +143,7 @@ ancestry exceeds the config JSON size limit.
 These IDs are trusted declarations, not content digests or cryptographic proofs
 of ancestry, even with checked loading. Loading requires config v7 with a
 persisted snapshot ID. Earlier configs must be regenerated. A layout without
-a matching base declaration cannot be overlaid.
+a declared ancestor relationship cannot use lineage loading.
 
 Callers must keep loaded and published memory blobs immutable for the lifetime
 of these snapshots and outside writable guest mounts. Host-side mutation and
@@ -241,8 +242,8 @@ podman), `go-containerregistry` (crane), and `regclient`.
 
 `Snapshot::load(path, reference)` reads a snapshot. It does not check
 the manifest, config, or data blobs against their sha256 digests.
-It retains declared memory digests for ordinary saves; `load_overlay` also
-shares matching layers from an explicitly supplied, authorized base.
+It retains declared memory digests for ordinary saves; `load_in_lineage` also
+shares matching layers from an explicitly supplied, authorized ancestor or descendant.
 `reference` is an
 [`OciReference`], either a tag that matches the
 `org.opencontainers.image.ref.name` annotation or the manifest

@@ -20,7 +20,7 @@ impl Snapshot {
     /// layers are kept whole.
     /// A supplied base must already appear in this snapshot's provenance.
     /// With a base, the result inherits that base's declared ancestors and records
-    /// the base itself for [`Snapshot::load_overlay`], discarding this snapshot's
+    /// the base itself for [`Snapshot::load_in_lineage`], discarding this snapshot's
     /// previous ancestry. Without a base, the result clears all base provenance.
     /// Provenance does not require retaining any otherwise unused layer.
     ///

@@ -216,7 +216,7 @@ pub(super) struct OciSnapshotConfig {
     /// Persisted UUID of the whole snapshot.
     /// Overlay loading uses this identity rather than matching memory blobs alone.
     pub(super) snapshot_id: uuid::Uuid,
-    /// Trusted ancestor snapshot UUIDs eligible as overlay bases.
+    /// Trusted ancestor snapshot UUIDs for lineage loading and compaction.
     /// Capture inherits the source history; compaction replaces it with the
     /// chosen base's history and ID, or clears it when no base is chosen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
