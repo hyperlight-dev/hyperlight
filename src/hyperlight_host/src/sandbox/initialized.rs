@@ -96,6 +96,7 @@ pub struct Sandbox {
     pt_root_finder: Option<PtRootFinder>,
     /// Configuration for [`recreate()`](Self::recreate). [`log_level()`](Self::log_level)
     /// updates its guest log level.
+    #[allow(deprecated)]
     config: crate::sandbox::SandboxConfiguration,
 }
 
@@ -155,6 +156,7 @@ impl Sandbox {
     /// This function is not equivalent to doing an `evolve` from uninitialized
     /// to initialized, and is purposely not exposed publicly outside the crate
     /// (as a `From` implementation would be)
+    #[allow(deprecated)]
     #[instrument(skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn from_uninit(
         host_funcs: Arc<Mutex<FunctionRegistry>>,
@@ -283,6 +285,7 @@ impl Sandbox {
         )
     }
 
+    #[allow(deprecated)]
     fn build_from_snapshot(
         snapshot: Arc<Snapshot>,
         host_funcs: Arc<Mutex<FunctionRegistry>>,

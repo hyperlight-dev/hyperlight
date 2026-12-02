@@ -40,6 +40,7 @@ impl SandboxSize {
         SandboxBuilder::from_file(simple_guest_as_pathbuf()).scratch_size(self.scratch_size())
     }
 
+    #[allow(deprecated)]
     fn scratch_size(&self) -> usize {
         match self {
             Self::Default => SandboxConfiguration::DEFAULT_SCRATCH_SIZE,
@@ -506,6 +507,7 @@ fn snapshots_benchmark(c: &mut Criterion) {
 
 /// Measure sandbox creation from snapshots and restore latency.
 /// Capture and host-function registration stay outside the timed regions.
+#[allow(deprecated)]
 fn retained_buffers_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("retained_buffers");
     let host_funcs = || {

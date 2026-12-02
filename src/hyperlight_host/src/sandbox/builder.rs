@@ -507,7 +507,7 @@ mod tests {
             Duration::from_micros(500)
         );
         assert_eq!(SandboxBuilder::INTERRUPT_VCPU_SIGRTMIN_OFFSET, 0);
-        assert_eq!(SandboxBuilder::DEFAULT_SCRATCH_SIZE, 0x58000);
+        assert_eq!(SandboxBuilder::DEFAULT_SCRATCH_SIZE, 0x64000);
         assert_eq!(SandboxBuilder::DEFAULT_G2H_QUEUE_SIZE, 64);
         assert_eq!(SandboxBuilder::DEFAULT_H2G_QUEUE_SIZE, 32);
         assert_eq!(SandboxBuilder::DEFAULT_G2H_BUFFER_SIZE, PAGE_SIZE);
