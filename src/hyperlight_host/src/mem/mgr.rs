@@ -13,9 +13,12 @@ use hyperlight_common::vmem::{BasicMapping, MappingKind};
 use tracing::{Span, instrument};
 
 use super::layout::SandboxMemoryLayout;
+#[cfg(kvm)]
+use super::shared_mem::SharedMemoryError;
 use super::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, SharedMemory};
 use super::virtq::{self, G2hConsumer, H2gConsumer, VirtqSnapshot};
 use crate::hypervisor::regs::CommonSpecialRegisters;
+use crate::hypervisor::virtual_machine::ScratchReset;
 use crate::mem::memory_region::MemoryRegion;
 #[cfg(crashdump)]
 use crate::mem::memory_region::{CrashDumpRegion, MemoryRegionFlags, MemoryRegionType};
@@ -950,7 +953,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
     )> {
         if snapshot.layout().get_scratch_size() != self.scratch_mem.mem_size() {
             let requests = self.guest_requests()?;
-            let memory = self.restore_snapshot(snapshot)?;
+            let memory = self.restore_snapshot(snapshot, ScratchReset::Replace)?;
             self.set_guest_requests(requests)?;
             return Ok(memory);
         }
@@ -1006,9 +1009,11 @@ impl SandboxMemoryManager<HostSharedMemory> {
     }
 
     /// Restore base memory after the caller checks snapshot compatibility.
+    /// The caller installs a new VM scratch mapping when the second value is `Some`.
     pub(crate) fn restore_snapshot(
         &mut self,
         snapshot: &Snapshot,
+        reset: ScratchReset,
     ) -> Result<(
         SnapshotMemoryBacking<GuestSharedMemory>,
         Option<GuestSharedMemory>,
@@ -1025,24 +1030,38 @@ impl SandboxMemoryManager<HostSharedMemory> {
         self.h2g_consumer = None;
 
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;
-        let new_scratch_size = snapshot.layout().get_scratch_size();
-        let gscratch = if new_scratch_size == self.scratch_mem.mem_size() {
-            // zero_or_replace picks the fastest zeroing strategy for
-            // the current platform (see SharedMemory::zero_or_replace).
-            self.scratch_mem.zero_or_replace()?
+        let size = snapshot.layout().get_scratch_size();
+        let reset = if size == self.scratch_mem.mem_size() {
+            reset
         } else {
-            let new_scratch_mem = ExclusiveSharedMemory::new_for_gpa(
-                new_scratch_size,
-                hyperlight_common::layout::scratch_base_gpa(new_scratch_size),
-            )?;
-            let (hscratch, gscratch) = new_scratch_mem.build();
-            // Even though this destroys the reference to the host
-            // side of the old scratch mapping, the VM should still
-            // own the reference to the guest side of the old scratch
-            // mapping, so it won't actually be deallocated until it
-            // has been unmapped from the VM.
-            self.scratch_mem = hscratch;
-            Some(gscratch)
+            ScratchReset::Replace
+        };
+        let gscratch = match reset {
+            ScratchReset::ZeroInPlace => {
+                self.scratch_mem.zero_in_place()?;
+                None
+            }
+            #[cfg(kvm)]
+            ScratchReset::Discard { fallback_to_zero } => {
+                match self.scratch_mem.discard_pages() {
+                    Err(SharedMemoryError::MadviseFailed(error)) if fallback_to_zero => {
+                        tracing::warn!(%error, "KVM scratch discard failed, zeroing in place");
+                        self.scratch_mem.zero_in_place()?;
+                    }
+                    result => result?,
+                }
+                None
+            }
+            ScratchReset::Replace => {
+                let memory = ExclusiveSharedMemory::new_for_gpa(
+                    size,
+                    hyperlight_common::layout::scratch_base_gpa(size),
+                )?;
+                let (host, guest) = memory.build();
+                // The VM holds the old scratch allocation until it is unmapped.
+                self.scratch_mem = host;
+                Some(guest)
+            }
         };
         self.apply_snapshot_metadata(snapshot);
         self.update_scratch_bookkeeping()?;

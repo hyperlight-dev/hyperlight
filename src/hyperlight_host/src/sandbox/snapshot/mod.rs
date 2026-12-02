@@ -1221,6 +1221,7 @@ mod tests {
 
     use super::SnapshotMemoryBacking;
     use crate::hypervisor::regs::CommonSpecialRegisters;
+    use crate::hypervisor::virtual_machine::ScratchReset;
     use crate::mem::exe::LoadInfo;
     use crate::mem::layout::SandboxMemoryLayout;
     use crate::mem::mgr::{
@@ -1524,7 +1525,9 @@ mod tests {
 
         let compacted = snapshot.compact(None).unwrap();
         for snapshot in [&snapshot, compacted.as_ref()] {
-            manager.restore_snapshot(snapshot).unwrap();
+            manager
+                .restore_snapshot(snapshot, ScratchReset::ZeroInPlace)
+                .unwrap();
             manager
                 .with_guest_memory(&[], |memory| {
                     for (root, gva, expected) in [
@@ -1648,7 +1651,8 @@ mod tests {
         .unwrap();
 
         // Restore snapshot A
-        mgr.restore_snapshot(&snapshot_a).unwrap();
+        mgr.restore_snapshot(&snapshot_a, ScratchReset::ZeroInPlace)
+            .unwrap();
         let mut restored = vec![0u8; pattern_a.len()];
         mgr.shared_mem
             .read_snapshot_gpa(SandboxMemoryLayout::BASE_ADDRESS as u64, &mut restored)
@@ -1656,7 +1660,8 @@ mod tests {
         assert_eq!(restored, pattern_a);
 
         // Restore snapshot B
-        mgr.restore_snapshot(&snapshot_b).unwrap();
+        mgr.restore_snapshot(&snapshot_b, ScratchReset::ZeroInPlace)
+            .unwrap();
         restored.fill(0);
         mgr.shared_mem
             .read_snapshot_gpa(SandboxMemoryLayout::BASE_ADDRESS as u64, &mut restored)

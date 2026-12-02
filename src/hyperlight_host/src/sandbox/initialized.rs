@@ -21,6 +21,7 @@ use super::snapshot::{Snapshot, SnapshotOptions};
 use crate::func::{ParameterTuple, SupportedReturnType};
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
+use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
@@ -591,7 +592,10 @@ impl Sandbox {
     }
 
     fn restore_memory_and_mappings(&mut self, snapshot: &Snapshot) -> Result<()> {
-        let (snapshot_mem, scratch_mem) = self.mem_mgr.restore_snapshot(snapshot)?;
+        let hypervisor = get_available_hypervisor().ok_or(HyperlightError::NoHypervisorFound())?;
+        let reset =
+            hypervisor.resolve_memory_reset_strategy(self.config.get_memory_reset_strategy())?;
+        let (snapshot_mem, scratch_mem) = self.mem_mgr.restore_snapshot(snapshot, reset)?;
         self.vm
             .update_snapshot_mapping(snapshot_mem)
             .map_err(HyperlightVmError::UpdateRegion)?;
@@ -1437,8 +1441,8 @@ mod tests {
     use crate::sandbox::SandboxConfiguration;
     use crate::sandbox::snapshot::{Snapshot, SnapshotOptions};
     use crate::{
-        GuestBinary, HyperlightError, Result, Sandbox, SandboxBuilder, SandboxStatus,
-        UninitializedSandbox,
+        GuestBinary, HyperlightError, MemoryResetStrategy, Result, Sandbox, SandboxBuilder,
+        SandboxStatus, UninitializedSandbox,
     };
 
     #[test]
@@ -1458,6 +1462,18 @@ mod tests {
 
     fn scratch(scratch_size: usize) -> SnapshotOptions {
         SnapshotOptions::default().scratch_size(scratch_size)
+    }
+
+    fn free_scratch_page(sandbox: &Sandbox) -> (u64, usize) {
+        let gpa = sandbox.mem_mgr.layout.get_transport_arena().base_addr()
+            - hyperlight_common::vmem::PAGE_SIZE as u64;
+        assert!(
+            gpa >= sandbox.mem_mgr.first_free_scratch_gpa()
+                + sandbox.mem_mgr.scratch_allocated_bytes().unwrap()
+        );
+        let base =
+            hyperlight_common::layout::scratch_base_gpa(sandbox.mem_mgr.scratch_mem.mem_size());
+        (gpa, usize::try_from(gpa - base).unwrap())
     }
 
     fn assert_virtq_attached(sbox: &Sandbox) {
@@ -2147,6 +2163,138 @@ mod tests {
         sbox.restore(snapshot).unwrap();
         let res: i32 = sbox.call("GetStatic", ()).unwrap();
         assert_eq!(res, 0);
+    }
+
+    #[test]
+    fn memory_reset_strategy_controls_restores() {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        let supports_discard = match get_available_hypervisor().unwrap() {
+            #[cfg(kvm)]
+            HypervisorType::Kvm => true,
+            #[cfg(mshv3)]
+            HypervisorType::Mshv => false,
+            #[cfg(target_os = "windows")]
+            HypervisorType::Whp => true,
+            #[cfg(hvf)]
+            HypervisorType::Hvf => false,
+        };
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::ZeroInPlace,
+            MemoryResetStrategy::Discard,
+        ] {
+            let result = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .scratch_size(2 << 20)
+                .memory_reset_strategy(strategy)
+                .build();
+            if strategy == MemoryResetStrategy::Discard && !supports_discard {
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::UnsupportedMemoryResetStrategy {
+                        strategy: MemoryResetStrategy::Discard,
+                    })
+                ));
+                let snapshot = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                    .build()
+                    .unwrap()
+                    .snapshot()
+                    .unwrap();
+                assert!(matches!(
+                    SandboxBuilder::from_snapshot(snapshot)
+                        .memory_reset_strategy(strategy)
+                        .build(),
+                    Err(HyperlightError::UnsupportedMemoryResetStrategy {
+                        strategy: MemoryResetStrategy::Discard,
+                    })
+                ));
+                continue;
+            }
+            let mut sandbox = result.unwrap();
+            let snapshot = sandbox.snapshot().unwrap();
+            let base = sandbox.mem_mgr.scratch_mem.base_addr();
+            let (gpa, offset) = free_scratch_page(&sandbox);
+            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0xff; 8]
+            );
+
+            sandbox.restore(snapshot).unwrap();
+
+            let replaces =
+                cfg!(target_os = "windows") && strategy != MemoryResetStrategy::ZeroInPlace;
+            assert_eq!(sandbox.mem_mgr.scratch_mem.base_addr() != base, replaces);
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0; 8]
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(kvm)]
+    fn locked_scratch_preserves_default_reset_fallback() {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+        use crate::mem::shared_mem::SharedMemoryError;
+
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+            return;
+        }
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::Discard,
+        ] {
+            let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .scratch_size(2 << 20)
+                .memory_reset_strategy(strategy)
+                .build()
+                .unwrap();
+            let snapshot = sandbox.snapshot().unwrap();
+            let (gpa, offset) = free_scratch_page(&sandbox);
+            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+            let address = (sandbox.mem_mgr.scratch_mem.base_addr() + offset) as *const libc::c_void;
+            let length = page_size::get();
+            // SAFETY: The page lies within the sandbox's live scratch allocation.
+            if unsafe { libc::mlock(address, length) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOMEM | libc::EAGAIN)
+                ) {
+                    tracing::warn!(%error, "Skipping locked scratch test: mlock unavailable");
+                    return;
+                }
+                panic!("mlock failed: {error}");
+            }
+
+            let result = sandbox.restore(snapshot);
+            // SAFETY: Equal-size KVM resets keep this scratch allocation mapped.
+            assert_eq!(unsafe { libc::munlock(address, length) }, 0);
+
+            if strategy == MemoryResetStrategy::Discard {
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::SharedMemory(SharedMemoryError::MadviseFailed(error)))
+                        if error.raw_os_error() == Some(libc::EINVAL)
+                ));
+                assert_eq!(sandbox.status(), SandboxStatus::Unrecoverable);
+            } else {
+                result.unwrap();
+                assert_eq!(sandbox.status(), SandboxStatus::Ready);
+                assert_eq!(
+                    sandbox
+                        .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                        .unwrap(),
+                    [0; 8]
+                );
+                assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
+            }
+        }
     }
 
     #[test]
