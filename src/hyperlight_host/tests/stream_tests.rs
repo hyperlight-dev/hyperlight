@@ -5,6 +5,8 @@
 
 #![cfg(feature = "streams")]
 
+extern crate alloc;
+
 use std::cell::Cell;
 use std::future::{pending, poll_fn};
 use std::pin::pin;
@@ -15,15 +17,28 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use std::{assert_matches, thread};
 
+use hyperlight_common::component::Negative;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::Bytes;
 use hyperlight_common::stream::{DEFAULT_WINDOW, MAX_STREAMS};
 use hyperlight_host::future::{self, FutureReader};
 use hyperlight_host::stream::{self, StreamError, StreamReader, StreamWriter};
-use hyperlight_host::{HyperlightError, SandboxBuilder};
+#[allow(deprecated)]
+use hyperlight_host::{
+    GuestBinary, HyperlightError, Sandbox, SandboxBuilder, UninitializedSandbox,
+};
+use hyperlight_testing::wit_guest_as_pathbuf;
 
 pub mod common; // pub to disable dead_code warning
 use crate::common::{with_c_sandbox, with_rust_sandbox, with_rust_sandbox_from};
+
+mod wit_bindings {
+    hyperlight_component_macro::host_bindgen!(wit: "../tests/rust_guests/witguest/streams.wit");
+}
+use crate::wit_bindings::test::streams::guest_streams::Framed;
+use crate::wit_bindings::test::streams::{
+    GuestStreams, HostStreams, Streams, StreamsExports, StreamsImports,
+};
 
 #[test]
 fn call_only_guest_rejects_a_reader_signature() {
@@ -1121,4 +1136,120 @@ fn host_function_reader_list_returns_to_its_origin() {
         assert_eq!(read_ended(&mut readers[0]), b"one");
         assert_eq!(read_ended(&mut readers[1]), b"two");
     });
+}
+
+/// The host functions of `streams.wit`.
+struct WitHost {}
+
+impl HostStreams<Negative> for WitHost {
+    fn swap(
+        &mut self,
+        a: StreamReader<u8>,
+        b: StreamReader<u8>,
+    ) -> (StreamReader<u8>, StreamReader<u8>) {
+        (b, a)
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl StreamsImports<Negative> for WitHost {
+    type HostStreams = Self;
+    fn host_streams(&mut self) -> &mut Self {
+        self
+    }
+}
+
+/// A WIT guest sandbox with the bindings of `streams.wit`.
+#[allow(deprecated)]
+fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
+    let guest = GuestBinary::FilePath(wit_guest_as_pathbuf());
+    let uninit = UninitializedSandbox::new(guest, None).unwrap();
+
+    Streams::instantiate(uninit, WitHost {}).unwrap()
+}
+
+#[test]
+fn wit_guest_function_returns_its_stream_parameter() {
+    let mut sandbox = wit_sandbox();
+    let mut output = sandbox
+        .guest_streams()
+        .forward(closed_stream(b"one"))
+        .unwrap();
+
+    assert_eq!(read_ended(&mut output), b"one");
+}
+
+/// The guest passes both streams to the host function, which swaps them.
+#[test]
+fn wit_host_function_swaps_streams() {
+    let mut sandbox = wit_sandbox();
+    let (mut a, mut b) = sandbox
+        .guest_streams()
+        .swap_on_host(closed_stream(b"one"), closed_stream(b"two"))
+        .unwrap();
+
+    assert_eq!(read_ended(&mut a), b"two");
+    assert_eq!(read_ended(&mut b), b"one");
+}
+
+#[test]
+fn wit_guest_function_reverses_a_stream_list() {
+    let mut sandbox = wit_sandbox();
+    let mut outputs = sandbox
+        .guest_streams()
+        .reverse(vec![closed_stream(b"one"), closed_stream(b"two")])
+        .unwrap();
+
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(read_ended(&mut outputs[0]), b"two");
+    assert_eq!(read_ended(&mut outputs[1]), b"one");
+}
+
+#[test]
+fn wit_guest_function_returns_some_stream() {
+    let mut sandbox = wit_sandbox();
+    let output = sandbox
+        .guest_streams()
+        .forward_option(Some(closed_stream(b"one")))
+        .unwrap();
+
+    let Some(mut output) = output else {
+        panic!("expected a stream");
+    };
+
+    assert_eq!(read_ended(&mut output), b"one");
+}
+
+#[test]
+fn wit_guest_function_returns_no_stream() {
+    let mut sandbox = wit_sandbox();
+
+    assert!(
+        sandbox
+            .guest_streams()
+            .forward_option(None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn wit_guest_function_returns_a_record_with_a_stream() {
+    let mut sandbox = wit_sandbox();
+    let framed = Framed {
+        name: "frame".to_string(),
+        body: closed_stream(b"one"),
+    };
+    let mut output = sandbox.guest_streams().forward_framed(framed).unwrap();
+
+    assert_eq!(output.name, "frame");
+    assert_eq!(read_ended(&mut output.body), b"one");
+}
+
+#[test]
+fn wit_guest_function_returns_a_produced_stream() {
+    let mut sandbox = wit_sandbox();
+    let mut output = sandbox.guest_streams().produce(b"one".to_vec()).unwrap();
+
+    assert_eq!(read_ended(&mut output), b"one");
 }

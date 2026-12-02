@@ -106,6 +106,7 @@ impl<'p, 'a> Ctx<'p, 'a> {
                 self.subtype_handleable_is_resource(ht2)?;
                 self.subtype_handleable(ht1, ht2)
             }
+            (Stream, Stream) => Ok(()),
             (Var(_, vt1), vt2) => self.subtype_value(vt1, vt2),
             (vt1, Var(_, vt2)) => self.subtype_value(vt1, vt2),
             _ => Err(Error::MismatchedValue(vt1.clone(), vt2.clone())),

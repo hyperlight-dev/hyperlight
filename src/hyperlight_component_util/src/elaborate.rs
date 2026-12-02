@@ -123,6 +123,15 @@ impl<'a> From<substitute::ClosingError> for Error<'a> {
     }
 }
 
+/// Whether `vt` is `u8`, possibly through type aliases.
+fn is_u8(vt: &Value) -> bool {
+    match vt {
+        Value::U(IntWidth::I8) => true,
+        Value::Var(_, vt) => is_u8(vt),
+        _ => false,
+    }
+}
+
 /// # Elaboration
 ///
 /// Most of this is a very direct translation of the specification
@@ -422,7 +431,15 @@ impl<'p, 'a> Ctx<'p, 'a> {
             ComponentDefinedType::FixedLengthList(vt, size) => {
                 Ok(Value::FixList(Box::new(self.elab_value(vt)?), *size))
             }
-            ComponentDefinedType::Future(_) | ComponentDefinedType::Stream(_) => {
+            ComponentDefinedType::Stream(vt) => {
+                let vt = vt.map(|vt| self.elab_value(&vt)).transpose()?;
+
+                match vt {
+                    Some(vt) if is_u8(&vt) => Ok(Value::Stream),
+                    _ => panic!("only stream<u8> is supported"),
+                }
+            }
+            ComponentDefinedType::Future(_) => {
                 panic!("async not yet supported")
             }
             ComponentDefinedType::Map(_, _) => {

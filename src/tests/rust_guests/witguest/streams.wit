@@ -1,0 +1,31 @@
+package test:streams;
+
+world streams {
+    import host-streams;
+    export guest-streams;
+}
+
+interface host-streams {
+    /// Returns `a` and `b` in swapped order.
+    swap: func(a: stream<u8>, b: stream<u8>) -> tuple<stream<u8>, stream<u8>>;
+}
+
+interface guest-streams {
+    record framed {
+        name: string,
+        body: stream<u8>,
+    }
+
+    /// Returns `s`.
+    forward: func(s: stream<u8>) -> stream<u8>;
+    /// Returns the host's `swap` of `a` and `b`.
+    swap-on-host: func(a: stream<u8>, b: stream<u8>) -> tuple<stream<u8>, stream<u8>>;
+    /// Returns `s` in reverse order.
+    reverse: func(s: list<stream<u8>>) -> list<stream<u8>>;
+    /// Returns `s`.
+    forward-option: func(s: option<stream<u8>>) -> option<stream<u8>>;
+    /// Returns `f`.
+    forward-framed: func(f: framed) -> framed;
+    /// Returns a stream of `data`.
+    produce: func(data: list<u8>) -> stream<u8>;
+}
