@@ -215,12 +215,12 @@ pub(super) struct OciSnapshotConfig {
     pub(super) snapshot_generation: u64,
     /// Persisted UUID of the whole snapshot.
     /// Overlay loading uses this identity rather than matching memory blobs alone.
-    pub(super) snapshot_id: String,
+    pub(super) snapshot_id: uuid::Uuid,
     /// Trusted ancestor snapshot UUIDs eligible as overlay bases.
     /// Capture inherits the source history; compaction replaces it with the
     /// chosen base's history and ID, or clears it when no base is chosen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) bases: Vec<String>,
+    pub(super) bases: Vec<uuid::Uuid>,
     /// Application-owned metadata keyed by namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) metadata: BTreeMap<String, serde_json::Value>,
@@ -447,8 +447,6 @@ impl OciSnapshotConfig {
     pub(super) fn validate_for_load(&self) -> crate::Result<()> {
         let mut ids = std::collections::HashSet::new();
         for id in std::iter::once(&self.snapshot_id).chain(&self.bases) {
-            let id = uuid::Uuid::parse_str(id)
-                .map_err(|e| crate::new_error!("invalid snapshot provenance ID: {}", e))?;
             if id.is_nil() {
                 return Err(crate::new_error!("snapshot provenance ID must not be nil"));
             }
@@ -836,7 +834,7 @@ mod tests {
     /// gating checks under test short-circuit before reading it.
     fn gating_config() -> OciSnapshotConfig {
         OciSnapshotConfig {
-            snapshot_id: uuid::Uuid::new_v4().to_string(),
+            snapshot_id: uuid::Uuid::new_v4(),
             bases: Vec::new(),
             hyperlight_version: "test".to_string(),
             arch: Arch::current(),

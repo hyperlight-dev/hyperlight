@@ -965,6 +965,10 @@ fn malformed_snapshot_provenance_is_rejected() {
     for (id, bases) in [
         (serde_json::json!("not-an-id"), serde_json::json!([])),
         (
+            serde_json::json!(snapshot.snapshot_memory().id.to_string()),
+            serde_json::json!(["not-an-id"]),
+        ),
+        (
             serde_json::json!(uuid::Uuid::nil().to_string()),
             serde_json::json!([]),
         ),

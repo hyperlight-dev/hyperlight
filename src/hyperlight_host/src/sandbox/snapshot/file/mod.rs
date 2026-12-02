@@ -723,14 +723,8 @@ impl Snapshot {
                 .ok_or_else(|| crate::new_error!("snapshot page-table blob is missing"))?,
             host_functions,
             snapshot_generation: self.state.snapshot_generation,
-            snapshot_id: self.state.memory.id.to_string(),
-            bases: self
-                .state
-                .memory
-                .bases
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            snapshot_id: self.state.memory.id,
+            bases: self.state.memory.bases.clone(),
             metadata: self.metadata.clone(),
         })
     }
@@ -973,16 +967,8 @@ impl Snapshot {
 
         // Validate the ABI before interpreting the layer layout.
         let cfg = load_config(&blobs_dir, cfg_desc, verify_blobs)?;
-        let id = uuid::Uuid::parse_str(&cfg.snapshot_id)
-            .map_err(|e| crate::new_error!("invalid snapshot ID: {}", e))?;
-        let bases = cfg
-            .bases
-            .iter()
-            .map(|id| uuid::Uuid::parse_str(id))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| crate::new_error!("invalid snapshot base ID: {}", e))?;
         if let Some(base) = base
-            && !bases.contains(&base.state.memory.id)
+            && !cfg.bases.contains(&base.state.memory.id)
         {
             return Err(crate::new_error!(
                 "snapshot does not declare the supplied snapshot as a base"
@@ -1166,8 +1152,8 @@ impl Snapshot {
         let memory = Arc::new(SnapshotMemory::new_with_provenance(
             data_layers,
             page_tables,
-            id,
-            bases,
+            cfg.snapshot_id,
+            cfg.bases,
         )?);
         // Hash after validating the layers so malformed snapshots fail
         // cheaply.
