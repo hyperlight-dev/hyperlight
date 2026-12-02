@@ -160,3 +160,46 @@ fn read_wit_type_accepts_inline_wit() {
 
     assert_eq!(kebab_name, "test:inline-bindgen/inline-world");
 }
+
+#[test]
+#[should_panic(expected = "only stream<u8> is supported")]
+fn read_wit_type_rejects_non_byte_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(s: stream<string>) -> stream<string>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "streams are not supported in wasmtime guest bindings")]
+fn wasmtime_guest_codegen_rejects_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(s: stream<u8>) -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                guest::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+}
