@@ -143,18 +143,12 @@ impl FunctionCall {
 
     /// Borrow reader parameters in their wire order.
     pub(crate) fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
-        self.parameters.iter().filter_map(|value| match value {
-            Value::StreamReader(reader) => Some(reader),
-            _ => None,
-        })
+        self.parameters.iter().flat_map(Value::readers)
     }
 
     /// Take reader parameters to commit their transfers.
     pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
-        self.parameters.into_iter().filter_map(|value| match value {
-            Value::StreamReader(reader) => Some(reader),
-            _ => None,
-        })
+        self.parameters.into_iter().flat_map(Value::into_readers)
     }
 }
 

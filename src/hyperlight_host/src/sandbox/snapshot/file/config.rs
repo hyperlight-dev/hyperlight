@@ -295,6 +295,7 @@ enum ValueTypeRepr {
     VecBytes,
     ByteChunks,
     StreamReader,
+    StreamReaders,
 }
 
 impl From<&ValueType> for ValueTypeRepr {
@@ -311,6 +312,7 @@ impl From<&ValueType> for ValueTypeRepr {
             ValueType::VecBytes => Self::VecBytes,
             ValueType::ByteChunks => Self::ByteChunks,
             ValueType::StreamReader => Self::StreamReader,
+            ValueType::StreamReaders => Self::StreamReaders,
         }
     }
 }
@@ -329,6 +331,7 @@ impl From<ValueTypeRepr> for ValueType {
             ValueTypeRepr::VecBytes => Self::VecBytes,
             ValueTypeRepr::ByteChunks => Self::ByteChunks,
             ValueTypeRepr::StreamReader => Self::StreamReader,
+            ValueTypeRepr::StreamReaders => Self::StreamReaders,
         }
     }
 }
@@ -699,6 +702,7 @@ mod tests {
             ValueType::VecBytes,
             ValueType::ByteChunks,
             ValueType::StreamReader,
+            ValueType::StreamReaders,
         ];
         for ty in variants {
             let back: ValueType = ValueTypeRepr::from(&ty).into();

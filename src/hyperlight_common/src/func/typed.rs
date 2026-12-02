@@ -43,6 +43,7 @@ macro_rules! for_each_value_type {
         $macro!(Vec<u8>, VecBytes);
         $macro!(Vec<$crate::func::Bytes>, ByteChunks);
         $macro!($crate::stream::StreamReader<u8>, StreamReader);
+        $macro!(Vec<$crate::stream::StreamReader<u8>>, StreamReaders);
     };
 }
 

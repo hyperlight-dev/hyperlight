@@ -23,6 +23,7 @@ pub enum FfiValueType {
     VecBytes,
     ByteChunks,
     StreamReader,
+    StreamReaders,
 }
 
 impl FfiValueType {
@@ -41,6 +42,7 @@ impl FfiValueType {
             Self::VecBytes => ValueType::VecBytes,
             Self::ByteChunks => ValueType::ByteChunks,
             Self::StreamReader => ValueType::StreamReader,
+            Self::StreamReaders => ValueType::StreamReaders,
         };
 
         Some(ty)
@@ -61,6 +63,7 @@ impl From<ValueType> for FfiValueType {
             ValueType::VecBytes => Self::VecBytes,
             ValueType::ByteChunks => Self::ByteChunks,
             ValueType::StreamReader => Self::StreamReader,
+            ValueType::StreamReaders => Self::StreamReaders,
         }
     }
 }
