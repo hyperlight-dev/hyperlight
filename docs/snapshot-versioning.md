@@ -34,9 +34,7 @@ A snapshot carries three independently evolvable version markers:
   the page tables, and transport geometry. Version 5 drops the heap size.
   Version 6 contains code and scratch geometry without init-data fields.
   Version 7 adds a required snapshot ID and optional inherited base IDs.
-  Version 6 remains readable without provenance; existing v6 readers reject
-  v7 by media type rather than interpreting a changed v6 schema.
-  Config v1 to v5 are incompatible with the current ABI.
+  Config v1 to v6 are rejected. Earlier snapshots must be regenerated.
 
 ABI 6 requires checkpoint readiness after guest initialization and permits
 H2G prefill to omit retained slots. Earlier snapshots must be regenerated.
@@ -78,14 +76,6 @@ records it for diagnostics and does not gate loading on it.
 
 The optional `metadata` field stores application-owned values by namespace.
 Writers omit an empty map, and readers treat a missing field as empty.
-
-## Compatibility cleanup
-
-Record compatibility paths here when a future hard snapshot break can remove
-them.
-
-Config v6 loading supplies no base provenance and assigns an in-memory snapshot
-ID. The next hard snapshot break may remove this compatibility path.
 
 ## Enforcement
 

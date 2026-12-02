@@ -140,10 +140,9 @@ target's checkpoint history. Both operations can recover save capacity after
 ancestry exceeds the config JSON size limit.
 
 These IDs are trusted declarations, not content digests or cryptographic proofs
-of ancestry, even with checked loading. Legacy v6 configs without provenance still
-load standalone, receiving a new in-memory ID. Save that base to persist its ID
-before relying on independently loaded copies for overlay. A layout without a
-matching base declaration cannot be overlaid.
+of ancestry, even with checked loading. Loading requires config v7 with a
+persisted snapshot ID. Earlier configs must be regenerated. A layout without
+a matching base declaration cannot be overlaid.
 
 Callers must keep loaded and published memory blobs immutable for the lifetime
 of these snapshots and outside writable guest mounts. Host-side mutation and

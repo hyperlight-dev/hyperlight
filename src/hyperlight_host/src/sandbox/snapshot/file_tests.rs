@@ -958,29 +958,7 @@ fn overlay_preserves_saved_base_identity_through_uncompacted_captures() {
 }
 
 #[test]
-fn config_v6_rejects_provenance_fields() {
-    let snapshot = create_snapshot();
-    let dir = tempfile::tempdir().unwrap();
-    let tag = OciTag::new("latest").unwrap();
-    snapshot.save(dir.path(), &tag).unwrap();
-    rewrite_manifest(dir.path(), |manifest| {
-        manifest["config"]["mediaType"] = super::file::MT_CONFIG_V6.into();
-        manifest["artifactType"] = super::file::MT_CONFIG_V6.into();
-    });
-    for checked in [false, true] {
-        let error = if checked {
-            Snapshot::checked_load(dir.path(), tag.clone())
-        } else {
-            Snapshot::load(dir.path(), tag.clone())
-        }
-        .err()
-        .unwrap();
-        assert!(error.to_string().contains("v6 cannot contain"), "{error}");
-    }
-}
-
-#[test]
-fn malformed_snapshot_provenance_is_rejected_and_legacy_layouts_load() {
+fn malformed_snapshot_provenance_is_rejected() {
     let snapshot = create_snapshot();
     let dir = tempfile::tempdir().unwrap();
     let tag = OciTag::new("latest").unwrap();
@@ -998,6 +976,7 @@ fn malformed_snapshot_provenance_is_rejected_and_legacy_layouts_load() {
             serde_json::Value::Null,
             serde_json::json!([snapshot.snapshot_memory().id.to_string()]),
         ),
+        (serde_json::Value::Null, serde_json::json!([])),
     ] {
         snapshot.save(dir.path(), &tag).unwrap();
         rewrite_config(dir.path(), |config| {
@@ -1013,21 +992,7 @@ fn malformed_snapshot_provenance_is_rejected_and_legacy_layouts_load() {
         config.as_object_mut().unwrap().remove("bases");
     });
     assert!(Snapshot::load(dir.path(), tag.clone()).is_err());
-    rewrite_manifest(dir.path(), |manifest| {
-        manifest["config"]["mediaType"] = super::file::MT_CONFIG_V6.into();
-        manifest["artifactType"] = super::file::MT_CONFIG_V6.into();
-    });
-    Snapshot::load(dir.path(), tag.clone()).unwrap();
-    let legacy = Snapshot::checked_load(dir.path(), tag.clone()).unwrap();
-    assert!(snapshot.load_overlay(dir.path(), tag.clone()).is_err());
-    legacy.save(dir.path(), &tag).unwrap();
-    assert_eq!(
-        Snapshot::load(dir.path(), tag)
-            .unwrap()
-            .snapshot_memory()
-            .id,
-        legacy.snapshot_memory().id
-    );
+    assert!(Snapshot::checked_load(dir.path(), tag).is_err());
 }
 
 #[test]
@@ -3212,16 +3177,22 @@ fn legacy_config_versions_rejected() {
         "application/vnd.hyperlight.snapshot.config.v3+json",
         "application/vnd.hyperlight.snapshot.config.v4+json",
         "application/vnd.hyperlight.snapshot.config.v5+json",
+        "application/vnd.hyperlight.snapshot.config.v6+json",
     ] {
         let (_dir, path) = save_for_mutation();
         rewrite_manifest(&path, |m| {
             m["config"]["mediaType"] = Value::from(media_type);
+            m["artifactType"] = Value::from(media_type);
         });
-        let err = unwrap_err_snapshot(Snapshot::checked_load(
-            &path,
-            OciTag::new("latest").unwrap(),
-        ));
-        assert_err_contains(err, "incompatible with snapshot ABI 12");
+        for checked in [false, true] {
+            let tag = OciTag::new("latest").unwrap();
+            let err = unwrap_err_snapshot(if checked {
+                Snapshot::checked_load(&path, tag)
+            } else {
+                Snapshot::load(&path, tag)
+            });
+            assert_err_contains(err, "incompatible with current config schema");
+        }
     }
 }
 

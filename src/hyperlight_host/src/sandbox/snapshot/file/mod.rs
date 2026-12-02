@@ -232,28 +232,6 @@ fn load_config(
     )?;
     let cfg: OciSnapshotConfig = serde_json::from_slice(&cfg_bytes)
         .map_err(|e| crate::new_error!("failed to parse Hyperlight config JSON: {}", e))?;
-    match cfg_desc.media_type().to_string().as_str() {
-        MT_CONFIG_V6 => {
-            let value: serde_json::Value = serde_json::from_slice(&cfg_bytes)
-                .map_err(|e| crate::new_error!("failed to parse legacy config JSON: {}", e))?;
-            if value.get("snapshot_id").is_some() || value.get("bases").is_some() {
-                return Err(crate::new_error!(
-                    "config v6 cannot contain snapshot provenance"
-                ));
-            }
-        }
-        MT_CONFIG_V7 => {
-            if cfg.snapshot_id.is_none() {
-                return Err(crate::new_error!("config v7 requires a snapshot ID"));
-            }
-        }
-        other => {
-            return Err(crate::new_error!(
-                "unsupported snapshot config media type {:?}",
-                other
-            ));
-        }
-    }
     cfg.validate_for_load()?;
     Ok(cfg)
 }
@@ -745,7 +723,7 @@ impl Snapshot {
                 .ok_or_else(|| crate::new_error!("snapshot page-table blob is missing"))?,
             host_functions,
             snapshot_generation: self.state.snapshot_generation,
-            snapshot_id: Some(self.state.memory.id.to_string()),
+            snapshot_id: self.state.memory.id.to_string(),
             bases: self
                 .state
                 .memory
@@ -953,19 +931,19 @@ impl Snapshot {
         // Loader dispatch on config media type.
         let cfg_media = cfg_desc.media_type().to_string();
         match cfg_media.as_str() {
-            MT_CONFIG_V6 | MT_CONFIG_V7 => {}
-            MT_CONFIG_V1 | MT_CONFIG_V2 | MT_CONFIG_V3 | MT_CONFIG_V4 | MT_CONFIG_V5 => {
+            MT_CONFIG_V7 => {}
+            MT_CONFIG_V1 | MT_CONFIG_V2 | MT_CONFIG_V3 | MT_CONFIG_V4 | MT_CONFIG_V5
+            | MT_CONFIG_V6 => {
                 return Err(crate::new_error!(
-                    "snapshot config media type {:?} is incompatible with snapshot ABI {}",
+                    "snapshot config media type {:?} is incompatible with current config schema {:?}",
                     cfg_media,
-                    SNAPSHOT_ABI_VERSION
+                    MT_CONFIG_CURRENT
                 ));
             }
             other => {
                 return Err(crate::new_error!(
-                    "unexpected config media type {:?} (supported: {:?}, {:?})",
+                    "unexpected config media type {:?} (supported: {:?})",
                     other,
-                    MT_CONFIG_V6,
                     MT_CONFIG_V7
                 ));
             }
@@ -995,13 +973,8 @@ impl Snapshot {
 
         // Validate the ABI before interpreting the layer layout.
         let cfg = load_config(&blobs_dir, cfg_desc, verify_blobs)?;
-        let id = cfg
-            .snapshot_id
-            .as_deref()
-            .map(uuid::Uuid::parse_str)
-            .transpose()
-            .map_err(|e| crate::new_error!("invalid snapshot ID: {}", e))?
-            .unwrap_or_else(uuid::Uuid::new_v4);
+        let id = uuid::Uuid::parse_str(&cfg.snapshot_id)
+            .map_err(|e| crate::new_error!("invalid snapshot ID: {}", e))?;
         let bases = cfg
             .bases
             .iter()

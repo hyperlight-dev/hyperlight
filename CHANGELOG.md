@@ -27,8 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
-* Snapshot writers emit config v7 with provenance. Config v6 remains readable
-  without provenance; the guest ABI and memory-layer encoding are unchanged.
+* **Breaking:** Snapshots require config v7 with a persisted snapshot ID.
+  Earlier configs must be regenerated. The guest ABI and memory-layer encoding
+  are unchanged.
 * Snapshot saving rejects detected memory-layer digest inconsistencies rather
   than repairing them. Checked saves reject corrupted existing blobs; both
   save modes reject wrong-length blobs and nonfiles without replacing them.
