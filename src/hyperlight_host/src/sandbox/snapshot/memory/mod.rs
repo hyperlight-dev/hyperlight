@@ -136,8 +136,18 @@ impl SnapshotBlob {
 
 impl SnapshotMemory {
     pub(crate) fn new(
+        layers: Box<[Arc<SnapshotBlob>]>,
+        page_tables: Arc<SnapshotBlob>,
+    ) -> Result<Self> {
+        Self::new_with_provenance(layers, page_tables, uuid::Uuid::new_v4(), Vec::new())
+    }
+
+    /// Assembles memory with the snapshot's validated persisted provenance.
+    pub(super) fn new_with_provenance(
         mut layers: Box<[Arc<SnapshotBlob>]>,
         page_tables: Arc<SnapshotBlob>,
+        id: uuid::Uuid,
+        bases: Vec<uuid::Uuid>,
     ) -> Result<Self> {
         if layers.is_empty() {
             return Err(new_error!("snapshot has no layers"));
@@ -172,8 +182,8 @@ impl SnapshotMemory {
         }
 
         Ok(Self {
-            id: uuid::Uuid::new_v4(),
-            bases: Vec::new(),
+            id,
+            bases,
             layers,
             page_tables,
         })

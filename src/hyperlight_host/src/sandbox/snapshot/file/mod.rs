@@ -1163,10 +1163,12 @@ impl Snapshot {
             .filter(|blob| blob.data_len() > 0)
             .cloned()
             .collect();
-        let mut memory = SnapshotMemory::new(data_layers, page_tables)?;
-        memory.id = id;
-        memory.bases = bases;
-        let memory = Arc::new(memory);
+        let memory = Arc::new(SnapshotMemory::new_with_provenance(
+            data_layers,
+            page_tables,
+            id,
+            bases,
+        )?);
         // Hash after validating the layers so malformed snapshots fail
         // cheaply.
         if verify_blobs {
