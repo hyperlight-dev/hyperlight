@@ -41,6 +41,8 @@ pub(crate) mod trace;
 pub use callable::Callable;
 /// Memory reset settings for a sandbox.
 pub use config::MemoryResetStrategy;
+/// Settings for one guest transport queue.
+pub use config::QueueConfig;
 /// Re-export for `SandboxConfiguration` type
 #[allow(deprecated)]
 pub use config::SandboxConfiguration;

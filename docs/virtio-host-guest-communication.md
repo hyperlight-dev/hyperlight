@@ -114,12 +114,12 @@ use hyperlight_host::SandboxBuilder;
 
 let sandbox = SandboxBuilder::from_file("guest.bin")
     .scratch_size(512 * 1024)
-    .g2h_queue_size(128)
-    .h2g_queue_size(16)
-    .g2h_buffer_size(8192)
-    .h2g_buffer_size(2048)
-    .g2h_pool_pages(16)
-    .h2g_pool_pages(6)
+    .guest_to_host_queue_size(128)
+    .host_to_guest_queue_size(16)
+    .guest_to_host_buffer_size(8192)
+    .host_to_guest_buffer_size(2048)
+    .guest_to_host_pool_pages(16)
+    .host_to_guest_pool_pages(6)
     .build()?;
 ```
 

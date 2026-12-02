@@ -30,6 +30,32 @@ pub(crate) mod defaults {
     pub(crate) const MAX_GUEST_MSRS: usize = 16;
 }
 
+/// Settings for one guest transport queue.
+///
+/// [`SandboxBuilder`](crate::SandboxBuilder) normalizes these settings when applied.
+/// The guest-to-host queue reserves an extra pool page for lower-tier buffers.
+///
+/// ```
+/// use hyperlight_host::{QueueConfig, SandboxBuilder};
+///
+/// let builder = SandboxBuilder::from_bytes([])
+///     .host_to_guest_queue(QueueConfig {
+///         queue_size: 64,
+///         ..SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG
+///     });
+/// assert_eq!(builder.get_host_to_guest_queue().queue_size, 64);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueConfig {
+    /// Descriptor count, rounded up to a power of two in `2..=32768`.
+    pub queue_size: usize,
+    /// Buffer capacity in bytes, clamped to `256..=u32::MAX`.
+    /// For the guest-to-host queue, this applies to upper-tier buffers.
+    pub buffer_size: usize,
+    /// Pool size in guest pages, raised to the minimum transport capacity.
+    pub pool_pages: usize,
+}
+
 /// Used for passing debug configuration to a sandbox
 #[cfg(gdb)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

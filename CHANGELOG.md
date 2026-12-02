@@ -5,10 +5,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
+* `QueueConfig` groups transport queue settings. `SandboxBuilder` accepts and
+  reports normalized settings for each direction.
+* `SandboxBuilder` exposes interrupt retry delay settings on macOS with HVF.
 * `SandboxBuilder::shared_mem_size`, the size of the region that guest
   addresses passed to `mapped_file_cow` must avoid.
 
 ### Changed
+* **Breaking:** `SandboxBuilder` queue methods and constants use
+  `host_to_guest` and `guest_to_host` direction names.
 * `SandboxBuilder` exposes sandbox configuration defaults.
   `SandboxConfiguration`, `UninitializedSandbox` and
   `MultiUseSandbox::from_snapshot` are deprecated.

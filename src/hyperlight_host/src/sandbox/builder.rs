@@ -16,7 +16,7 @@ use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::config::DebugInfo;
 #[cfg(target_arch = "x86_64")]
 use crate::sandbox::config::GuestMsrError;
-use crate::sandbox::config::defaults;
+use crate::sandbox::config::{QueueConfig, defaults};
 use crate::sandbox::host_funcs::FunctionEntry;
 use crate::sandbox::snapshot::Snapshot;
 use crate::sandbox::MemoryResetStrategy;
@@ -103,18 +103,30 @@ impl SandboxBuilder {
     pub const INTERRUPT_VCPU_SIGRTMIN_OFFSET: u8 = defaults::INTERRUPT_VCPU_SIGRTMIN_OFFSET;
     /// The default writable memory offered to the guest.
     pub const DEFAULT_SCRATCH_SIZE: usize = defaults::SCRATCH_SIZE;
-    /// The default G2H virtqueue descriptor count.
-    pub const DEFAULT_G2H_QUEUE_SIZE: usize = defaults::G2H_QUEUE_SIZE;
-    /// The default H2G virtqueue descriptor count.
-    pub const DEFAULT_H2G_QUEUE_SIZE: usize = defaults::H2G_QUEUE_SIZE;
-    /// The default G2H upper-tier buffer size.
-    pub const DEFAULT_G2H_BUFFER_SIZE: usize = defaults::G2H_BUFFER_SIZE;
-    /// The default H2G buffer size.
-    pub const DEFAULT_H2G_BUFFER_SIZE: usize = defaults::H2G_BUFFER_SIZE;
-    /// The default total number of G2H pool pages.
-    pub const DEFAULT_G2H_POOL_PAGES: usize = defaults::G2H_POOL_PAGES;
-    /// The default total number of H2G pool pages.
-    pub const DEFAULT_H2G_POOL_PAGES: usize = defaults::H2G_POOL_PAGES;
+    /// The default guest-to-host virtqueue descriptor count.
+    pub const DEFAULT_GUEST_TO_HOST_QUEUE_SIZE: usize = defaults::G2H_QUEUE_SIZE;
+    /// The default host-to-guest virtqueue descriptor count.
+    pub const DEFAULT_HOST_TO_GUEST_QUEUE_SIZE: usize = defaults::H2G_QUEUE_SIZE;
+    /// The default guest-to-host upper-tier buffer size.
+    pub const DEFAULT_GUEST_TO_HOST_BUFFER_SIZE: usize = defaults::G2H_BUFFER_SIZE;
+    /// The default host-to-guest buffer size.
+    pub const DEFAULT_HOST_TO_GUEST_BUFFER_SIZE: usize = defaults::H2G_BUFFER_SIZE;
+    /// The default total number of guest-to-host pool pages.
+    pub const DEFAULT_GUEST_TO_HOST_POOL_PAGES: usize = defaults::G2H_POOL_PAGES;
+    /// The default total number of host-to-guest pool pages.
+    pub const DEFAULT_HOST_TO_GUEST_POOL_PAGES: usize = defaults::H2G_POOL_PAGES;
+    /// The default guest-to-host queue settings.
+    pub const DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG: QueueConfig = QueueConfig {
+        queue_size: Self::DEFAULT_GUEST_TO_HOST_QUEUE_SIZE,
+        buffer_size: Self::DEFAULT_GUEST_TO_HOST_BUFFER_SIZE,
+        pool_pages: Self::DEFAULT_GUEST_TO_HOST_POOL_PAGES,
+    };
+    /// The default host-to-guest queue settings.
+    pub const DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG: QueueConfig = QueueConfig {
+        queue_size: Self::DEFAULT_HOST_TO_GUEST_QUEUE_SIZE,
+        buffer_size: Self::DEFAULT_HOST_TO_GUEST_BUFFER_SIZE,
+        pool_pages: Self::DEFAULT_HOST_TO_GUEST_POOL_PAGES,
+    };
     /// The maximum number of distinct guest MSRs that can be declared.
     #[cfg(target_arch = "x86_64")]
     pub const MAX_GUEST_MSRS: usize = defaults::MAX_GUEST_MSRS;
@@ -367,50 +379,88 @@ impl SandboxBuilder {
         self.cfg.get_memory_reset_strategy()
     }
 
-    /// Set the G2H virtqueue descriptor count.
+    /// Replace all guest-to-host queue settings, applying [`QueueConfig`] normalization.
+    pub fn guest_to_host_queue(mut self, config: QueueConfig) -> Self {
+        self.cfg.set_g2h_queue_size(config.queue_size);
+        self.cfg.set_g2h_buffer_size(config.buffer_size);
+        self.cfg.set_g2h_pool_pages(config.pool_pages);
+        self
+    }
+
+    /// The normalized guest-to-host queue settings requested for construction.
+    ///
+    /// A snapshot's layout overrides these settings during [`Self::build`].
+    pub fn get_guest_to_host_queue(&self) -> QueueConfig {
+        QueueConfig {
+            queue_size: self.cfg.get_g2h_queue_size(),
+            buffer_size: self.cfg.get_g2h_buffer_size(),
+            pool_pages: self.cfg.get_g2h_pool_pages(),
+        }
+    }
+
+    /// Replace all host-to-guest queue settings, applying [`QueueConfig`] normalization.
+    pub fn host_to_guest_queue(mut self, config: QueueConfig) -> Self {
+        self.cfg.set_h2g_queue_size(config.queue_size);
+        self.cfg.set_h2g_buffer_size(config.buffer_size);
+        self.cfg.set_h2g_pool_pages(config.pool_pages);
+        self
+    }
+
+    /// The normalized host-to-guest queue settings requested for construction.
+    ///
+    /// A snapshot's layout overrides these settings during [`Self::build`].
+    pub fn get_host_to_guest_queue(&self) -> QueueConfig {
+        QueueConfig {
+            queue_size: self.cfg.get_h2g_queue_size(),
+            buffer_size: self.cfg.get_h2g_buffer_size(),
+            pool_pages: self.cfg.get_h2g_pool_pages(),
+        }
+    }
+
+    /// Set the guest-to-host virtqueue descriptor count.
     ///
     /// Values are rounded up to a power of two in `2..=32768`.
-    pub fn g2h_queue_size(mut self, size: usize) -> Self {
+    pub fn guest_to_host_queue_size(mut self, size: usize) -> Self {
         self.cfg.set_g2h_queue_size(size);
         self
     }
 
-    /// Set the H2G virtqueue descriptor count.
+    /// Set the host-to-guest virtqueue descriptor count.
     ///
     /// Values are rounded up to a power of two in `2..=32768`.
-    pub fn h2g_queue_size(mut self, size: usize) -> Self {
+    pub fn host_to_guest_queue_size(mut self, size: usize) -> Self {
         self.cfg.set_h2g_queue_size(size);
         self
     }
 
-    /// Set the G2H upper-tier buffer capacity in bytes.
+    /// Set the guest-to-host upper-tier buffer capacity in bytes.
     ///
     /// Values are clamped to `256..=u32::MAX`. The pool grows if needed.
-    pub fn g2h_buffer_size(mut self, size: usize) -> Self {
+    pub fn guest_to_host_buffer_size(mut self, size: usize) -> Self {
         self.cfg.set_g2h_buffer_size(size);
         self
     }
 
-    /// Set the H2G buffer capacity in bytes.
+    /// Set the host-to-guest buffer capacity in bytes.
     ///
     /// Values are clamped to `256..=u32::MAX`. The pool grows if needed.
-    pub fn h2g_buffer_size(mut self, size: usize) -> Self {
+    pub fn host_to_guest_buffer_size(mut self, size: usize) -> Self {
         self.cfg.set_h2g_buffer_size(size);
         self
     }
 
-    /// Set the G2H pool size in guest pages.
+    /// Set the guest-to-host pool size in guest pages.
     ///
     /// The configured value is raised to the minimum transport capacity.
-    pub fn g2h_pool_pages(mut self, pages: usize) -> Self {
+    pub fn guest_to_host_pool_pages(mut self, pages: usize) -> Self {
         self.cfg.set_g2h_pool_pages(pages);
         self
     }
 
-    /// Set the H2G pool size in guest pages.
+    /// Set the host-to-guest pool size in guest pages.
     ///
     /// The configured value is raised to the minimum transport capacity.
-    pub fn h2g_pool_pages(mut self, pages: usize) -> Self {
+    pub fn host_to_guest_pool_pages(mut self, pages: usize) -> Self {
         self.cfg.set_h2g_pool_pages(pages);
         self
     }
@@ -433,14 +483,14 @@ impl SandboxBuilder {
     }
 
     /// Set how long to wait between attempts to signal the VCPU thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(kvm, mshv3, hvf))]
     pub fn interrupt_retry_delay(mut self, delay: Duration) -> Self {
         self.cfg.set_interrupt_retry_delay(delay);
         self
     }
 
     /// How long to wait between attempts to signal the VCPU thread.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(kvm, mshv3, hvf))]
     pub fn get_interrupt_retry_delay(&self) -> Duration {
         self.cfg.get_interrupt_retry_delay()
     }
@@ -498,7 +548,7 @@ mod tests {
     use hyperlight_testing::simple_guest_as_string;
     use tracing_core::LevelFilter;
 
-    use super::SandboxBuilder;
+    use super::{QueueConfig, SandboxBuilder};
 
     #[test]
     fn configuration_defaults_are_exposed() {
@@ -508,12 +558,12 @@ mod tests {
         );
         assert_eq!(SandboxBuilder::INTERRUPT_VCPU_SIGRTMIN_OFFSET, 0);
         assert_eq!(SandboxBuilder::DEFAULT_SCRATCH_SIZE, 0x64000);
-        assert_eq!(SandboxBuilder::DEFAULT_G2H_QUEUE_SIZE, 64);
-        assert_eq!(SandboxBuilder::DEFAULT_H2G_QUEUE_SIZE, 32);
-        assert_eq!(SandboxBuilder::DEFAULT_G2H_BUFFER_SIZE, PAGE_SIZE);
-        assert_eq!(SandboxBuilder::DEFAULT_H2G_BUFFER_SIZE, PAGE_SIZE);
-        assert_eq!(SandboxBuilder::DEFAULT_G2H_POOL_PAGES, 12);
-        assert_eq!(SandboxBuilder::DEFAULT_H2G_POOL_PAGES, 8);
+        assert_eq!(SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_SIZE, 64);
+        assert_eq!(SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_SIZE, 32);
+        assert_eq!(SandboxBuilder::DEFAULT_GUEST_TO_HOST_BUFFER_SIZE, PAGE_SIZE);
+        assert_eq!(SandboxBuilder::DEFAULT_HOST_TO_GUEST_BUFFER_SIZE, PAGE_SIZE);
+        assert_eq!(SandboxBuilder::DEFAULT_GUEST_TO_HOST_POOL_PAGES, 12);
+        assert_eq!(SandboxBuilder::DEFAULT_HOST_TO_GUEST_POOL_PAGES, 8);
         #[cfg(target_arch = "x86_64")]
         assert_eq!(SandboxBuilder::MAX_GUEST_MSRS, 16);
     }
@@ -613,12 +663,12 @@ mod tests {
     #[test]
     fn transport_settings_are_normalized() {
         let builder = SandboxBuilder::from_bytes([])
-            .g2h_queue_size(3)
-            .h2g_queue_size(usize::MAX)
-            .g2h_buffer_size(0)
-            .h2g_buffer_size(2 * PAGE_SIZE + 1)
-            .g2h_pool_pages(0)
-            .h2g_pool_pages(0);
+            .guest_to_host_queue_size(3)
+            .host_to_guest_queue_size(usize::MAX)
+            .guest_to_host_buffer_size(0)
+            .host_to_guest_buffer_size(2 * PAGE_SIZE + 1)
+            .guest_to_host_pool_pages(0)
+            .host_to_guest_pool_pages(0);
 
         assert_eq!(builder.cfg.get_g2h_queue_size(), 4);
         assert_eq!(builder.cfg.get_h2g_queue_size(), 32_768);
@@ -629,12 +679,82 @@ mod tests {
     }
 
     #[test]
+    fn whole_queue_settings_are_normalized_per_direction() {
+        let builder = SandboxBuilder::from_bytes([])
+            .guest_to_host_queue(QueueConfig {
+                queue_size: 3,
+                buffer_size: PAGE_SIZE + 1,
+                pool_pages: 0,
+            })
+            .host_to_guest_queue(QueueConfig {
+                queue_size: usize::MAX,
+                buffer_size: 0,
+                pool_pages: 0,
+            });
+
+        assert_eq!(
+            builder.get_guest_to_host_queue(),
+            QueueConfig {
+                queue_size: 4,
+                buffer_size: PAGE_SIZE + 1,
+                pool_pages: 3,
+            }
+        );
+        assert_eq!(
+            builder.get_host_to_guest_queue(),
+            QueueConfig {
+                queue_size: 32_768,
+                buffer_size: 256,
+                pool_pages: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn whole_queue_settings_replace_enlarged_pools() {
+        let builder = SandboxBuilder::from_bytes([])
+            .guest_to_host_buffer_size(16 * PAGE_SIZE)
+            .host_to_guest_buffer_size(16 * PAGE_SIZE)
+            .guest_to_host_queue(SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG);
+
+        assert_eq!(
+            builder.get_guest_to_host_queue(),
+            SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG
+        );
+        assert_eq!(
+            builder.get_host_to_guest_queue().buffer_size,
+            16 * PAGE_SIZE
+        );
+        assert_eq!(builder.get_host_to_guest_queue().pool_pages, 16);
+
+        let builder = builder
+            .host_to_guest_queue(SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG)
+            .guest_to_host_queue_size(3)
+            .host_to_guest_buffer_size(PAGE_SIZE + 1);
+
+        assert_eq!(
+            builder.get_guest_to_host_queue(),
+            QueueConfig {
+                queue_size: 4,
+                ..SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG
+            }
+        );
+        assert_eq!(
+            builder.get_host_to_guest_queue(),
+            QueueConfig {
+                buffer_size: PAGE_SIZE + 1,
+                ..SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG
+            }
+        );
+    }
+
+    #[test]
     fn transport_buffer_growth_raises_pool_minima() {
         let builder = SandboxBuilder::from_bytes([])
-            .g2h_pool_pages(0)
-            .h2g_pool_pages(0)
-            .g2h_buffer_size(PAGE_SIZE + 1)
-            .h2g_buffer_size(3 * PAGE_SIZE + 1);
+            .guest_to_host_pool_pages(0)
+            .host_to_guest_pool_pages(0)
+            .guest_to_host_buffer_size(PAGE_SIZE + 1)
+            .host_to_guest_buffer_size(3 * PAGE_SIZE + 1);
 
         assert_eq!(builder.cfg.get_g2h_buffer_size(), PAGE_SIZE + 1);
         assert_eq!(builder.cfg.get_h2g_buffer_size(), 3 * PAGE_SIZE + 1);

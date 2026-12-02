@@ -1649,8 +1649,8 @@ mod tests {
         let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .scratch_size(8 << 20)
             // Pin the default pool sizes so 32 holds always outnumber the slots.
-            .h2g_pool_pages(8)
-            .g2h_pool_pages(12)
+            .host_to_guest_pool_pages(8)
+            .guest_to_host_pool_pages(12)
             .host_function("HostEchoByteChunks", |v: Vec<Bytes>| v)
             .host_function("HostNoOp", || {})
             .build()
