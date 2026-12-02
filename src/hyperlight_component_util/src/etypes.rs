@@ -79,6 +79,8 @@ pub enum Value<'a> {
     Result(Box<Option<Value<'a>>>, Box<Option<Value<'a>>>),
     Own(Handleable),
     Borrow(Handleable),
+    /// `stream<u8>`, the only stream type that bindings support.
+    Stream,
     /// This records that a type variable was once here, and is used
     /// to enforce export namedness checks.
     Var(Option<Tyvar>, Box<Value<'a>>),

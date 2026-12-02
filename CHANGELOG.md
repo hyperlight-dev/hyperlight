@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `hyperlight_guest::future::produce`, which runs an async block in a guest task and returns a future of its outcome. `Ok` writes the value, and `Err` aborts the future. The task runs to completion even after the reader closes, so it never cuts short a stream it writes.
 * Guest and host functions return tuples of 2 to 32 values, such as a stream with a future of its outcome. An element is any built-in return type except `()` and tuples. A result moves at most `MAX_TRANSFERS` readers.
 * Guest and host functions take and return `Vec<StreamReader<u8>>`, a list of readers in order. Each reader in a list counts toward the `MAX_TRANSFERS` readers that a call or result moves.
+* `host_bindgen!` and `guest_bindgen!` map WIT `stream<u8>` to `StreamReader<u8>` in function parameters and results, including inside records, variants, lists, options, results and tuples. Bindings reject other stream element types. The C# and hyperlight-wasm guest bindings reject streams.
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.

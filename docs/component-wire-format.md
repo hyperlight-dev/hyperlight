@@ -13,6 +13,11 @@ parameter is a separate `VecBytes` argument holding the encoded value. The
 result is one `VecBytes` value. A function without a result returns an empty
 buffer.
 
+Stream readers travel next to the encoded values. If a parameter type holds a
+stream, a final `StreamReaders` argument lists the readers. If the result type
+holds a stream, the function returns a `Tuple` of the `VecBytes` result and a
+`StreamReaders` list.
+
 ## Function names
 
 | Function | Wire name | Example |
@@ -46,6 +51,7 @@ their parts with no alignment.
 | `enum` | `u32` case index |
 | `flags` | Bitset of `ceil(n / 8)` bytes. Flag `i` is bit `i % 8` of byte `i / 8`. Other bits are zero |
 | `own<R>`, `borrow<R>` | `u32` handle |
+| `stream<u8>` | `u32` reader index |
 
 Receivers read a nonzero `bool`, `option` tag or `result` tag as `true`,
 `some` or `err`. They ignore unused flag bits and trailing bytes.
@@ -58,10 +64,20 @@ passing `borrow<R>` adds it until the call returns. The guest returns a handle
 to give the value back or to lend it to a host method. Resources defined by the
 guest are not supported.
 
+## Streams
+
+A `stream<u8>` value is the index of its reader in the `StreamReaders` list of
+the parameters or the result. Each index appears at most once. Receivers drop
+readers that no value references, which closes them. Bindings reject other
+stream element types. The C# generator and the hyperlight-wasm guest runtime
+reject streams.
+
 ## Tests
 
 The Rust and C# host bindings are both tested against
 [`witguest`](../src/tests/rust_guests/witguest), which implements
-[`guest.wit`](../src/tests/rust_guests/witguest/guest.wit).
+[`guest.wit`](../src/tests/rust_guests/witguest/guest.wit). The Rust bindings
+test streams against its
+[`streams.wit`](../src/tests/rust_guests/witguest/streams.wit).
 [`edge.wit`](../src/tests/csharp_host/edge.wit) covers C# naming cases. After
 `just guests`, `just test-csharp-bindings` runs the C# tests.

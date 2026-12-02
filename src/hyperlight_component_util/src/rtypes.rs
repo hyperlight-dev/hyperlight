@@ -396,6 +396,13 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
                 }
             }
         },
+        Value::Stream => {
+            if s.is_wasmtime_guest {
+                panic!("streams are not supported in wasmtime guest bindings");
+            }
+
+            quote! { ::hyperlight_common::stream::StreamReader<u8> }
+        }
         Value::Var(Some(tv), _) => emit_var_ref(s, tv),
         Value::Var(None, _) => panic!("value type with recorded but unknown var"),
     }

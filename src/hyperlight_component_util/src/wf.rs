@@ -212,6 +212,7 @@ impl<'p, 'a> Ctx<'p, 'a> {
                     Err(Error::BorrowOutsideParam)
                 }
             }
+            Value::Stream => Ok(()),
             Value::Var(tv, vt) => tv
                 .as_ref()
                 .map(|tv| self.wf_type_bound(p.dtp, self.var_bound(tv)))
