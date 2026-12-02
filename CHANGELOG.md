@@ -36,6 +36,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   KVM and MSHV can map it with 2 MiB pages when transparent huge pages are set
   to `always`. First heap use is up to 10× faster on KVM.
 
+### Deprecated
+* The `hw-interrupts` feature is deprecated and we plan to remove it.
+  If you need it, please let us know at
+  https://github.com/hyperlight-dev/hyperlight/issues/2144.
+  Building with it requires `acknowledge-hw-interrupts-removal`.
+
 ### Fixed
 * Fix surrogate process creation for Windows paths containing Unicode or spaces.
 * Fix restore on WHP not rewinding the guest TSC on hosts with `TSC_ADJUST` support.

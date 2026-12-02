@@ -21,10 +21,27 @@
 //! [`hyperlight_guest`]: https://docs.rs/hyperlight_guest
 //! [`hyperlight_guest_bin`]: https://docs.rs/hyperlight_guest_bin
 //!
+//! ## Deprecated features
+//!
+//! We plan to remove the deprecated `hw-interrupts` feature.
+//! If you need it, please let us know at
+//! <https://github.com/hyperlight-dev/hyperlight/issues/2144>.
+//! Building with it requires `acknowledge-hw-interrupts-removal`.
+//! The acknowledgement feature alone enables no functionality.
 
 #![cfg_attr(not(any(test, debug_assertions)), warn(clippy::panic))]
 #![cfg_attr(not(any(test, debug_assertions)), warn(clippy::expect_used))]
 #![cfg_attr(not(any(test, debug_assertions)), warn(clippy::unwrap_used))]
+
+#[cfg(all(
+    feature = "hw-interrupts",
+    not(feature = "acknowledge-hw-interrupts-removal")
+))]
+compile_error!(concat!(
+    "The `hw-interrupts` feature is deprecated and we plan to remove it. ",
+    "If you need it, please let us know at https://github.com/hyperlight-dev/hyperlight/issues/2144. ",
+    "To keep using it for now, also enable `acknowledge-hw-interrupts-removal`."
+));
 
 #[cfg(feature = "build-metadata")]
 use std::sync::Once;

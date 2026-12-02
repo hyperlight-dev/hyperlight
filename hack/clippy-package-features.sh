@@ -65,6 +65,9 @@ echo "Testing $PACKAGE with default features..."
 
 # Test each additional feature individually
 for feature in $features; do
+    if [[ "$PACKAGE" == "hyperlight-host" && "$feature" == "hw-interrupts" ]]; then
+        feature="$feature,acknowledge-hw-interrupts-removal"
+    fi
     if [[ ${#REQUIRED_FEATURES[@]} -gt 0 ]]; then
         echo "Testing $PACKAGE with feature: $required_features_str,$feature"
         (set -x; "$CARGO" clippy -p "$PACKAGE" --all-targets --no-default-features --features "$required_features_str,$feature" --profile="$PROFILE" ${TRIPLE_ARG} -- -D warnings)
