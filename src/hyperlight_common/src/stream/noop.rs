@@ -91,6 +91,8 @@ impl NoopMux {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
     use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
@@ -117,6 +119,15 @@ mod tests {
         let err = FunctionCallResult::decode(&[0, 1, 9, 2, 0], &mut Segments::default(), &mut mux)
             .err()
             .unwrap();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn rejects_a_reader_list_return_type() {
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let call = call_returning::<Vec<StreamReader<u8>>>();
+
+        let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
         assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
     }
 

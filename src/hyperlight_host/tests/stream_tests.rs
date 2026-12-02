@@ -1068,3 +1068,57 @@ fn host_function_tuple_returns_to_its_origin() {
         );
     });
 }
+
+/// A reader of `data` whose writer has closed.
+fn closed_stream(data: &[u8]) -> StreamReader<u8> {
+    let (reader, mut writer) = stream::new();
+
+    assert_matches!(poll_once(writer.write_all(data)), Poll::Ready(Ok(())));
+    writer.close();
+    reader
+}
+
+/// Read the bytes that `reader` holds through the end of its stream.
+fn read_ended(reader: &mut StreamReader<u8>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+
+    assert!(
+        read_received(reader, &mut bytes),
+        "the stream has not ended"
+    );
+    bytes
+}
+
+/// The guest echoes each reader of a list. The echoes return in reverse order within the call.
+#[test]
+fn guest_function_echoes_a_reader_list_in_reverse() {
+    with_rust_sandbox(|mut sandbox| {
+        let inputs = vec![closed_stream(b"one"), closed_stream(b"two")];
+        let mut outputs: Vec<StreamReader<u8>> = sandbox.call("ReverseStreams", inputs).unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(read_ended(&mut outputs[0]), b"two");
+        assert_eq!(read_ended(&mut outputs[1]), b"one");
+    });
+}
+
+/// A reader list in a tuple returns to its origin in order.
+#[test]
+fn host_function_reader_list_returns_to_its_origin() {
+    let configure = |builder: SandboxBuilder| {
+        builder.host_function("HostStreams", || {
+            let readers = vec![closed_stream(b"one"), closed_stream(b"two")];
+            (b"hi".to_vec(), readers)
+        })
+    };
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        let (bytes, mut readers): (Vec<u8>, Vec<StreamReader<u8>>) =
+            sandbox.call("ForwardHostStreams", ()).unwrap();
+
+        assert_eq!(bytes, b"hi");
+        assert_eq!(readers.len(), 2);
+        assert_eq!(read_ended(&mut readers[0]), b"one");
+        assert_eq!(read_ended(&mut readers[1]), b"two");
+    });
+}

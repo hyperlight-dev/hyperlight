@@ -3,6 +3,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::slice;
 
 use anyhow::{Result, anyhow, bail};
 pub use bytes::Bytes;
@@ -95,21 +96,12 @@ impl FunctionCallResult {
 
     /// Borrow the returned readers in their wire order.
     pub fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
-        self.values().iter().filter_map(|value| match value {
-            Value::StreamReader(reader) => Some(reader),
-            _ => None,
-        })
+        self.values().iter().flat_map(Value::readers)
     }
 
     /// Take the returned readers to commit their transfers.
     pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
-        self.0
-            .into_iter()
-            .flatten()
-            .filter_map(|value| match value {
-                Value::StreamReader(reader) => Some(reader),
-                _ => None,
-            })
+        self.0.into_iter().flatten().flat_map(Value::into_readers)
     }
 
     /// Borrow the returned values in their wire order. An error has none.
@@ -167,6 +159,35 @@ pub enum Value {
     /// A stream reader, which moves to the receiver.
     #[cfg_attr(feature = "fuzzing", arbitrary(skip))]
     StreamReader(StreamReader<u8>),
+    /// Stream readers in order, which move to the receiver.
+    ///
+    /// Meant for bindings generated from WIT, where the reader count can depend on the value,
+    /// as with `option<stream<u8>>`. Use [`Self::StreamReader`] values for a fixed count, so
+    /// the signature checks it.
+    #[cfg_attr(feature = "fuzzing", arbitrary(skip))]
+    StreamReaders(Vec<StreamReader<u8>>),
+}
+
+impl Value {
+    /// Borrow the readers this value holds.
+    pub(crate) fn readers(&self) -> &[StreamReader<u8>] {
+        match self {
+            Self::StreamReader(reader) => slice::from_ref(reader),
+            Self::StreamReaders(readers) => readers,
+            _ => &[],
+        }
+    }
+
+    /// Take the readers this value holds.
+    pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
+        let (reader, readers) = match self {
+            Self::StreamReader(reader) => (Some(reader), Vec::new()),
+            Self::StreamReaders(readers) => (None, readers),
+            _ => (None, Vec::new()),
+        };
+
+        reader.into_iter().chain(readers)
+    }
 }
 
 /// Function arguments or results in order. Up to two are stored without allocating.
@@ -198,15 +219,18 @@ pub enum ValueType {
     ByteChunks,
     /// A stream reader.
     StreamReader,
+    /// Stream readers in order. See [`Value::StreamReaders`].
+    StreamReaders,
 }
 
 /// The type of each value in order. Up to two are stored without allocating.
 pub type ValueTypes = SmallVec<[ValueType; 2]>;
 
 impl ValueType {
-    /// A reader result requires stream support even when the call takes no readers.
+    /// A reader or reader list result requires stream support even when the call takes no
+    /// readers.
     pub(crate) fn check_supported(self) -> Result<()> {
-        if !cfg!(feature = "streams") && self == Self::StreamReader {
+        if !cfg!(feature = "streams") && matches!(self, Self::StreamReader | Self::StreamReaders) {
             return Err(crate::stream::ProtocolError::Disabled.into());
         }
 
@@ -280,6 +304,7 @@ where
             chunked: true,
         } => Value::ByteChunks(decode_byte_chunks(length, externals)?),
         WireValue::StreamReader(xfer) => Value::StreamReader(streams.recv_transfer(xfer)?),
+        WireValue::StreamReaders(list) => Value::StreamReaders(list.recv(streams)?),
     })
 }
 
@@ -298,6 +323,7 @@ impl From<&Value> for ValueType {
             Value::VecBytes(_) => ValueType::VecBytes,
             Value::ByteChunks(_) => ValueType::ByteChunks,
             Value::StreamReader(_) => ValueType::StreamReader,
+            Value::StreamReaders(_) => ValueType::StreamReaders,
         }
     }
 }
