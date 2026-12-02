@@ -5,11 +5,11 @@ use std::cmp::min;
 use std::io::Write;
 use std::path::PathBuf;
 
-use chrono;
 use elfcore::{
     ArchComponentState, ArchState, CoreDumpBuilder, CoreError, Elf64_Auxv, ProcessInfoSource,
     ReadProcessMemory, ThreadView, VaProtection, VaRegion,
 };
+use jiff::ZonedDateTime;
 
 use crate::hypervisor::hyperlight_vm::HyperlightVm;
 use crate::mem::memory_region::{CrashDumpRegion, MemoryRegionFlags};
@@ -295,9 +295,8 @@ pub(crate) fn generate_crashdump(
 /// Returns:
 /// * `PathBuf`: The file path for the core dump file.
 fn core_dump_file_path(dump_dir: Option<PathBuf>) -> PathBuf {
-    // Generate timestamp string for the filename using chrono
-    let timestamp = chrono::Local::now()
-        .format("%Y%m%d_T%H%M%S%.3f")
+    let timestamp = ZonedDateTime::now()
+        .strftime("%Y%m%d_T%H%M%S.%3f")
         .to_string();
 
     // Determine the output directory based on environment variable
@@ -364,6 +363,29 @@ fn checked_core_dump(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_crashdump_file_path_timestamp() {
+        let path = core_dump_file_path(None);
+        let filename = path.file_name().unwrap().to_str().unwrap();
+        let timestamp = filename
+            .strip_prefix("hl_core_")
+            .unwrap()
+            .strip_suffix(".elf")
+            .unwrap();
+
+        assert_eq!(timestamp.len(), 20);
+        assert_eq!(&timestamp[8..10], "_T");
+        assert_eq!(&timestamp[16..17], ".");
+        assert!(
+            timestamp[..8]
+                .bytes()
+                .chain(timestamp[10..16].bytes())
+                .chain(timestamp[17..].bytes())
+                .all(|byte| byte.is_ascii_digit())
+        );
+        jiff::civil::DateTime::strptime("%Y%m%d_T%H%M%S.%3f", timestamp).unwrap();
+    }
 
     /// Test the core_dump_file_path function when the environment variable is set to an existing
     /// directory
