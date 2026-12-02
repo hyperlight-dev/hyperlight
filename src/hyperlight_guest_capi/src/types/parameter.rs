@@ -116,7 +116,7 @@ impl OwnedFfiParameter {
                     FfiParameterOwner::ByteChunks { _value: owner },
                 )
             }
-            ParameterValue::StreamReader(_) => {
+            ParameterValue::StreamReader(_) | ParameterValue::StreamReaders(_) => {
                 return Err(HyperlightGuestError::new(
                     ErrorCode::UnsupportedParameterType,
                     "C guest functions cannot receive stream readers".into(),
@@ -160,7 +160,9 @@ impl FfiParameter {
                 // SAFETY: required by the caller.
                 ParameterValue::ByteChunks(unsafe { self.value.ByteChunks.copy_to_bytes() })
             }
-            ParameterType::StreamReader => panic!("C guests cannot send stream readers"),
+            ParameterType::StreamReader | ParameterType::StreamReaders => {
+                panic!("C guests cannot send stream readers")
+            }
         }
     }
 }

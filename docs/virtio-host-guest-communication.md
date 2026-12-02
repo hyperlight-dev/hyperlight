@@ -236,6 +236,7 @@ message.
 A logical message may span several descriptors or several H2G receive buffers.
 
 A reader value carries its stream ID and consumed byte position inline.
+A reader list carries them for each reader in order.
 Returning a reader to its origin resumes at that position.
 
 The guest reads control data directly when it occupies one segment. It copies

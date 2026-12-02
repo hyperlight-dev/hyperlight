@@ -5,16 +5,19 @@
 //!
 //! Control data is one postcard call or result. The message header records its
 //! length. Byte values travel as external values, and control data carries their
-//! length. A stream reader carries its stream ID and consumed position. A tuple
-//! result carries its elements as a sequence, like call parameters.
+//! length. A stream reader carries its stream ID and consumed position, and a
+//! reader list carries a sequence of them. A tuple result carries its elements as
+//! a sequence, like call parameters.
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use core::{fmt, slice};
 
 use anyhow::{Result, anyhow, bail};
 use postcard::ser_flavors::Size;
+use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeSeq};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::codec::ExternalValueSource;
 use super::function_types::{
@@ -22,7 +25,7 @@ use super::function_types::{
 };
 use super::guest_error::GuestError;
 use super::util::byte_chunks_len;
-use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, StreamReader, Transfer};
+use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, StreamReader, Transfer, Transfers};
 
 /// One control value. Variant order is the wire tag.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +41,7 @@ pub(super) enum WireValue<'a> {
     Void,
     ExternalBytes { length: u64, chunked: bool },
     StreamReader(Transfer),
+    StreamReaders(TransferList),
 }
 
 impl<'a> WireValue<'a> {
@@ -67,6 +71,9 @@ impl<'a> WireValue<'a> {
             },
             ParameterValue::StreamReader(_) => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
+            }
+            ParameterValue::StreamReaders(readers) => {
+                Self::StreamReaders(TransferList::take(readers.len(), xfers)?)
             }
         })
     }
@@ -100,8 +107,86 @@ impl<'a> WireValue<'a> {
             ReturnValue::StreamReader(_) => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
             }
+            ReturnValue::StreamReaders(readers) => {
+                Self::StreamReaders(TransferList::take(readers.len(), xfers)?)
+            }
             ReturnValue::Tuple(_) => bail!("A tuple cannot hold a tuple"),
         })
+    }
+
+    /// The reader transfers this value carries, in order.
+    fn transfers(&self) -> &[Transfer] {
+        match self {
+            Self::StreamReader(xfer) => slice::from_ref(xfer),
+            Self::StreamReaders(list) => &list.0,
+            _ => &[],
+        }
+    }
+}
+
+/// The transfers of a reader list. Decoding rejects a list of more than [`MAX_TRANSFERS`].
+#[derive(Debug, PartialEq)]
+pub(crate) struct TransferList(pub(crate) Transfers);
+
+impl TransferList {
+    /// Take the next `count` prepared transfers.
+    fn take(count: usize, xfers: &mut impl Iterator<Item = Transfer>) -> Result<Self> {
+        let list: Transfers = xfers.by_ref().take(count).collect();
+
+        if list.len() < count {
+            bail!("Missing transfer");
+        }
+
+        Ok(Self(list))
+    }
+
+    /// Receive the readers in order. A failure drops the readers received so far, which closes
+    /// them.
+    pub(crate) fn recv(&self, streams: &mut Mux) -> Result<Vec<StreamReader<u8>>, ProtocolError> {
+        self.0
+            .iter()
+            .map(|&xfer| streams.recv_transfer(xfer))
+            .collect()
+    }
+}
+
+impl Serialize for TransferList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for TransferList {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        deserializer.deserialize_seq(TransferListVisitor)
+    }
+}
+
+/// Reads a [`TransferList`], failing at the transfer past [`MAX_TRANSFERS`].
+struct TransferListVisitor;
+
+impl<'de> Visitor<'de> for TransferListVisitor {
+    type Value = TransferList;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(formatter, "at most {MAX_TRANSFERS} transfers")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> core::result::Result<Self::Value, A::Error> {
+        let mut xfers = Transfers::new();
+
+        while let Some(xfer) = seq.next_element()? {
+            if xfers.len() == MAX_TRANSFERS {
+                return Err(A::Error::invalid_length(MAX_TRANSFERS + 1, &self));
+            }
+
+            xfers.push(xfer);
+        }
+
+        Ok(TransferList(xfers))
     }
 }
 
@@ -162,7 +247,7 @@ pub(super) struct CallHead<'a> {
 ///
 /// External byte values are taken from `externals` in parameter order. Readers receive their
 /// transfers through `streams` in parameter order. A message moves at most [`MAX_TRANSFERS`]
-/// readers, so the reader past it fails before its transfer is received.
+/// readers, so the value that passes it fails before any of its transfers is received.
 pub(super) fn decode_call<'a, S>(
     value: &'a [u8],
     externals: &mut S,
@@ -182,13 +267,10 @@ where
 
     for _ in 0..count {
         let value = WireValue::deserialize(&mut deserializer)?;
+        reader_cnt += value.transfers().len();
 
-        if matches!(value, WireValue::StreamReader(_)) {
-            if reader_cnt == MAX_TRANSFERS {
-                return Err(ProtocolError::Transfer.into());
-            }
-
-            reader_cnt += 1;
+        if reader_cnt > MAX_TRANSFERS {
+            return Err(ProtocolError::Transfer.into());
         }
 
         params.push(decode_parameter_value(value, externals, streams)?);
@@ -216,10 +298,11 @@ pub(super) enum WireResult<'a, T> {
     Tuple(T),
 }
 
-/// A tuple element as read from control data, or the reader its transfer gave.
+/// A tuple element as read from control data, or the readers its transfers gave.
 enum Element<'a> {
     Wire(WireValue<'a>),
     Reader(StreamReader<u8>),
+    Readers(Vec<StreamReader<u8>>),
 }
 
 /// Decode a result and convert its value.
@@ -243,11 +326,11 @@ where
         for _ in 0..count {
             let value = WireValue::deserialize(&mut deserializer)?;
 
-            match value {
-                WireValue::Void => bail!("Void is not a valid tuple element"),
-                WireValue::StreamReader(_) => reader_cnt += 1,
-                _ => {}
+            if matches!(value, WireValue::Void) {
+                bail!("Void is not a valid tuple element");
             }
+
+            reader_cnt += value.transfers().len();
 
             if reader_cnt > MAX_TRANSFERS {
                 return Err(ProtocolError::Transfer.into());
@@ -286,8 +369,14 @@ where
     S: ExternalValueSource + ?Sized,
 {
     for element in &mut elems {
-        if let Element::Wire(WireValue::StreamReader(xfer)) = *element {
-            *element = Element::Reader(streams.recv_transfer(xfer)?);
+        match element {
+            Element::Wire(WireValue::StreamReader(xfer)) => {
+                *element = Element::Reader(streams.recv_transfer(*xfer)?);
+            }
+            Element::Wire(WireValue::StreamReaders(list)) => {
+                *element = Element::Readers(list.recv(streams)?);
+            }
+            _ => {}
         }
     }
 
@@ -296,6 +385,7 @@ where
         .map(|element| match element {
             Element::Wire(value) => decode_return_value(value, externals, streams),
             Element::Reader(reader) => Ok(ReturnValue::StreamReader(reader)),
+            Element::Readers(readers) => Ok(ReturnValue::StreamReaders(readers)),
         })
         .collect()
 }

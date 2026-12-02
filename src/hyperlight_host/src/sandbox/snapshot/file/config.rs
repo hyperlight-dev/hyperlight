@@ -287,6 +287,7 @@ enum ParameterTypeRepr {
     VecBytes,
     ByteChunks,
     StreamReader,
+    StreamReaders,
 }
 
 /// JSON-friendly mirror of
@@ -307,6 +308,7 @@ enum ReturnTypeRepr {
     ByteChunks,
     StreamReader,
     Tuple,
+    StreamReaders,
 }
 
 impl From<&ParameterType> for ParameterTypeRepr {
@@ -323,6 +325,7 @@ impl From<&ParameterType> for ParameterTypeRepr {
             ParameterType::VecBytes => Self::VecBytes,
             ParameterType::ByteChunks => Self::ByteChunks,
             ParameterType::StreamReader => Self::StreamReader,
+            ParameterType::StreamReaders => Self::StreamReaders,
         }
     }
 }
@@ -341,6 +344,7 @@ impl From<ParameterTypeRepr> for ParameterType {
             ParameterTypeRepr::VecBytes => Self::VecBytes,
             ParameterTypeRepr::ByteChunks => Self::ByteChunks,
             ParameterTypeRepr::StreamReader => Self::StreamReader,
+            ParameterTypeRepr::StreamReaders => Self::StreamReaders,
         }
     }
 }
@@ -361,6 +365,7 @@ impl From<&ReturnType> for ReturnTypeRepr {
             ReturnType::ByteChunks => Self::ByteChunks,
             ReturnType::StreamReader => Self::StreamReader,
             ReturnType::Tuple => Self::Tuple,
+            ReturnType::StreamReaders => Self::StreamReaders,
         }
     }
 }
@@ -381,6 +386,7 @@ impl From<ReturnTypeRepr> for ReturnType {
             ReturnTypeRepr::ByteChunks => Self::ByteChunks,
             ReturnTypeRepr::StreamReader => Self::StreamReader,
             ReturnTypeRepr::Tuple => Self::Tuple,
+            ReturnTypeRepr::StreamReaders => Self::StreamReaders,
         }
     }
 }
@@ -748,6 +754,7 @@ mod tests {
             ParameterType::VecBytes,
             ParameterType::ByteChunks,
             ParameterType::StreamReader,
+            ParameterType::StreamReaders,
         ];
         for p in variants {
             let back: ParameterType = ParameterTypeRepr::from(&p).into();
@@ -773,6 +780,7 @@ mod tests {
             ReturnType::ByteChunks,
             ReturnType::StreamReader,
             ReturnType::Tuple,
+            ReturnType::StreamReaders,
         ];
         for r in variants {
             let back: ReturnType = ReturnTypeRepr::from(&r).into();

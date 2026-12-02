@@ -552,6 +552,12 @@ fn echo_stream(mut input: StreamReader<u8>) -> StreamReader<u8> {
     })
 }
 
+/// Return a reader of each input's bytes, in reverse order.
+#[guest_function("ReverseStreams")]
+fn reverse_streams(inputs: Vec<StreamReader<u8>>) -> Vec<StreamReader<u8>> {
+    inputs.into_iter().rev().map(echo_stream).collect()
+}
+
 /// Fill a window, then panic after the host returns credit.
 #[guest_function("StreamPanic")]
 fn stream_panic() -> StreamReader<u8> {
@@ -852,6 +858,15 @@ fn host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<String>)>;
 #[guest_function("ForwardHostTuple")]
 fn forward_host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<String>)> {
     host_tuple()
+}
+
+#[host_function("HostStreams")]
+fn host_streams() -> Result<(Vec<u8>, Vec<StreamReader<u8>>)>;
+
+/// Return the tuple that the host function `HostStreams` returns.
+#[guest_function("ForwardHostStreams")]
+fn forward_host_streams() -> Result<(Vec<u8>, Vec<StreamReader<u8>>)> {
+    host_streams()
 }
 
 #[guest_function("EchoI32")]

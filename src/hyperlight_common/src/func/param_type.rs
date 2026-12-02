@@ -41,6 +41,7 @@ macro_rules! for_each_param_type {
         $macro!(Vec<u8>, VecBytes);
         $macro!(Vec<Bytes>, ByteChunks);
         $macro!(StreamReader<u8>, StreamReader);
+        $macro!(Vec<StreamReader<u8>>, StreamReaders);
     };
 }
 

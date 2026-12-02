@@ -60,7 +60,7 @@ mod tests {
     use crate::flatbuffer_wrappers::function_types::{
         FunctionCallResult, ParameterValue, ReturnType, ReturnValue,
     };
-    use crate::flatbuffer_wrappers::wire::{WireResult, WireValue};
+    use crate::flatbuffer_wrappers::wire::{TransferList, WireResult, WireValue};
     use crate::stream::{
         self, DEFAULT_WINDOW, MAX_TRANSFERS, Mux, ProtocolError, Side, StreamError, StreamId,
         StreamReader, StreamWriter, Transfer,
@@ -129,6 +129,11 @@ mod tests {
     /// Poll one write to `writer`.
     fn write(writer: &mut StreamWriter<u8>) -> Poll<Result<usize, StreamError>> {
         pin!(writer.write(b"x")).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A reader list of `xfers`.
+    fn list(xfers: impl IntoIterator<Item = Transfer>) -> WireValue<'static> {
+        WireValue::StreamReaders(TransferList(xfers.into_iter().collect()))
     }
 
     #[test]
@@ -242,6 +247,114 @@ mod tests {
         assert_eq!(values[2], ReturnValue::Int(1));
         assert_matches!(&values[3], ReturnValue::StreamReader(b) if Arc::ptr_eq(b.pipe(), &b_pipe));
         assert_eq!(values[4], ReturnValue::ByteChunks(chunks()));
+    }
+
+    #[test]
+    fn reader_lists_move_in_order_and_return_to_origin() {
+        let (mut host, mut guest) = pair();
+        let (a, _a) = stream::new();
+        let (b, _b) = stream::new();
+        let a_pipe = Arc::clone(a.pipe());
+        let b_pipe = Arc::clone(b.pipe());
+
+        let call = FunctionCall::new(
+            "f".to_string(),
+            Some(vec![
+                ParameterValue::StreamReaders(vec![a, b]),
+                ParameterValue::Int(1),
+                ParameterValue::StreamReaders(Vec::new()),
+            ]),
+            FunctionCallType::Guest,
+            ReturnType::StreamReaders,
+        );
+        let (_, control, mut externals) =
+            publish(PendingMessage::new_call(call, 1, &mut host).unwrap());
+
+        #[rustfmt::skip]
+        let expected = [
+            1, b'f', 0, 12, // name, guest, ReturnType::StreamReaders
+            3,              // parameter count
+            11, 2,          // StreamReaders of 2
+            2, 0, 4, 0,     // host sids 1 and 2 at position 0
+            0, 2,           // Int(1)
+            11, 0,          // StreamReaders of 0
+        ];
+        assert_eq!(control, expected);
+
+        let mut params = FunctionCall::decode(&control, &mut externals, &mut guest)
+            .unwrap()
+            .parameters
+            .unwrap();
+
+        assert_eq!(
+            params.pop(),
+            Some(ParameterValue::StreamReaders(Vec::new()))
+        );
+        assert_eq!(params.pop(), Some(ParameterValue::Int(1)));
+
+        let mut readers = Vec::<StreamReader<u8>>::try_from(params.pop().unwrap()).unwrap();
+        readers.reverse();
+
+        let result = FunctionCallResult::new(Ok(ReturnValue::StreamReaders(readers)));
+        let (_, control, mut externals) =
+            publish(PendingMessage::new_result(result, 1, &mut guest).unwrap());
+
+        // Ok, StreamReaders of 2, host sids 2 and 1 at position 0.
+        assert_eq!(control, [0, 11, 2, 4, 0, 2, 0]);
+
+        let result = FunctionCallResult::decode(&control, &mut externals, &mut host).unwrap();
+        let readers = Vec::<StreamReader<u8>>::try_from(result.into_inner().unwrap()).unwrap();
+
+        assert_eq!(readers.len(), 2);
+        assert!(Arc::ptr_eq(readers[0].pipe(), &b_pipe));
+        assert!(Arc::ptr_eq(readers[1].pipe(), &a_pipe));
+    }
+
+    #[test]
+    fn reader_lists_travel_in_tuples() {
+        let (mut host, mut guest) = pair();
+        let (a, _a) = stream::new();
+        let (b, _b) = stream::new();
+        let a_pipe = Arc::clone(a.pipe());
+        let b_pipe = Arc::clone(b.pipe());
+
+        let params = vec![ParameterValue::StreamReaders(vec![a, b])];
+        let (_, control, mut externals) =
+            publish(PendingMessage::new_call(call(params), 1, &mut host).unwrap());
+        let param = FunctionCall::decode(&control, &mut externals, &mut guest)
+            .unwrap()
+            .parameters
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        let values = vec![
+            ReturnValue::VecBytes(vec![7, 8]),
+            ReturnValue::StreamReaders(Vec::<StreamReader<u8>>::try_from(param).unwrap()),
+        ];
+        let result = FunctionCallResult::new(Ok(ReturnValue::Tuple(values)));
+        let (_, control, mut externals) =
+            publish(PendingMessage::new_result(result, 1, &mut guest).unwrap());
+
+        #[rustfmt::skip]
+        let expected = [
+            2, 2,       // Tuple of 2 elements
+            9, 2, 0,    // ExternalBytes { length: 2, chunked: false }
+            11, 2,      // StreamReaders of 2
+            2, 0, 4, 0, // host sids 1 and 2 at position 0
+        ];
+        assert_eq!(control, expected);
+
+        let result = FunctionCallResult::decode(&control, &mut externals, &mut host).unwrap();
+        let Ok(ReturnValue::Tuple(mut values)) = result.into_inner() else {
+            panic!("expected a tuple");
+        };
+        let readers = Vec::<StreamReader<u8>>::try_from(values.pop().unwrap()).unwrap();
+
+        assert_eq!(values, [ReturnValue::VecBytes(vec![7, 8])]);
+        assert_eq!(readers.len(), 2);
+        assert!(Arc::ptr_eq(readers[0].pipe(), &a_pipe));
+        assert!(Arc::ptr_eq(readers[1].pipe(), &b_pipe));
     }
 
     #[test]
@@ -389,6 +502,76 @@ mod tests {
     }
 
     #[test]
+    fn reader_list_transfers_are_checked() {
+        let full = || (1..=MAX_TRANSFERS as u64).map(arriving);
+
+        let (_, mut guest) = pair();
+        assert!(decode_raw(&mut guest, &[list(full())]).is_ok());
+
+        let (_, mut guest) = pair();
+        let past = list(full().chain([arriving(MAX_TRANSFERS as u64 + 1)]));
+        assert!(decode_raw(&mut guest, &[past]).is_err());
+
+        // Each transfer would pass `Mux::recv_transfer`, since 16 readers arrive and one returns.
+        // The count includes the list, so the list fails after the returning reader.
+        let (_, mut guest) = pair();
+        let (sent, _writer) = stream::new();
+        let params = vec![ParameterValue::StreamReader(sent)];
+        publish(PendingMessage::new_call(call(params), 1, &mut guest).unwrap());
+
+        let returning = WireValue::StreamReader(Transfer {
+            sid: G1,
+            position: 0,
+        });
+        let error = decode_raw(&mut guest, &[returning, list(full())])
+            .err()
+            .unwrap();
+        assert_matches!(
+            error.downcast_ref::<ProtocolError>(),
+            Some(ProtocolError::Transfer)
+        );
+    }
+
+    #[test]
+    fn result_reader_lists_are_bounded() {
+        let full = || (1..=MAX_TRANSFERS as u64).map(arriving);
+        let returning = Transfer {
+            sid: G1,
+            position: 0,
+        };
+
+        // Each transfer would pass `Mux::recv_transfer`, since 16 readers arrive and one returns.
+        // A list of all of them fails to parse before any transfer is received.
+        let (_, mut guest) = pair();
+        let (sent, mut writer) = stream::new();
+        let params = vec![ParameterValue::StreamReader(sent)];
+        publish(PendingMessage::new_call(call(params), 1, &mut guest).unwrap());
+
+        let value = list(core::iter::once(returning).chain(full()));
+        let control = postcard::to_extend(&WireResult::<()>::Ok(value), Vec::new()).unwrap();
+
+        assert!(
+            FunctionCallResult::decode(&control, &mut Segments::default(), &mut guest).is_err()
+        );
+        assert_matches!(write(&mut writer), Poll::Ready(Ok(1)));
+
+        // A tuple counts the list before receiving any transfer.
+        let (_, mut guest) = pair();
+        let (sent, mut writer) = stream::new();
+        let params = vec![ParameterValue::StreamReader(sent)];
+        publish(PendingMessage::new_call(call(params), 1, &mut guest).unwrap());
+
+        let values = [WireValue::StreamReader(returning), list(full())];
+        let error = decode_raw_tuple(&mut guest, &values).err().unwrap();
+
+        assert_matches!(
+            error.downcast_ref::<ProtocolError>(),
+            Some(ProtocolError::Transfer)
+        );
+        assert_matches!(write(&mut writer), Poll::Ready(Ok(1)));
+    }
+
+    #[test]
     fn tuple_trailing_bytes_fail_before_any_transfer() {
         let (_, mut guest) = pair();
         let (sent, mut writer) = stream::new();
@@ -499,6 +682,36 @@ mod tests {
                 chunked: false,
             },
             WireValue::StreamReader(arriving(2)),
+        ];
+
+        assert!(decode_raw_tuple(&mut host, &values).is_err());
+        assert_matches!(
+            write(&mut a_writer),
+            Poll::Ready(Err(StreamError::ReaderClosed))
+        );
+        assert_matches!(
+            write(&mut b_writer),
+            Poll::Ready(Err(StreamError::ReaderClosed))
+        );
+        assert!(PendingMessage::new_call(call(Vec::new()), 2, &mut host).is_ok());
+    }
+
+    #[test]
+    fn failed_tuple_decode_closes_its_reader_lists_and_keeps_the_session() {
+        let (mut host, _) = pair();
+        let (a, mut a_writer) = stream::new();
+        let (b, mut b_writer) = stream::new();
+        let params = vec![ParameterValue::StreamReaders(vec![a, b])];
+
+        publish(PendingMessage::new_call(call(params), 1, &mut host).unwrap());
+
+        // The byte value before the list has no external value.
+        let values = [
+            WireValue::ExternalBytes {
+                length: 1,
+                chunked: false,
+            },
+            list([arriving(1), arriving(2)]),
         ];
 
         assert!(decode_raw_tuple(&mut host, &values).is_err());

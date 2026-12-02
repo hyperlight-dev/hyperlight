@@ -106,6 +106,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_reader_list_return_type() {
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let call = FunctionCall::new(
+            "read".into(),
+            None,
+            FunctionCallType::Guest,
+            ReturnType::StreamReaders,
+        );
+
+        let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
     fn rejects_sending_a_local_reader() {
         let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
         let (reader, _writer) = stream::new();

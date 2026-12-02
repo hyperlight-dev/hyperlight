@@ -88,10 +88,7 @@ impl FunctionCallResult {
 
     /// Borrow the returned readers in their wire order.
     pub fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
-        self.values().iter().filter_map(|value| match value {
-            ReturnValue::StreamReader(reader) => Some(reader),
-            _ => None,
-        })
+        self.values().iter().flat_map(ReturnValue::readers)
     }
 
     /// Take the returned readers to commit their transfers.
@@ -105,10 +102,7 @@ impl FunctionCallResult {
         value
             .into_iter()
             .chain(tuple)
-            .filter_map(|value| match value {
-                ReturnValue::StreamReader(reader) => Some(reader),
-                _ => None,
-            })
+            .flat_map(ReturnValue::into_readers)
     }
 
     /// Borrow the returned values in their wire order. An error has none.
@@ -171,6 +165,35 @@ pub enum ParameterValue {
     /// A stream reader, which moves to the callee.
     #[cfg_attr(feature = "fuzzing", arbitrary(skip))]
     StreamReader(StreamReader<u8>),
+    /// Stream readers in order, which move to the callee.
+    ///
+    /// Meant for bindings generated from WIT, where the reader count can depend on the value,
+    /// as with `option<stream<u8>>`. Use [`Self::StreamReader`] parameters for a fixed count, so
+    /// the signature checks it.
+    #[cfg_attr(feature = "fuzzing", arbitrary(skip))]
+    StreamReaders(Vec<StreamReader<u8>>),
+}
+
+impl ParameterValue {
+    /// Borrow the readers this value holds.
+    pub(crate) fn readers(&self) -> &[StreamReader<u8>] {
+        match self {
+            Self::StreamReader(reader) => slice::from_ref(reader),
+            Self::StreamReaders(readers) => readers,
+            _ => &[],
+        }
+    }
+
+    /// Take the readers this value holds.
+    pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
+        let (reader, readers) = match self {
+            Self::StreamReader(reader) => (Some(reader), Vec::new()),
+            Self::StreamReaders(readers) => (None, readers),
+            _ => (None, Vec::new()),
+        };
+
+        reader.into_iter().chain(readers)
+    }
 }
 
 /// Supported parameter types for function calling.
@@ -199,6 +222,8 @@ pub enum ParameterType {
     ByteChunks,
     /// A stream reader.
     StreamReader,
+    /// Stream readers in order. See [`ParameterValue::StreamReaders`].
+    StreamReaders,
 }
 
 /// Supported return types with values from function calling.
@@ -231,8 +256,38 @@ pub enum ReturnValue {
     ByteChunks(Vec<Bytes>),
     /// A stream reader, which moves to the caller.
     StreamReader(StreamReader<u8>),
+    /// Stream readers in order, which move to the caller.
+    ///
+    /// Meant for bindings generated from WIT, where the reader count can depend on the value,
+    /// as with `option<stream<u8>>`. Return a [`Self::StreamReader`] or a [`Self::Tuple`] of
+    /// readers for a fixed count, so the signature checks it.
+    StreamReaders(Vec<StreamReader<u8>>),
     /// Values in order. An element is neither `Void` nor a tuple.
     Tuple(Vec<ReturnValue>),
+}
+
+impl ReturnValue {
+    /// Borrow the readers this value holds. A tuple holds none, since its elements are separate
+    /// values.
+    fn readers(&self) -> &[StreamReader<u8>] {
+        match self {
+            Self::StreamReader(reader) => slice::from_ref(reader),
+            Self::StreamReaders(readers) => readers,
+            _ => &[],
+        }
+    }
+
+    /// Take the readers this value holds. A tuple holds none, since its elements are separate
+    /// values.
+    fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
+        let (reader, readers) = match self {
+            Self::StreamReader(reader) => (Some(reader), Vec::new()),
+            Self::StreamReaders(readers) => (None, readers),
+            _ => (None, Vec::new()),
+        };
+
+        reader.into_iter().chain(readers)
+    }
 }
 
 /// Supported return types from function calling. Variant order is the wire tag.
@@ -265,14 +320,17 @@ pub enum ReturnType {
     ByteChunks,
     /// A stream reader.
     StreamReader,
+    /// Stream readers in order. See [`ReturnValue::StreamReaders`].
+    StreamReaders,
     /// A tuple of values.
     Tuple,
 }
 
 impl ReturnType {
-    /// A reader result requires stream support even when the call takes no readers.
+    /// A reader or reader list result requires stream support even when the call takes no
+    /// readers.
     pub(crate) fn check_supported(self) -> Result<()> {
-        if !cfg!(feature = "streams") && self == Self::StreamReader {
+        if !cfg!(feature = "streams") && matches!(self, Self::StreamReader | Self::StreamReaders) {
             return Err(crate::stream::ProtocolError::Disabled.into());
         }
 
@@ -345,6 +403,7 @@ where
             chunked: true,
         } => ParameterValue::ByteChunks(decode_byte_chunks(length, externals)?),
         WireValue::StreamReader(xfer) => ParameterValue::StreamReader(streams.recv_transfer(xfer)?),
+        WireValue::StreamReaders(list) => ParameterValue::StreamReaders(list.recv(streams)?),
     })
 }
 
@@ -375,6 +434,7 @@ where
             chunked: true,
         } => ReturnValue::ByteChunks(decode_byte_chunks(length, externals)?),
         WireValue::StreamReader(xfer) => ReturnValue::StreamReader(streams.recv_transfer(xfer)?),
+        WireValue::StreamReaders(list) => ReturnValue::StreamReaders(list.recv(streams)?),
     })
 }
 
@@ -393,6 +453,7 @@ impl From<&ParameterValue> for ParameterType {
             ParameterValue::VecBytes(_) => ParameterType::VecBytes,
             ParameterValue::ByteChunks(_) => ParameterType::ByteChunks,
             ParameterValue::StreamReader(_) => ParameterType::StreamReader,
+            ParameterValue::StreamReaders(_) => ParameterType::StreamReaders,
         }
     }
 }
@@ -531,6 +592,17 @@ impl TryFrom<ParameterValue> for StreamReader<u8> {
     fn try_from(value: ParameterValue) -> Result<Self> {
         match value {
             ParameterValue::StreamReader(v) => Ok(v),
+            _ => bail!("Unexpected parameter value type: {:?}", value),
+        }
+    }
+}
+
+impl TryFrom<ParameterValue> for Vec<StreamReader<u8>> {
+    type Error = Error;
+
+    fn try_from(value: ParameterValue) -> Result<Self> {
+        match value {
+            ParameterValue::StreamReaders(v) => Ok(v),
             _ => bail!("Unexpected parameter value type: {:?}", value),
         }
     }
@@ -678,6 +750,17 @@ impl TryFrom<ReturnValue> for StreamReader<u8> {
     fn try_from(value: ReturnValue) -> Result<Self> {
         match value {
             ReturnValue::StreamReader(v) => Ok(v),
+            _ => bail!("Unexpected return value type: {:?}", value),
+        }
+    }
+}
+
+impl TryFrom<ReturnValue> for Vec<StreamReader<u8>> {
+    type Error = Error;
+
+    fn try_from(value: ReturnValue) -> Result<Self> {
+        match value {
+            ReturnValue::StreamReaders(v) => Ok(v),
             _ => bail!("Unexpected return value type: {:?}", value),
         }
     }

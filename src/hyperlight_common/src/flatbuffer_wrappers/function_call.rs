@@ -139,10 +139,7 @@ impl FunctionCall {
         self.parameters
             .iter()
             .flatten()
-            .filter_map(|value| match value {
-                ParameterValue::StreamReader(reader) => Some(reader),
-                _ => None,
-            })
+            .flat_map(ParameterValue::readers)
     }
 
     /// Take reader parameters to commit their transfers.
@@ -150,10 +147,7 @@ impl FunctionCall {
         self.parameters
             .into_iter()
             .flatten()
-            .filter_map(|value| match value {
-                ParameterValue::StreamReader(reader) => Some(reader),
-                _ => None,
-            })
+            .flat_map(ParameterValue::into_readers)
     }
 }
 

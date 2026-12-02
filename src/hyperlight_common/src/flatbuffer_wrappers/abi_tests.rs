@@ -17,7 +17,7 @@ use super::function_types::{FunctionCallResult, ParameterValue, ReturnType, Retu
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
-use super::wire::WireValue;
+use super::wire::{TransferList, WireValue};
 use crate::stream::{Side, StreamId, Transfer};
 use crate::transport::{ExternalValues, MsgHeader, MsgKind};
 
@@ -136,6 +136,10 @@ fn value_tags() {
             }),
             10,
         ),
+        (
+            WireValue::StreamReaders(TransferList(Default::default())),
+            11,
+        ),
     ];
     for (value, tag) in cases {
         let what = alloc::format!("{value:?}");
@@ -158,6 +162,7 @@ fn return_type_tags() {
         ReturnType::VecBytes,
         ReturnType::ByteChunks,
         ReturnType::StreamReader,
+        ReturnType::StreamReaders,
         ReturnType::Tuple,
     ];
     for (tag, value) in types.into_iter().enumerate() {

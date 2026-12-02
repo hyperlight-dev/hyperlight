@@ -92,11 +92,12 @@ impl ReplyCapacity {
     /// Select reply capacity for one host function return type.
     fn for_return_type(return_type: ReturnType) -> Self {
         match return_type {
-            // TODO: Bound tuples without byte elements by their largest encoding.
+            // TODO: Bound tuples without byte elements and reader lists by their largest encoding.
             ReturnType::String
             | ReturnType::VecBytes
             | ReturnType::ByteChunks
-            | ReturnType::Tuple => Self::Available,
+            | ReturnType::Tuple
+            | ReturnType::StreamReaders => Self::Available,
             _ => Self::Bounded(G2H_LOWER_SLOT_SIZE),
         }
     }
