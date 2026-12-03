@@ -62,6 +62,10 @@ The mailbox reports initialization readiness.
 Snapshot capture runs on the host while the guest is stopped. Earlier snapshots
 must be regenerated.
 
+ABI 13 requires config v7 with a persisted snapshot ID for lineage validation.
+Earlier snapshots must be regenerated. The guest ABI and memory-layer encoding
+are unchanged.
+
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
 
