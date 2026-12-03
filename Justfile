@@ -116,7 +116,7 @@ test-like-ci config=default-target hypervisor="kvm":
     just test {{config}} build-metadata,{{ if hypervisor == "mshv3" {"mshv3"} else {"kvm"} }}
 
     @# with hw-interrupts enabled (+ explicit driver on Linux)
-    {{ if os() == "linux" { if hypervisor == "mshv3" { "just test " + config + " mshv3,hw-interrupts" } else { "just test " + config + " kvm,hw-interrupts" } } else { "just test " + config + " hw-interrupts" } }}
+    {{ if os() == "linux" { if hypervisor == "mshv3" { "just test " + config + " mshv3,hw-interrupts,acknowledge-hw-interrupts-removal" } else { "just test " + config + " kvm,hw-interrupts,acknowledge-hw-interrupts-removal" } } else { "just test " + config + " hw-interrupts,acknowledge-hw-interrupts-removal" } }}
 
     @# no-surrogate mode smoke tests (Windows/WHP only)
     {{ if os() == "windows" { "just test-no-surrogate " + config } else { "" } }}
@@ -186,7 +186,7 @@ build-test-like-ci config=default-target hypervisor="kvm":
     {{ if os() == "linux" { "just test " + config+ " " + if hypervisor == "mshv3" { "mshv3" } else { "kvm" } } else { "" } }}
 
     @# Run Rust tests with hw-interrupts
-    {{ if os() == "linux" { if hypervisor == "mshv3" { "just test " + config + " mshv3,hw-interrupts" } else { "just test " + config + " kvm,hw-interrupts" } } else { "just test " + config + " hw-interrupts" } }}
+    {{ if os() == "linux" { if hypervisor == "mshv3" { "just test " + config + " mshv3,hw-interrupts,acknowledge-hw-interrupts-removal" } else { "just test " + config + " kvm,hw-interrupts,acknowledge-hw-interrupts-removal" } } else { "just test " + config + " hw-interrupts,acknowledge-hw-interrupts-removal" } }}
 
     @# Run Rust Gdb tests
     {{ set-env-command }}RUST_LOG='debug'; just test-rust-gdb-debugging {{config}}
@@ -293,7 +293,7 @@ test-isolated target=default-target features="" :
     @# Slow host-dependent MSR audit. Run once per x86_64 CI profile.
     {{ if features == "" { if hyperlight-target-arch == "x86_64" { cargo-cmd + " test --profile=" + (if target == "debug" { "dev" } else { target }) + " " + target-triple-flag + " -p hyperlight-host --lib -- sandbox::initialized::tests::msr_tests::test_no_msr_leaks_across_restore_full_window_sweep --exact --ignored --nocapture" } else { "" } } else { "" } }}
     @# LAPIC-enabled MSHV can expose additional MSRs. Audit it once in debug.
-    {{ if features == "mshv3,hw-interrupts" { if target == "debug" { if hyperlight-target-arch == "x86_64" { cargo-cmd + " test --no-default-features -F mshv3,hw-interrupts --profile=dev " + target-triple-flag + " -p hyperlight-host --lib -- sandbox::initialized::tests::msr_tests::test_no_msr_leaks_across_restore_full_window_sweep --exact --ignored --nocapture" } else { "" } } else { "" } } else { "" } }}
+    {{ if features == "mshv3,hw-interrupts,acknowledge-hw-interrupts-removal" { if target == "debug" { if hyperlight-target-arch == "x86_64" { cargo-cmd + " test --no-default-features -F mshv3,hw-interrupts,acknowledge-hw-interrupts-removal --profile=dev " + target-triple-flag + " -p hyperlight-host --lib -- sandbox::initialized::tests::msr_tests::test_no_msr_leaks_across_restore_full_window_sweep --exact --ignored --nocapture" } else { "" } } else { "" } } else { "" } }}
     @# metrics tests
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F function_call_metrics," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- metrics::tests::test_metrics_are_emitted --exact
 
@@ -395,7 +395,7 @@ check:
     {{ cargo-cmd }} check -p hyperlight-host --features crashdump  {{ target-triple-flag }}
     {{ cargo-cmd }} check -p hyperlight-host --features gdb  {{ target-triple-flag }}
     {{ cargo-cmd }} check -p hyperlight-host --features trace_guest,mem_profile  {{ target-triple-flag }}
-    {{ cargo-cmd }} check -p hyperlight-host --features hw-interrupts  {{ target-triple-flag }}
+    {{ cargo-cmd }} check -p hyperlight-host --features hw-interrupts,acknowledge-hw-interrupts-removal  {{ target-triple-flag }}
 
 fmt-check: (ensure-nightly-fmt)
     cargo +{{nightly-toolchain}} fmt --all -- --check

@@ -135,7 +135,10 @@ mem_profile = [ "trace_guest", "dep:framehop", "dep:fallible-iterator", "hyperli
 kvm = ["dep:kvm-bindings", "dep:kvm-ioctls"]
 mshv3 = ["dep:mshv-bindings", "dep:mshv-ioctls"]
 hvf = []
+# Deprecated. Requires acknowledge-hw-interrupts-removal.
 hw-interrupts = []
+# Acknowledges the planned removal. Enables no functionality on its own.
+acknowledge-hw-interrupts-removal = []
 # This enables easy debug in the guest
 gdb = ["dep:gdbstub", "dep:gdbstub_arch"]
 fuzzing = ["hyperlight-common/fuzzing"]

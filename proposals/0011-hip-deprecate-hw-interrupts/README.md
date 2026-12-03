@@ -45,10 +45,9 @@ After this HIP is accepted:
    `hyperlight-host` fails to compile with this message:
 
    ```text
-   The `hw-interrupts` feature is deprecated and we plan to remove it. If you need it, please let us know at https://github.com/hyperlight-dev/hyperlight/issues/TODO. To keep using it for now, also enable `acknowledge-hw-interrupts-removal`.
+   The `hw-interrupts` feature is deprecated and we plan to remove it. If you need it, please let us know at https://github.com/hyperlight-dev/hyperlight/issues/2144. To keep using it for now, also enable `acknowledge-hw-interrupts-removal`.
    ```
 
-   Replace the placeholder URL with the issue opened in step 1.
 3. Document the deprecation in the `hyperlight-host` crate documentation and
    changelog.
 4. Before 0.21.0, review reported use cases and record the decision in the issue.

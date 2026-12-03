@@ -221,7 +221,7 @@ jobs:
         if: inputs.arch == 'X64'
         run: |
           # with hw-interrupts feature enabled (+ explicit driver on Linux)
-          just test ${{ inputs.config }} ${{ runner.os == 'Linux' && (inputs.hypervisor == 'mshv3' && 'mshv3,hw-interrupts' || 'kvm,hw-interrupts') || 'hw-interrupts' }}
+          just test ${{ inputs.config }} ${{ runner.os == 'Linux' && (inputs.hypervisor == 'mshv3' && 'mshv3,hw-interrupts,acknowledge-hw-interrupts-removal' || 'kvm,hw-interrupts,acknowledge-hw-interrupts-removal') || 'hw-interrupts,acknowledge-hw-interrupts-removal' }}
 
       - name: Run Rust Gdb tests
         if: inputs.arch == 'X64'
