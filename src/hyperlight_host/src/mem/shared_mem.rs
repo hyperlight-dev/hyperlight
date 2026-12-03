@@ -622,6 +622,15 @@ pub trait SharedMemory {
     }
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// Prepare a host address range for instruction fetch.
+    ///
+    /// # Safety
+    /// `start..start + len` must be within a live, readable mapping.
+    pub(crate) fn sys_icache_invalidate(start: *mut c_void, len: usize);
+}
+
 /// Prepare host-written code in a guest-visible prefix for execution.
 ///
 /// - Linux x86-64 relies on hardware instruction/data-cache coherence for KVM and MSHV.
@@ -641,10 +650,6 @@ fn sync_instr_cache(memory: &impl SharedMemory, size: usize) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        unsafe extern "C" {
-            fn sys_icache_invalidate(start: *mut c_void, len: usize);
-        }
-
         // SAFETY: The checked range is within a live host mapping.
         unsafe {
             sys_icache_invalidate(memory.base_ptr().cast(), size);
@@ -1081,6 +1086,8 @@ impl ExclusiveSharedMemory {
         Ok(ReadonlySharedMemory {
             region: self.region,
             guest_mapped_size,
+            #[cfg(hvf)]
+            region_type: MemoryRegionType::Snapshot,
         })
     }
 
@@ -1626,6 +1633,8 @@ pub struct ReadonlySharedMemory {
     /// guest-visible prefix of the snapshot blob; the remainder of
     /// the blob is the page-table tail that lives only host-side.
     guest_mapped_size: usize,
+    #[cfg(hvf)]
+    region_type: MemoryRegionType,
 }
 // Safety: HostMapping is only non-Send/Sync (causing
 // ReadonlySharedMemory to not be automatically Send/Sync) because raw
@@ -1698,7 +1707,10 @@ impl ReadonlySharedMemory {
         let memory = Self {
             region,
             guest_mapped_size,
+            #[cfg(hvf)]
+            region_type: MemoryRegionType::FileBackedSnapshot,
         };
+        #[cfg(not(hvf))]
         sync_instr_cache(&memory, guest_mapped_size)?;
 
         Ok(memory)
@@ -1876,6 +1888,7 @@ impl ReadonlySharedMemory {
         Ok(())
     }
 
+    /// Expose the guest data prefix and keep the page-table tail host-only.
     #[cfg(not(unshared_snapshot_mem))]
     pub(crate) fn mapping_at(
         &self,
@@ -1883,12 +1896,14 @@ impl ReadonlySharedMemory {
         region_type: MemoryRegionType,
     ) -> MemoryRegion {
         #[allow(clippy::panic)]
-        // This will not ever actually panic: the only place this is
-        // called is SnapshotMemoryBacking::mappings, which
-        // always calls it with the Snapshot region type.
+        // Snapshot layers and the HVF trampoline both request a snapshot mapping.
         if region_type != MemoryRegionType::Snapshot {
             panic!("ReadonlySharedMemory::mapping_at should only be used for Snapshot regions");
         }
+
+        #[cfg(hvf)]
+        let region_type = self.region_type;
+
         mapping_at(
             self,
             guest_base,
