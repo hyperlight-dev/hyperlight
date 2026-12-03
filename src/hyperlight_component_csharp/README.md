@@ -25,7 +25,9 @@ type of the bindgen macros. It reads the world through the same component type
 elaboration as the macros.
 
 Values use the [component wire format](../../docs/component-wire-format.md).
-The generated code targets .NET 8 or later.
+The generated code targets .NET 8 or later and .NET Framework 4.7.2.
+Compilation needs C# 12 or later. Framework builds use `System.Memory`
+and `FrameworkCompilerServices.cs`.
 
 ## Generated code
 
@@ -47,7 +49,7 @@ For a world `w`, the generator emits:
 | WIT type | C# type |
 |---|---|
 | `bool`, integers, floats | `bool`, `sbyte` to `ulong`, `float`, `double` |
-| `char` | `System.Text.Rune` |
+| `char` | `Hyperlight.Component.UnicodeScalar` |
 | `string` | `string` |
 | `list<u8>`, `list<u8, N>` | `byte[]` |
 | `list<T>`, `list<T, N>` | `IReadOnlyList<T>` |
@@ -73,7 +75,17 @@ after `Pkg`, such as `Root.Ns.Pkg.V1_0_0`.
 The generated code needs the C# types in [`src/Runtime.cs`](src/Runtime.cs).
 The Rust constant `hyperlight_component_csharp::RUNTIME_SOURCE` holds the text
 of this file, so tools can write it out next to the generated code.
+Enable `AllowUnsafeBlocks` to compile the runtime.
+
+Framework builds also compile [`src/FrameworkCompilerServices.cs`](src/FrameworkCompilerServices.cs).
+`FRAMEWORK_COMPILER_SERVICES_SOURCE` holds its text.
 
 A .NET host library, such as hyperlight-wasm's, includes this file in its build.
 It implements the file's `IGuestCaller` and `IHostFunctionRegistry` interfaces
 with its sandbox.
+
+## Tests
+
+`just test-csharp-bindings` runs the guest integration and managed fixtures on
+.NET 8. Windows also runs the .NET Framework 4.7.2 target.
+The fixtures need the guest binaries from `just guests`.
