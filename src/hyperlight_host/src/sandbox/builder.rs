@@ -115,18 +115,6 @@ impl SandboxBuilder {
     pub const DEFAULT_GUEST_TO_HOST_POOL_PAGES: usize = defaults::G2H_POOL_PAGES;
     /// The default total number of host-to-guest pool pages.
     pub const DEFAULT_HOST_TO_GUEST_POOL_PAGES: usize = defaults::H2G_POOL_PAGES;
-    /// The default guest-to-host queue settings.
-    pub const DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG: QueueConfig = QueueConfig {
-        queue_size: Self::DEFAULT_GUEST_TO_HOST_QUEUE_SIZE,
-        buffer_size: Self::DEFAULT_GUEST_TO_HOST_BUFFER_SIZE,
-        pool_pages: Self::DEFAULT_GUEST_TO_HOST_POOL_PAGES,
-    };
-    /// The default host-to-guest queue settings.
-    pub const DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG: QueueConfig = QueueConfig {
-        queue_size: Self::DEFAULT_HOST_TO_GUEST_QUEUE_SIZE,
-        buffer_size: Self::DEFAULT_HOST_TO_GUEST_BUFFER_SIZE,
-        pool_pages: Self::DEFAULT_HOST_TO_GUEST_POOL_PAGES,
-    };
     /// The maximum number of distinct guest MSRs that can be declared.
     #[cfg(target_arch = "x86_64")]
     pub const MAX_GUEST_MSRS: usize = defaults::MAX_GUEST_MSRS;
@@ -715,11 +703,11 @@ mod tests {
         let builder = SandboxBuilder::from_bytes([])
             .guest_to_host_buffer_size(16 * PAGE_SIZE)
             .host_to_guest_buffer_size(16 * PAGE_SIZE)
-            .guest_to_host_queue(SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG);
+            .guest_to_host_queue(QueueConfig::DEFAULT_GUEST_TO_HOST);
 
         assert_eq!(
             builder.get_guest_to_host_queue(),
-            SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG
+            QueueConfig::DEFAULT_GUEST_TO_HOST
         );
         assert_eq!(
             builder.get_host_to_guest_queue().buffer_size,
@@ -728,7 +716,7 @@ mod tests {
         assert_eq!(builder.get_host_to_guest_queue().pool_pages, 16);
 
         let builder = builder
-            .host_to_guest_queue(SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG)
+            .host_to_guest_queue(QueueConfig::DEFAULT_HOST_TO_GUEST)
             .guest_to_host_queue_size(3)
             .host_to_guest_buffer_size(PAGE_SIZE + 1);
 
@@ -736,14 +724,14 @@ mod tests {
             builder.get_guest_to_host_queue(),
             QueueConfig {
                 queue_size: 4,
-                ..SandboxBuilder::DEFAULT_GUEST_TO_HOST_QUEUE_CONFIG
+                ..QueueConfig::DEFAULT_GUEST_TO_HOST
             }
         );
         assert_eq!(
             builder.get_host_to_guest_queue(),
             QueueConfig {
                 buffer_size: PAGE_SIZE + 1,
-                ..SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG
+                ..QueueConfig::DEFAULT_HOST_TO_GUEST
             }
         );
     }

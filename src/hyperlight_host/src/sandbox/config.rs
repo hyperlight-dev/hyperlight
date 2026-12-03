@@ -41,7 +41,7 @@ pub(crate) mod defaults {
 /// let builder = SandboxBuilder::from_bytes([])
 ///     .host_to_guest_queue(QueueConfig {
 ///         queue_size: 64,
-///         ..SandboxBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_CONFIG
+///         ..QueueConfig::DEFAULT_HOST_TO_GUEST
 ///     });
 /// assert_eq!(builder.get_host_to_guest_queue().queue_size, 64);
 /// ```
@@ -54,6 +54,21 @@ pub struct QueueConfig {
     pub buffer_size: usize,
     /// Pool size in guest pages, raised to the minimum transport capacity.
     pub pool_pages: usize,
+}
+
+impl QueueConfig {
+    /// The default guest-to-host queue settings.
+    pub const DEFAULT_GUEST_TO_HOST: Self = Self {
+        queue_size: defaults::G2H_QUEUE_SIZE,
+        buffer_size: defaults::G2H_BUFFER_SIZE,
+        pool_pages: defaults::G2H_POOL_PAGES,
+    };
+    /// The default host-to-guest queue settings.
+    pub const DEFAULT_HOST_TO_GUEST: Self = Self {
+        queue_size: defaults::H2G_QUEUE_SIZE,
+        buffer_size: defaults::H2G_BUFFER_SIZE,
+        pool_pages: defaults::H2G_POOL_PAGES,
+    };
 }
 
 /// Used for passing debug configuration to a sandbox

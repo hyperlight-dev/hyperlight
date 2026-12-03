@@ -5,7 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
-* `QueueConfig` groups transport queue settings. `SandboxBuilder` accepts and
+* `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
+  and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.
 * `SandboxBuilder` exposes interrupt retry delay settings on macOS with HVF.
 * `SandboxBuilder::shared_mem_size`, the size of the region that guest
