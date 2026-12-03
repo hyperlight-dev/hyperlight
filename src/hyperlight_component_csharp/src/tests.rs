@@ -170,6 +170,14 @@ fn rejects_streams() {
 }
 
 #[test]
+fn rejects_futures() {
+    let error = generate_str("package a:b; world w { export f: func(x: future<u8>); }")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("futures are not supported"), "{error}");
+}
+
+#[test]
 #[should_panic(expected = "async")]
 fn rejects_async_functions() {
     let _ = generate_str("package a:b; world w { export f: async func(); }");

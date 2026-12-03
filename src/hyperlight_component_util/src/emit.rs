@@ -419,6 +419,10 @@ pub struct State<'a, 'b, M = Mod> {
     /// emitted, e.g. `wasi:http/types@0.2.0`. Wire function names are
     /// derived from it.
     pub cur_instance: Option<String>,
+    /// An expression for the `Arc` of the resource table in the host
+    /// glue being emitted. Future codecs that outlive the call lock
+    /// it.
+    pub rts_arc: Option<TokenStream>,
 }
 
 /// Create a State with all of its &mut references pointing to
@@ -473,6 +477,7 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             is_wasmtime_guest,
             colliding_import_names: HashSet::new(),
             cur_instance: None,
+            rts_arc: None,
         }
     }
     pub fn clone<'c>(&'c mut self) -> State<'c, 'b, M> {
@@ -496,6 +501,7 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             is_wasmtime_guest: self.is_wasmtime_guest,
             colliding_import_names: self.colliding_import_names.clone(),
             cur_instance: self.cur_instance.clone(),
+            rts_arc: self.rts_arc.clone(),
         }
     }
     /// Resolve a type variable as far as possible: either this ends

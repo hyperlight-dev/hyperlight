@@ -69,7 +69,7 @@ macro_rules! impl_supported_type {
 for_each_value_type!(impl_supported_type);
 
 /// A future crosses as the reader of the stream that carries its value.
-impl<T: FutureValue + 'static> SupportedType for FutureReader<T> {
+impl<T: FutureValue + Send + 'static> SupportedType for FutureReader<T> {
     const TYPE: ValueType = ValueType::StreamReader;
 
     fn into_value(self) -> Value {

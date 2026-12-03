@@ -5,7 +5,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{ResolvedBoundVar, State, kebab_to_cons, kebab_to_flags_const, kebab_to_var};
-use crate::etypes::{self, Defined, Handleable, Tyvar, Value};
+use crate::etypes::{self, Defined, Handleable, IntWidth, Tyvar, Value};
 use crate::rtypes;
 
 /// Construct the string that identifies a function on the wire
@@ -401,6 +401,14 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             };
             (r, 4)
         },
+        Value::Future(vt) => {
+            let decode = emit_future_decode(s, vt.as_ref().as_ref());
+            let stream = emit_hl_unmarshal_value(s, id, &Value::Stream);
+            quote! {
+                let (r, b) = { #stream };
+                (::hyperlight_common::future::FutureReader::from_stream_with(r, #decode), b)
+            }
+        }
         Value::Var(tv, _) => {
             let Some(Tyvar::Bound(n)) = tv else {
                 panic!("impossible tyvar")
@@ -599,6 +607,8 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),
+        // rtypes emits a one-element tuple as `(T)`, which is `T`.
+        Value::Tuple(vts) if vts.len() == 1 => emit_hl_marshal_value(s, id, &vts[0]),
         Value::Tuple(vts) => {
             let retid = format_ident!("{}_tuple", id);
             let inid = format_ident!("{}_elem", id);
@@ -719,6 +729,15 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
             hl_readers.push(#id);
             alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
         },
+        Value::Future(vt) => {
+            let streamid = format_ident!("{}_stream", id);
+            let into_stream_with = emit_future_into_stream_with(s, id, vt.as_ref().as_ref());
+            let stream = emit_hl_marshal_value(s, streamid.clone(), &Value::Stream);
+            quote! {
+                let #streamid = { #into_stream_with };
+                #stream
+            }
+        }
         Value::Var(tv, _) => {
             let Some(Tyvar::Bound(n)) = tv else {
                 panic!("impossible tyvar")
@@ -800,14 +819,15 @@ pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> 
     }
 }
 
-/// Whether a value of type `vt` holds a stream.
+/// Whether a value of type `vt` holds a stream or a future.
 ///
 /// A call passes the streams of its parameters in a reader list after them, and returns the
 /// streams of its result in a reader list next to the result bytes. A stream marshals as its
-/// u32 index in the list named `hl_readers`.
+/// u32 index in the list named `hl_readers`. A future marshals as the stream that carries its
+/// value.
 pub fn has_stream(vt: &Value) -> bool {
     match vt {
-        Value::Stream => true,
+        Value::Stream | Value::Future(_) => true,
         Value::List(vt) | Value::FixList(vt, _) | Value::Option(vt) | Value::Var(_, vt) => {
             has_stream(vt)
         }
@@ -845,5 +865,151 @@ pub fn emit_hl_unmarshal_readers() -> TokenStream {
             .into_iter()
             .map(::core::option::Option::Some)
             .collect::<alloc::vec::Vec<_>>();
+    }
+}
+
+/// Emit an expression that turns the future reader `id` with payload `vt` into the reader of
+/// the stream that carries its value.
+///
+/// Payloads with a `FutureValue` impl use it. Bindings marshal the others as calls marshal them.
+fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) -> TokenStream {
+    let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
+        return quote! {
+            ::hyperlight_common::future::FutureReader::into_stream_with(
+                #id,
+                ::hyperlight_common::future::FutureValue::encode,
+            )
+        };
+    };
+
+    let marshal = emit_hl_marshal_value(s, format_ident!("hl_value"), vt);
+
+    if s.is_guest || !has_own(vt) {
+        return quote! {
+            ::hyperlight_common::future::FutureReader::into_stream_with(
+                #id,
+                |hl_value| ::core::convert::From::from({ #marshal }),
+            )
+        };
+    }
+
+    let table = emit_table_clone(s);
+    let lock = emit_table_lock();
+
+    quote! {
+        let hl_encode = ::hyperlight_common::future::FutureReader::encoder(
+            &#id,
+            &*rts,
+            |rts, hl_value| ::core::convert::From::from({ #marshal }),
+        );
+        #table
+        ::hyperlight_common::future::FutureReader::into_stream_split(
+            #id,
+            |hl_value| hl_encode(&mut *rts, hl_value),
+            move |hl_value| {
+                #lock
+                hl_encode(&mut *rts, hl_value)
+            },
+        )
+    }
+}
+
+/// Emit the function that decodes the value of a future with payload `vt` from the bytes that
+/// its stream carries.
+///
+/// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
+/// trailing bytes make it invalid. A host payload with an owned resource takes it from the
+/// resource table, which the function locks.
+fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
+    let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
+        return quote! { ::hyperlight_common::future::FutureValue::decode };
+    };
+
+    let unmarshal = emit_hl_unmarshal_value(s, format_ident!("hl_payload"), vt);
+
+    let (table, lock) = if !s.is_guest && has_own(vt) {
+        (emit_table_clone(s), emit_table_lock())
+    } else {
+        (TokenStream::new(), TokenStream::new())
+    };
+
+    quote! {
+        {
+            #table
+            move |hl_bytes: ::hyperlight_common::func::Bytes| {
+                #lock
+                let hl_payload = &hl_bytes[..];
+                let (hl_value, hl_len) = { #unmarshal };
+                (hl_len == hl_payload.len()).then_some(hl_value)
+            }
+        }
+    }
+}
+
+/// Whether a value of type `vt` holds an owned resource.
+///
+/// Host future codecs of such payloads use the resource table.
+fn has_own(vt: &Value) -> bool {
+    match vt {
+        Value::Own(_) => true,
+        Value::List(vt) | Value::FixList(vt, _) => has_own(vt),
+        Value::Option(vt) | Value::Var(_, vt) => has_own(vt),
+        Value::Record(rfs) => rfs.iter().any(|rf| has_own(&rf.ty)),
+        Value::Tuple(vts) => vts.iter().any(has_own),
+        Value::Variant(vcs) => vcs.iter().flat_map(|vc| &vc.ty).any(has_own),
+        Value::Result(ok, err) => ok.iter().chain(err.iter()).any(has_own),
+        Value::Bool
+        | Value::S(_)
+        | Value::U(_)
+        | Value::F(_)
+        | Value::Char
+        | Value::String
+        | Value::Flags(_)
+        | Value::Enum(_)
+        | Value::Borrow(_)
+        | Value::Stream
+        | Value::Future(_) => false,
+    }
+}
+
+/// Emit a statement that clones the `Arc` of the resource table into `hl_table`, for a future
+/// codec that outlives the call.
+fn emit_table_clone(s: &State) -> TokenStream {
+    let Some(arc) = &s.rts_arc else {
+        panic!("host future codecs need the resource table");
+    };
+
+    quote! { let hl_table = ::std::sync::Arc::clone(&#arc); }
+}
+
+/// Emit a statement that locks `hl_table` into `rts`, the table that resource marshaling uses.
+///
+/// A poisoned table stays usable. A panic leaves every entry valid, and lent entries stay gated
+/// by their own flag.
+fn emit_table_lock() -> TokenStream {
+    quote! {
+        let mut rts = hl_table.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Whether the Rust type of the future payload `vt` is `String` or `Vec<u8>`, which implement
+/// `FutureValue`.
+///
+/// A future without a payload carries `()`, which implements it too.
+fn is_future_value(vt: &Value) -> bool {
+    match unwrap_value(vt) {
+        Value::String => true,
+        Value::List(vt) => matches!(unwrap_value(vt), Value::U(IntWidth::I8)),
+        _ => false,
+    }
+}
+
+/// Look through the aliases and one-element tuples around `vt`, which have the Rust type of the
+/// value that they hold.
+fn unwrap_value<'v, 'a>(vt: &'v Value<'a>) -> &'v Value<'a> {
+    match vt {
+        Value::Var(_, vt) => unwrap_value(vt),
+        Value::Tuple(vts) if vts.len() == 1 => unwrap_value(&vts[0]),
+        vt => vt,
     }
 }
