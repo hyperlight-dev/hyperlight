@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! Futures for guest functions, streams that carry one value.
+//! Futures for guest functions, which carry one value.
 //!
 //! [`FutureWriter::write`] never waits, so a guest function can write a value and return its
 //! [`FutureReader`]. [`produce`] resolves a future in a guest task, so the value can come from
@@ -18,7 +18,7 @@ use crate::task;
 ///
 /// `work`'s outcome ends the future.
 ///
-/// * `Ok` writes the value. A value over [`MAX_VALUE`] bytes aborts the future.
+/// * `Ok` writes the value. A crossing value over [`MAX_VALUE`] bytes aborts the future.
 /// * `Err` aborts the future. The reader fails with
 ///   [`StreamError::Aborted`](crate::stream::StreamError::Aborted). The error value is dropped.
 ///
@@ -31,7 +31,7 @@ use crate::task;
 pub fn produce<F, T, E>(work: F) -> FutureReader<T>
 where
     F: Future<Output = Result<T, E>> + 'static,
-    T: FutureValue + 'static,
+    T: 'static,
 {
     let (reader, future) = producer(work);
     task::spawn(future);

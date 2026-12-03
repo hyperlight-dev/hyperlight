@@ -132,6 +132,33 @@ fn is_u8(vt: &Value) -> bool {
     }
 }
 
+/// Panic unless bindings support `vt` as the payload of a future.
+///
+/// A payload crosses as the bytes of one value. Owned resources cross as handles, but borrows
+/// and readers cannot cross.
+fn validate_fut(vt: &Value) {
+    match vt {
+        Value::Bool
+        | Value::S(_)
+        | Value::U(_)
+        | Value::F(_)
+        | Value::Char
+        | Value::String
+        | Value::Flags(_)
+        | Value::Enum(_)
+        | Value::Own(_) => {}
+        Value::List(vt) | Value::FixList(vt, _) => validate_fut(vt),
+        Value::Option(vt) | Value::Var(_, vt) => validate_fut(vt),
+        Value::Record(rfs) => rfs.iter().for_each(|rf| validate_fut(&rf.ty)),
+        Value::Tuple(vts) => vts.iter().for_each(validate_fut),
+        Value::Variant(vcs) => vcs.iter().flat_map(|vc| &vc.ty).for_each(validate_fut),
+        Value::Result(ok, err) => ok.iter().chain(err.iter()).for_each(validate_fut),
+        Value::Borrow(_) => panic!("future payloads cannot hold borrows"),
+        Value::Stream => panic!("future payloads cannot hold streams"),
+        Value::Future(_) => panic!("future payloads cannot hold futures"),
+    }
+}
+
 /// # Elaboration
 ///
 /// Most of this is a very direct translation of the specification
@@ -439,8 +466,14 @@ impl<'p, 'a> Ctx<'p, 'a> {
                     _ => panic!("only stream<u8> is supported"),
                 }
             }
-            ComponentDefinedType::Future(_) => {
-                panic!("async not yet supported")
+            ComponentDefinedType::Future(vt) => {
+                let vt = vt.map(|vt| self.elab_value(&vt)).transpose()?;
+
+                if let Some(vt) = &vt {
+                    validate_fut(vt);
+                }
+
+                Ok(Value::Future(Box::new(vt)))
             }
             ComponentDefinedType::Map(_, _) => {
                 panic!("map type not yet supported")

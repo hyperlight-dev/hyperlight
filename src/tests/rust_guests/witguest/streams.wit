@@ -6,14 +6,41 @@ world streams {
 }
 
 interface host-streams {
+    /// Why a body failed.
+    variant error-code {
+        too-large(u64),
+        closed,
+    }
+
+    /// A value that the host keeps.
+    resource token {
+        constructor(value: u32);
+        /// Returns the value.
+        value: func() -> u32;
+    }
+
     /// Returns `a` and `b` in swapped order.
     swap: func(a: stream<u8>, b: stream<u8>) -> tuple<stream<u8>, stream<u8>>;
+    /// Returns a future of `outcome`.
+    resolve: func(outcome: result<_, error-code>) -> future<result<_, error-code>>;
+    /// Returns a future of a new token of `value`.
+    make-token: func(value: u32) -> future<token>;
+    /// Keeps `f` for the test.
+    keep-token: func(f: future<token>);
 }
 
 interface guest-streams {
+    use host-streams.{error-code, token};
+
     record framed {
         name: string,
         body: stream<u8>,
+    }
+
+    /// The contents of a body, and the future of its outcome.
+    record body {
+        contents: stream<u8>,
+        outcome: future<result<_, error-code>>,
     }
 
     /// Returns `s`.
@@ -28,4 +55,30 @@ interface guest-streams {
     forward-framed: func(f: framed) -> framed;
     /// Returns a stream of `data`.
     produce: func(data: list<u8>) -> stream<u8>;
+    /// Returns `f`.
+    forward-future: func(f: future<string>) -> future<string>;
+    /// Returns `f`. A one-element tuple is its element, so both futures carry a `u32`.
+    forward-count: func(f: future<u32>) -> future<tuple<u32>>;
+    /// Returns a future without a value.
+    ready: func() -> future;
+    /// Returns a future of `outcome`.
+    resolve: func(outcome: result<_, error-code>) -> future<result<_, error-code>>;
+    /// Returns the host's `resolve` of `outcome`.
+    resolve-on-host: func(outcome: result<_, error-code>) -> future<result<_, error-code>>;
+    /// Returns the value of `f`, which the call carries.
+    read-outcome: func(f: future<result<_, error-code>>) -> result<_, error-code>;
+    /// Returns `body`.
+    forward-body: func(body: body) -> body;
+    /// Returns `f`.
+    forward-token: func(f: future<token>) -> future<token>;
+    /// Returns a future of a new token of `value`.
+    make-token: func(value: u32) -> future<token>;
+    /// Returns the host's `make-token` of `value`.
+    make-token-on-host: func(value: u32) -> future<token>;
+    /// Returns the token value in `f`, which the call carries.
+    read-token: func(f: future<token>) -> u32;
+    /// Passes a future of a new token of `value` to the host's `keep-token`.
+    send-token: func(value: u32);
+    /// Returns `f`. Its payload has the shape of wasi:http trailers.
+    forward-trailers: func(f: future<result<option<token>, error-code>>) -> future<result<option<token>, error-code>>;
 }

@@ -181,6 +181,77 @@ fn read_wit_type_rejects_non_byte_streams() {
 }
 
 #[test]
+#[should_panic(expected = "future payloads cannot hold borrows")]
+fn read_wit_type_rejects_futures_of_borrows() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                interface handles {
+                    resource handle;
+
+                    forward: func(f: future<borrow<handle>>);
+                }
+
+                world futures {
+                    export handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "future payloads cannot hold streams")]
+fn read_wit_type_rejects_futures_of_records_with_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                interface bodies {
+                    record body {
+                        contents: stream<u8>,
+                    }
+
+                    forward: func(f: future<body>);
+                }
+
+                world futures {
+                    export bodies;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "future payloads cannot hold futures")]
+fn read_wit_type_rejects_futures_of_futures() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                world futures {
+                    export forward: func(f: future<future<u8>>);
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
 #[should_panic(expected = "streams are not supported in wasmtime guest bindings")]
 fn wasmtime_guest_codegen_rejects_streams() {
     util::read_wit_type(
@@ -195,6 +266,30 @@ fn wasmtime_guest_codegen_rejects_streams() {
             .to_string(),
         ),
         Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                guest::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "futures are not supported in wasmtime guest bindings")]
+fn wasmtime_guest_codegen_rejects_futures() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                world futures {
+                    export forward: func(f: future<u8>) -> future<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
         |kebab_name, ct| {
             emit::run_state(true, true, |s| {
                 rtypes::emit_toplevel(s, &kebab_name, ct);
