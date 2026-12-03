@@ -95,12 +95,15 @@ pub use sandbox::MemoryResetStrategy;
 /// Deprecated name for [`Sandbox`].
 #[allow(deprecated)]
 pub use sandbox::MultiUseSandbox;
+/// Settings for one guest transport queue.
+pub use sandbox::QueueConfig;
 /// A sandbox that can call be used to make multiple calls to guest functions,
 /// and otherwise reused multiple times
 pub use sandbox::Sandbox;
 /// The lifecycle state of a [`Sandbox`].
 pub use sandbox::SandboxStatus;
-/// The re-export for the `UninitializedSandbox` type
+/// The re-export for the deprecated `UninitializedSandbox` type.
+#[allow(deprecated)]
 pub use sandbox::UninitializedSandbox;
 /// The re-export for the `SandboxBuilder` type
 pub use sandbox::builder::SandboxBuilder;

@@ -169,6 +169,7 @@ impl Snapshot {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::mem::shared_mem::ReadonlySharedMemory;

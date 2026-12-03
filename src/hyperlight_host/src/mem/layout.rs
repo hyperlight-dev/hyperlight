@@ -52,6 +52,7 @@ use super::memory_region::{
     GuestMemoryRegion, MemoryRegion_, MemoryRegionFlags, MemoryRegionVecBuilder,
 };
 use crate::error::HyperlightError::{MemoryRequestTooBig, MemoryRequestTooSmall};
+#[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, new_error};
 
@@ -112,6 +113,7 @@ impl SandboxMemoryLayout {
 
     /// Create a new `SandboxMemoryLayout` with the given
     /// `SandboxConfiguration` and code size.
+    #[allow(deprecated)]
     #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
     pub(crate) fn new(cfg: SandboxConfiguration, code_size: usize) -> Result<Self> {
         let scratch_size = cfg.get_scratch_size();
@@ -410,6 +412,7 @@ impl SandboxMemoryLayout {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
