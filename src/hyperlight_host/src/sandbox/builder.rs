@@ -10,6 +10,7 @@ use tracing_core::LevelFilter;
 
 use crate::func::HostFunction;
 use crate::mem::memory_region::MemoryRegion;
+use crate::sandbox::MemoryResetStrategy;
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 #[cfg(gdb)]
@@ -19,7 +20,6 @@ use crate::sandbox::config::GuestMsrError;
 use crate::sandbox::config::{QueueConfig, defaults};
 use crate::sandbox::host_funcs::FunctionEntry;
 use crate::sandbox::snapshot::Snapshot;
-use crate::sandbox::MemoryResetStrategy;
 #[allow(deprecated)]
 use crate::{GuestBinary, HostFunctions, Result, Sandbox, UninitializedSandbox};
 
