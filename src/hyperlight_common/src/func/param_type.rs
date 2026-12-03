@@ -70,7 +70,7 @@ macro_rules! impl_supported_param_type {
 for_each_param_type!(impl_supported_param_type);
 
 /// A future crosses as the reader of the stream that carries its value.
-impl<T: FutureValue + 'static> SupportedParameterType for FutureReader<T> {
+impl<T: FutureValue + Send + 'static> SupportedParameterType for FutureReader<T> {
     const TYPE: ParameterType = ParameterType::StreamReader;
 
     fn into_value(self) -> ParameterValue {

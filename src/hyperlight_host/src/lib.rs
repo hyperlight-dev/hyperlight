@@ -57,7 +57,7 @@ pub(crate) mod built_info {
 pub mod error;
 /// Wrappers for host and guest functions.
 pub mod func;
-/// Futures, streams that carry one value across the sandbox boundary.
+/// Futures, which carry one value across the sandbox boundary.
 pub mod future {
     pub use hyperlight_common::future::{
         FutureRead, FutureReader, FutureValue, FutureWriter, MAX_VALUE, new,

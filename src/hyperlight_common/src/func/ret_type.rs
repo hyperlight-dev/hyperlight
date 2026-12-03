@@ -106,7 +106,7 @@ where
 for_each_return_type!(impl_supported_return_type);
 
 /// A future crosses as the reader of the stream that carries its value.
-impl<T: FutureValue + 'static> SupportedReturnType for FutureReader<T> {
+impl<T: FutureValue + Send + 'static> SupportedReturnType for FutureReader<T> {
     const TYPE: ReturnType = ReturnType::StreamReader;
 
     fn into_value(self) -> ReturnValue {
@@ -143,8 +143,8 @@ macro_rules! impl_tuple_element {
 
 for_each_return_type!(impl_tuple_element);
 
-impl<T: FutureValue + 'static> sealed::Sealed for FutureReader<T> {}
-impl<T: FutureValue + 'static> TupleElement for FutureReader<T> {}
+impl<T: FutureValue + Send + 'static> sealed::Sealed for FutureReader<T> {}
+impl<T: FutureValue + Send + 'static> TupleElement for FutureReader<T> {}
 
 /// A tuple of 2 or more elements returns as [`ReturnValue::Tuple`]. `()` is `Void`.
 macro_rules! impl_return_tuple {

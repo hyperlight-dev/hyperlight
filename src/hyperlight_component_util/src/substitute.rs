@@ -100,6 +100,7 @@ where
             Value::Own(h) => Value::Own(self.handleable_(h)?),
             Value::Borrow(h) => Value::Borrow(self.handleable_(h)?),
             Value::Stream => Value::Stream,
+            Value::Future(vt) => Value::Future(Box::new(self.value_option(vt)?)),
             Value::Var(tv, vt) => Value::Var(
                 tv.as_ref().and_then(|tv| match self.var(tv) {
                     Ok(Some(Defined::Handleable(Handleable::Var(tv)))) => Some(tv),

@@ -8,7 +8,10 @@ use alloc::vec::Vec;
 
 use bytes::Bytes;
 
-/// A value that a future carries as bytes.
+/// A value that a future carries as bytes when its reader crosses a call.
+///
+/// Host and guest functions take and return readers of these values. Generated bindings use
+/// these encodings for `()`, `string` and `list<u8>`, and encode other payload types themselves.
 ///
 /// `()` encodes to no bytes, so a `()` future and an empty stream look the same. `Bytes` and
 /// `Vec<u8>` encode to their bytes, and `String` to its UTF-8.

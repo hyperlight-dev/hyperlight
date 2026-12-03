@@ -608,7 +608,7 @@ impl TryFrom<ParameterValue> for Vec<StreamReader<u8>> {
     }
 }
 
-impl<T: FutureValue> TryFrom<ParameterValue> for FutureReader<T> {
+impl<T: FutureValue + 'static> TryFrom<ParameterValue> for FutureReader<T> {
     type Error = Error;
 
     fn try_from(value: ParameterValue) -> Result<Self> {
@@ -766,7 +766,7 @@ impl TryFrom<ReturnValue> for Vec<StreamReader<u8>> {
     }
 }
 
-impl<T: FutureValue> TryFrom<ReturnValue> for FutureReader<T> {
+impl<T: FutureValue + 'static> TryFrom<ReturnValue> for FutureReader<T> {
     type Error = Error;
 
     fn try_from(value: ReturnValue) -> Result<Self> {

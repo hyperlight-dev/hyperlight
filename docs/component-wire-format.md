@@ -14,9 +14,9 @@ result is one `VecBytes` value. A function without a result returns an empty
 buffer.
 
 Stream readers travel next to the encoded values. If a parameter type holds a
-stream, a final `StreamReaders` argument lists the readers. If the result type
-holds a stream, the function returns a `Tuple` of the `VecBytes` result and a
-`StreamReaders` list.
+stream or a future, a final `StreamReaders` argument lists the readers. If the
+result type holds a stream or a future, the function returns a `Tuple` of the
+`VecBytes` result and a `StreamReaders` list.
 
 ## Function names
 
@@ -52,6 +52,7 @@ their parts with no alignment.
 | `flags` | Bitset of `ceil(n / 8)` bytes. Flag `i` is bit `i % 8` of byte `i / 8`. Other bits are zero |
 | `own<R>`, `borrow<R>` | `u32` handle |
 | `stream<u8>` | `u32` reader index |
+| `future<T>`, `future` | `u32` reader index |
 
 Receivers read a nonzero `bool`, `option` tag or `result` tag as `true`,
 `some` or `err`. They ignore unused flag bits and trailing bytes.
@@ -72,12 +73,43 @@ readers that no value references, which closes them. Bindings reject other
 stream element types. The C# generator and the hyperlight-wasm guest runtime
 reject streams.
 
+## Futures
+
+A future crosses as the stream that carries its value. A `future<T>` value is
+the index of that stream's reader, like a `stream<u8>`. The writer sends the
+encoded value and ends the stream. A `future` without a payload carries `()`.
+
+| Payload | Value bytes |
+|---|---|
+| `()` | None |
+| `string` | UTF-8 bytes |
+| `list<u8>` | The bytes |
+| Other types | The encoding in [Values](#values) |
+
+A one-element tuple payload encodes as its element.
+
+The first three encodings match `FutureValue`. A value is at most `MAX_VALUE`
+bytes. Bytes that do not encode exactly one value fail the read. Payloads cannot
+hold borrows, streams or futures. The C# generator and the hyperlight-wasm
+guest runtime reject futures.
+
+An owned resource in a payload crosses as its handle, as in
+[Resources](#resources). The host adds the value to the table when it encodes
+it and takes it out when it decodes it, which can happen after the call.
+
+* Host functions run with the table locked. A host function that writes or
+  reads a future of resources that crossed deadlocks.
+* A value that crosses and is never read stays in the table until the sandbox
+  drops.
+* Handles index the table of the first sandbox that the future crosses into.
+  The future must not cross into another sandbox.
+
 ## Tests
 
 The Rust and C# host bindings are both tested against
 [`witguest`](../src/tests/rust_guests/witguest), which implements
 [`guest.wit`](../src/tests/rust_guests/witguest/guest.wit). The Rust bindings
-test streams against its
+test streams and futures against its
 [`streams.wit`](../src/tests/rust_guests/witguest/streams.wit).
 [`edge.wit`](../src/tests/csharp_host/edge.wit) covers C# naming cases. After
 `just guests`, `just test-csharp-bindings` runs the C# tests.
