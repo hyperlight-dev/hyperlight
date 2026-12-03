@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Prerelease] - Unreleased
 
+## [v0.20.0] - 2026-12-09
+
 ### Added
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
@@ -12,16 +14,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `SandboxBuilder::shared_mem_size`, the size of the region that guest
   addresses passed to `mapped_file_cow` must avoid.
 
-### Changed
-* **Breaking:** `SandboxBuilder` queue methods and constants use
-  `host_to_guest` and `guest_to_host` direction names.
-* `SandboxBuilder` exposes sandbox configuration defaults.
-  `SandboxConfiguration`, `UninitializedSandbox` and
-  `MultiUseSandbox::from_snapshot` are deprecated.
-
-## [v0.20.0] - 2026-12-09
-
-### Added
 * Add .NET Framework 4.7.2 support to generated C# component bindings.
 * ARM64 guests support CPUs without LSE atomics when built with `-C target-feature=-lse`.
 * Add `SandboxBuilder::memory_reset_strategy` and sandbox configuration support for tuning snapshot restore and subsequent guest call performance.
@@ -31,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `Snapshot::compact`, which packs a snapshot's live pages into a single memory layer. Pass a base snapshot to keep the layers the two share and pack the rest into at most one new layer.
 
 ### Changed
+* **Breaking:** `SandboxBuilder` queue methods and constants use
+  `host_to_guest` and `guest_to_host` direction names.
+* `SandboxBuilder` exposes sandbox configuration defaults.
+  `SandboxConfiguration`, `UninitializedSandbox` and
+  `MultiUseSandbox::from_snapshot` are deprecated.
 * Map WIT `char` to `Hyperlight.Component.UnicodeScalar` in generated C# bindings.
 * Use `jiff` for crash-dump and build timestamps.
 * `hyperlight-host` requires Rust 1.95.
