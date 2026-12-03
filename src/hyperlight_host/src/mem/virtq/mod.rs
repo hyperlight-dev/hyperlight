@@ -16,6 +16,7 @@
 mod codec;
 mod mem;
 #[cfg(test)]
+#[allow(deprecated)]
 pub(crate) mod tests;
 
 pub(crate) use codec::{RecvMessage, try_write_response};
