@@ -68,7 +68,7 @@ fn primitive(v: &Value) -> Option<(&'static str, &'static str)> {
         Value::U(IntWidth::I64) => ("ulong", "U64"),
         Value::F(FloatWidth::F32) => ("float", "F32"),
         Value::F(FloatWidth::F64) => ("double", "F64"),
-        Value::Char => ("global::System.Text.Rune", "Char"),
+        Value::Char => ("global::Hyperlight.Component.UnicodeScalar", "Char"),
         Value::String => ("string", "String"),
         _ => return None,
     })
@@ -221,7 +221,7 @@ pub(crate) fn write<'b>(s: &mut S<'_, 'b>, src: &mut Src, v: &Value<'b>, value: 
                 }
                 _ => {
                     src.line(format!(
-                        "global::System.ArgumentNullException.ThrowIfNull({t});"
+                        "if ({t} is null) throw new global::System.ArgumentNullException(nameof({t}));"
                     ));
                     src.line(format!("{w}.Length({t}.Count);"));
                 }
@@ -453,7 +453,7 @@ pub(crate) fn emit_type_codec(s: &mut S<'_, '_>, src: &mut Src, i: usize) {
     src.open();
     match &value {
         Value::Record(fields) => {
-            src.line("global::System.ArgumentNullException.ThrowIfNull(v);");
+            src.line("if (v is null) throw new global::System.ArgumentNullException(nameof(v));");
             for f in fields {
                 write(
                     s,

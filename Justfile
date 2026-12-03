@@ -362,9 +362,10 @@ test-rust-tracing target=default-target features="":
 test-doc target=default-target features="":
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} {{ if features =="" {''} else { "--features " + features } }} --doc
 
-# runs the C# binding tests against witguest. Needs the .NET 8 SDK or newer and the guests from `just guests`.
+# Run the C# binding tests on .NET 8 and, on Windows, .NET Framework.
 test-csharp-bindings target=default-target:
-    dotnet run --project src/tests/csharp_host --property:HyperlightProfile={{ target }}
+    dotnet run --project src/tests/csharp_host --framework net8.0 --property:HyperlightProfile={{ target }}
+    {{ if os() == "windows" { "dotnet run --project src/tests/csharp_host --framework net472 --property:HyperlightProfile=" + target } else { "" } }}
 
 # Nextest runs one Miri process per job, each with its own interpreter, so
 # memory grows with the job count at roughly 0.4GB per job. Lower MIRI_JOBS on

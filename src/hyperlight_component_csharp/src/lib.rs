@@ -30,6 +30,9 @@ use names::{Src, pascal};
 /// bindings depend on.
 pub const RUNTIME_SOURCE: &str = include_str!("Runtime.cs");
 
+/// Compiler support types to compile with .NET Framework bindings.
+pub const FRAMEWORK_COMPILER_SERVICES_SOURCE: &str = include_str!("FrameworkCompilerServices.cs");
+
 /// Namespace of [`RUNTIME_SOURCE`].
 const RT: &str = "global::Hyperlight.Component";
 

@@ -24,6 +24,8 @@ static class WitTests
         sandbox.Evolve();
         var component = new TestComponent(sandbox, resources);
 
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
         Primitives(component.Roundtrip);
         Lists(component.Roundtrip);
         Composites(component.Roundtrip);
@@ -62,7 +64,7 @@ static class WitTests
         {
             var la = ea.Cast<object?>().ToList();
             var lb = eb.Cast<object?>().ToList();
-            return la.Count == lb.Count && la.Zip(lb).All(p => DeepEqual(p.First, p.Second));
+            return la.Count == lb.Count && la.Zip(lb, DeepEqual).All(equal => equal);
         }
         if (a.GetType() != b.GetType())
         {
@@ -85,7 +87,7 @@ static class WitTests
         foreach (var x in new ulong[] { 0, 0x0123_4567_89ab_cdef, ulong.MaxValue }) Same(r.RoundtripU64, x, "u64");
         foreach (var x in new[] { 1.5f, -0.0f, float.MaxValue, float.NegativeInfinity }) Same(r.RoundtripF32, x, "f32");
         foreach (var x in new[] { -2.25, double.MaxValue, double.Epsilon }) Same(r.RoundtripF64, x, "f64");
-        foreach (var x in new[] { new Rune('a'), new Rune(0xe9), new Rune(0x1F388) }) Same(r.RoundtripChar, x, "char");
+        foreach (var x in new[] { new UnicodeScalar('a'), new UnicodeScalar(0xe9), new UnicodeScalar(0x1F388) }) Same(r.RoundtripChar, x, "char");
         foreach (var x in new[] { "", "héllo, 世界 🎈" }) Same(r.RoundtripString, x, "string");
     }
 
@@ -121,8 +123,8 @@ static class WitTests
         {
             Same(r.RoundtripNestedOption, x, "nested option");
         }
-        Same(r.RoundtripResult, Result<Rune, string>.FromOk(new Rune('x')), "ok");
-        Same(r.RoundtripResult, Result<Rune, string>.FromErr("bad"), "err");
+        Same(r.RoundtripResult, Result<UnicodeScalar, string>.FromOk(new UnicodeScalar('x')), "ok");
+        Same(r.RoundtripResult, Result<UnicodeScalar, string>.FromErr("bad"), "err");
         Same(r.RoundtripResultUnit, Result<Unit, string>.FromOk(default), "ok unit");
         Same(r.RoundtripResultUnit, Result<Unit, string>.FromErr("e"), "err string");
         Same(r.RoundtripResultEmpty, Result<Unit, Unit>.FromOk(default), "empty ok");
@@ -144,13 +146,13 @@ static class WitTests
         {
             new Testvariant.VariantA(),
             new Testvariant.VariantB("b"),
-            new Testvariant.VariantC(new Rune(0x1F388)),
+            new Testvariant.VariantC(new UnicodeScalar(0x1F388)),
             new Testvariant.VariantD(Record("d", 4)),
         })
         {
             Same(r.RoundtripVariant, x, "variant");
         }
-        foreach (var x in Enum.GetValues<Testenum>()) Same(r.RoundtripEnum, x, "enum");
+        foreach (Testenum x in Enum.GetValues(typeof(Testenum))) Same(r.RoundtripEnum, x, "enum");
 
         var full = new Testcomposite
         {
@@ -162,7 +164,7 @@ static class WitTests
             Choice = new Testvariant.VariantD(Record("v", 16)),
             Kind = Testenum.EnumB,
             Mask = Mediumflags.M1 | Mediumflags.M8,
-            C = new Rune(0x1F388),
+            C = new UnicodeScalar(0x1F388),
             B = true,
         };
         Same(r.RoundtripComposite, full, "composite");
@@ -227,12 +229,12 @@ static class WitTests
         Check.True(c.Extra.Ping(0xa5) == 0xa5, "inline interface");
     }
 
-    private sealed class Resource(string x, Rune last) : ITestresource
+    private sealed class Resource(string x, UnicodeScalar last) : ITestresource
     {
         private readonly StringBuilder _x = new(x);
-        private Rune _last = last;
+        private UnicodeScalar _last = last;
 
-        public void AppendChar(Rune c)
+        public void AppendChar(UnicodeScalar c)
         {
             _x.Append(c.ToString());
             _last = c;
@@ -245,7 +247,7 @@ static class WitTests
     {
         public List<ITestresource> Made { get; } = [];
 
-        public ITestresource NewTestresource(string init1, Rune init2)
+        public ITestresource NewTestresource(string init1, UnicodeScalar init2)
         {
             var r = new Resource(init1, init2);
             Made.Add(r);
@@ -275,12 +277,12 @@ static class WitTests
         public ulong RoundtripU64(ulong x) => x;
         public float RoundtripF32(float x) => x;
         public double RoundtripF64(double x) => x;
-        public Rune RoundtripChar(Rune x) => x;
+        public UnicodeScalar RoundtripChar(UnicodeScalar x) => x;
         public string RoundtripString(string x) => x;
         public byte[] RoundtripList(byte[] x) => x;
         public (string, byte) RoundtripTuple((string, byte) x) => x;
         public string? RoundtripOption(string? x) => x;
-        public Result<Rune, string> RoundtripResult(Result<Rune, string> x) => x;
+        public Result<UnicodeScalar, string> RoundtripResult(Result<UnicodeScalar, string> x) => x;
         public void RoundtripNoResult(uint x) { }
         public byte[] RoundtripFixList(byte[] x) => x;
         public IReadOnlyList<uint> RoundtripFixListU32(IReadOnlyList<uint> x) => x;
