@@ -27,25 +27,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
-* **Breaking:** Snapshots use ABI 13 and require config v7 with a persisted
-  snapshot ID. Earlier snapshots must be regenerated. The guest ABI and
-  memory-layer encoding are unchanged.
-* Snapshot saving rejects detected memory-layer digest inconsistencies rather
-  than repairing them. Checked saves reject corrupted existing blobs; both
-  save modes reject wrong-length blobs and nonfiles without replacing them.
-  A detected layer hash mismatch also prevents subsequent shared-layer reuse.
-* Compaction requires a supplied base to be declared in the target's provenance.
-  It replaces ancestry with the specified base's inherited list and ID,
-  or clears it without a base. This resets accumulated checkpoint history;
-  provenance inheritance copies the validated list in linear time.
-* `Snapshot::load` retains declared memory-layer digests for ordinary saves
-  instead of hashing the loaded bytes on first save. Incorrect declarations
-  are preserved; use `checked_load` or `checked_save` for content consistency.
-  `snapshot.load_in_lineage` and `snapshot.checked_load_in_lineage` load ancestors or
-  descendants using matching layers from a caller-authorized snapshot.
-  Declared and verified digests remain separate. Persisted snapshot IDs and inherited base
-  declarations support both compacted and uncompacted descendants without
-  retaining unused base layers.
+* **Breaking:** Snapshots use ABI 13 and config v7. Regenerate earlier snapshots.
+* `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
+  by reusing matching memory layers from the supplied snapshot.
+* `Snapshot::compact` accepts only a declared ancestor as its base.
+  Compacting without a base clears ancestry.
+* Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
+  declared digests. Checked saves reject content mismatches without repair.
 
 ## [v0.20.0] - 2026-12-09
 
@@ -66,7 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   regular blobs by their content-addressed filenames without verifying their
   contents. Callers must keep blobs immutable. Use the new
   `Snapshot::checked_save` to recompute hashes, verify existing blobs, and
-  reject mismatched contents without modifying existing memory blobs or the index.
+  atomically repair mismatched contents.
 * **Breaking:** Snapshots use ABI 12. Guests must be rebuilt and existing
   snapshots regenerated. Capture and restore provide full H2G bootstrap
   capacity before guest entry, independent of retained buffers. Snapshot

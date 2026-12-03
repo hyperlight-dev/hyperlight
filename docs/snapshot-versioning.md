@@ -34,7 +34,6 @@ A snapshot carries three independently evolvable version markers:
   the page tables, and transport geometry. Version 5 drops the heap size.
   Version 6 contains code and scratch geometry without init-data fields.
   Version 7 adds a required snapshot ID and optional inherited base IDs.
-  Config v1 to v6 are rejected. Earlier snapshots must be regenerated.
 
 ABI 6 requires checkpoint readiness after guest initialization and permits
 H2G prefill to omit retained slots. Earlier snapshots must be regenerated.
@@ -62,9 +61,8 @@ The mailbox reports initialization readiness.
 Snapshot capture runs on the host while the guest is stopped. Earlier snapshots
 must be regenerated.
 
-ABI 13 requires config v7 with a persisted snapshot ID for lineage validation.
-Earlier snapshots must be regenerated. The guest ABI and memory-layer encoding
-are unchanged.
+ABI 13 requires config v7. Regenerate earlier snapshots. The guest ABI and
+memory-layer encoding are unchanged.
 
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
