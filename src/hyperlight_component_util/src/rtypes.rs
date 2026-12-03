@@ -403,6 +403,17 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
 
             quote! { ::hyperlight_common::stream::StreamReader<u8> }
         }
+        Value::Future(vt) => {
+            if s.is_wasmtime_guest {
+                panic!("futures are not supported in wasmtime guest bindings");
+            }
+
+            let vt = match vt.as_ref() {
+                Some(vt) => emit_value(s, vt),
+                None => quote! { () },
+            };
+            quote! { ::hyperlight_common::future::FutureReader<#vt> }
+        }
         Value::Var(Some(tv), _) => emit_var_ref(s, tv),
         Value::Var(None, _) => panic!("value type with recorded but unknown var"),
     }
@@ -959,9 +970,9 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
 
     s.cur_mod().items.extend(quote! {
         pub trait #base_name<P: ::hyperlight_common::component::Positivity> {
-            type Exports<I: #import_name<P::NegativeOfThis> + ::core::marker::Send>: #export_name<P, I>;
-            // todo: can/should this 'static bound be avoided?
-            // it is important right now because this is closed over in host functions
+            // Host functions and resource future codecs close over
+            // the imports and their resource table, so `I` is 'static.
+            type Exports<I: #import_name<P::NegativeOfThis> + ::core::marker::Send + 'static>: #export_name<P, I>;
             fn instantiate<I: #import_name<P::NegativeOfThis> + ::core::marker::Send + 'static>(self, imports: I) -> <P as ::hyperlight_common::component::Positivity>::CallResult<Self::Exports<I>>;
         }
     });

@@ -213,6 +213,7 @@ impl<'p, 'a> Ctx<'p, 'a> {
                 }
             }
             Value::Stream => Ok(()),
+            Value::Future(vt) => self.wf_value_option(p_, vt),
             Value::Var(tv, vt) => tv
                 .as_ref()
                 .map(|tv| self.wf_type_bound(p.dtp, self.var_bound(tv)))

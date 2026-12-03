@@ -81,6 +81,8 @@ pub enum Value<'a> {
     Borrow(Handleable),
     /// `stream<u8>`, the only stream type that bindings support.
     Stream,
+    /// `future<T>`, or `future` when the payload is `None`.
+    Future(Box<Option<Value<'a>>>),
     /// This records that a type variable was once here, and is used
     /// to enforce export namedness checks.
     Var(Option<Tyvar>, Box<Value<'a>>),

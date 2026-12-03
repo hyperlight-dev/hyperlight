@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! Guest functions of `streams.wit`, whose values hold streams.
+//! Guest functions of `streams.wit`, whose values hold streams and futures.
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::future::{Future, IntoFuture};
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
-use hyperlight_common::component::Positive;
+use hyperlight_common::component::{Negative, Positive};
+use hyperlight_guest::future::{self, FutureReader};
 use hyperlight_guest::stream::{self, StreamReader};
 
 pub(crate) mod bindings {
@@ -13,12 +18,35 @@ pub(crate) mod bindings {
 }
 
 use bindings::Host;
-use bindings::test::streams::guest_streams::Framed;
+use bindings::test::streams::guest_streams::{Body, Framed};
+use bindings::test::streams::host_streams::{ErrorCode, Token};
 use bindings::test::streams::{GuestStreams, HostStreams, StreamsExports};
+
+/// The guest's handle to a host token.
+type HostToken = <Host as Token<Negative>>::T;
+
+/// Return the value of `f`, which must be ready.
+fn ready_value<T>(f: FutureReader<T>) -> T {
+    let mut cx = Context::from_waker(Waker::noop());
+
+    match pin!(f.into_future()).poll(&mut cx) {
+        Poll::Ready(Ok(value)) => value,
+        Poll::Ready(Err(error)) => panic!("future failed: {error}"),
+        Poll::Pending => panic!("future is pending"),
+    }
+}
+
+/// Return a future of a new host token of `value`.
+fn token_future(value: u32) -> FutureReader<HostToken> {
+    let token = <Host as Token<Negative>>::new(&mut Host {}, value);
+    let (reader, writer) = future::new();
+    writer.write(token).unwrap();
+    reader
+}
 
 pub(crate) struct Guest {}
 
-impl GuestStreams<Positive> for Guest {
+impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
     fn forward(&mut self, s: StreamReader<u8>) -> StreamReader<u8> {
         s
     }
@@ -45,6 +73,69 @@ impl GuestStreams<Positive> for Guest {
 
     fn produce(&mut self, data: Vec<u8>) -> StreamReader<u8> {
         stream::produce(async move |writer| writer.write_chunk(data.into()).await)
+    }
+
+    fn forward_future(&mut self, f: FutureReader<String>) -> FutureReader<String> {
+        f
+    }
+
+    fn forward_count(&mut self, f: FutureReader<u32>) -> FutureReader<u32> {
+        f
+    }
+
+    fn ready(&mut self) -> FutureReader<()> {
+        let (reader, writer) = future::new();
+        writer.write(()).unwrap();
+        reader
+    }
+
+    fn resolve(&mut self, outcome: Result<(), ErrorCode>) -> FutureReader<Result<(), ErrorCode>> {
+        let (reader, writer) = future::new();
+        writer.write(outcome).unwrap();
+        reader
+    }
+
+    fn resolve_on_host(
+        &mut self,
+        outcome: Result<(), ErrorCode>,
+    ) -> FutureReader<Result<(), ErrorCode>> {
+        (Host {}).resolve(outcome)
+    }
+
+    fn read_outcome(&mut self, f: FutureReader<Result<(), ErrorCode>>) -> Result<(), ErrorCode> {
+        ready_value(f)
+    }
+
+    fn forward_body(&mut self, body: Body<ErrorCode>) -> Body<ErrorCode> {
+        body
+    }
+
+    fn forward_token(&mut self, f: FutureReader<HostToken>) -> FutureReader<HostToken> {
+        f
+    }
+
+    fn make_token(&mut self, value: u32) -> FutureReader<HostToken> {
+        token_future(value)
+    }
+
+    fn make_token_on_host(&mut self, value: u32) -> FutureReader<HostToken> {
+        (Host {}).make_token(value)
+    }
+
+    fn read_token(&mut self, f: FutureReader<HostToken>) -> u32 {
+        let token = ready_value(f);
+        <Host as Token<Negative>>::value(&mut Host {}, &token)
+    }
+
+    fn send_token(&mut self, value: u32) {
+        (Host {}).keep_token(token_future(value));
+    }
+
+    fn forward_trailers(
+        &mut self,
+        f: FutureReader<Result<Option<HostToken>, ErrorCode>>,
+    ) -> FutureReader<Result<Option<HostToken>, ErrorCode>> {
+        f
     }
 }
 

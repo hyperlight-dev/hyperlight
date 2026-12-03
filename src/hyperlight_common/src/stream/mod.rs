@@ -14,7 +14,7 @@ mod id;
 mod pipe;
 mod producer;
 mod record;
-mod sync;
+pub(crate) mod sync;
 
 #[cfg_attr(not(feature = "streams"), path = "noop.rs")]
 mod mux;
@@ -25,6 +25,7 @@ pub use endpoint::{StreamReader, StreamWriter, new};
 pub use error::{ProtocolError, StreamError};
 pub use id::StreamId;
 pub use mux::Mux;
+pub(crate) use pipe::EndState;
 pub use producer::producer;
 pub use record::{BatchEncoder, Record, StatusFlags};
 use serde::{Deserialize, Serialize};

@@ -20,6 +20,7 @@ use std::{assert_matches, thread};
 use hyperlight_common::component::Negative;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::Bytes;
+use hyperlight_common::resource::BorrowedResourceGuard;
 use hyperlight_common::stream::{DEFAULT_WINDOW, MAX_STREAMS};
 use hyperlight_host::future::{self, FutureReader};
 use hyperlight_host::stream::{self, StreamError, StreamReader, StreamWriter};
@@ -35,9 +36,9 @@ use crate::common::{with_c_sandbox, with_rust_sandbox, with_rust_sandbox_from};
 mod wit_bindings {
     hyperlight_component_macro::host_bindgen!(wit: "../tests/rust_guests/witguest/streams.wit");
 }
-use crate::wit_bindings::test::streams::guest_streams::Framed;
+use crate::wit_bindings::test::streams::guest_streams::{Body, Framed};
 use crate::wit_bindings::test::streams::{
-    GuestStreams, HostStreams, Streams, StreamsExports, StreamsImports,
+    GuestStreams, HostStreams, Streams, StreamsExports, StreamsImports, host_streams,
 };
 
 #[test]
@@ -1138,8 +1139,15 @@ fn host_function_reader_list_returns_to_its_origin() {
     });
 }
 
+/// A host token of `streams.wit`.
+#[derive(Debug, PartialEq)]
+struct WitToken(u32);
+
 /// The host functions of `streams.wit`.
-struct WitHost {}
+struct WitHost {
+    /// Receives the futures that `keep-token` keeps.
+    kept_tokens: Option<mpsc::Sender<FutureReader<WitToken>>>,
+}
 
 impl HostStreams<Negative> for WitHost {
     fn swap(
@@ -1148,6 +1156,39 @@ impl HostStreams<Negative> for WitHost {
         b: StreamReader<u8>,
     ) -> (StreamReader<u8>, StreamReader<u8>) {
         (b, a)
+    }
+
+    fn resolve(
+        &mut self,
+        outcome: Result<(), host_streams::ErrorCode>,
+    ) -> FutureReader<Result<(), host_streams::ErrorCode>> {
+        let (reader, writer) = future::new();
+        writer.write(outcome).unwrap();
+        reader
+    }
+
+    fn make_token(&mut self, value: u32) -> FutureReader<WitToken> {
+        let (reader, writer) = future::new();
+        writer.write(WitToken(value)).unwrap();
+        reader
+    }
+
+    fn keep_token(&mut self, f: FutureReader<WitToken>) {
+        if let Some(kept_tokens) = &self.kept_tokens {
+            kept_tokens.send(f).unwrap();
+        }
+    }
+}
+
+impl host_streams::Token<Negative> for WitHost {
+    type T = WitToken;
+
+    fn new(&mut self, value: u32) -> WitToken {
+        WitToken(value)
+    }
+
+    fn value(&mut self, self_: BorrowedResourceGuard<'_, WitToken>) -> u32 {
+        self_.0
     }
 }
 
@@ -1160,12 +1201,17 @@ impl StreamsImports<Negative> for WitHost {
 }
 
 /// A WIT guest sandbox with the bindings of `streams.wit`.
-#[allow(deprecated)]
 fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
+    wit_sandbox_with(WitHost { kept_tokens: None })
+}
+
+/// A WIT guest sandbox with the bindings of `streams.wit` and the host functions of `host`.
+#[allow(deprecated)]
+fn wit_sandbox_with(host: WitHost) -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
     let guest = GuestBinary::FilePath(wit_guest_as_pathbuf());
     let uninit = UninitializedSandbox::new(guest, None).unwrap();
 
-    Streams::instantiate(uninit, WitHost {}).unwrap()
+    Streams::instantiate(uninit, host).unwrap()
 }
 
 #[test]
@@ -1252,4 +1298,184 @@ fn wit_guest_function_returns_a_produced_stream() {
     let mut output = sandbox.guest_streams().produce(b"one".to_vec()).unwrap();
 
     assert_eq!(read_ended(&mut output), b"one");
+}
+
+#[test]
+fn wit_guest_function_returns_its_future_parameter() {
+    let mut sandbox = wit_sandbox();
+    let (input, writer) = future::new();
+    writer.write("one".to_string()).unwrap();
+
+    let output = sandbox.guest_streams().forward_future(input).unwrap();
+
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok("one".to_string()))
+    );
+}
+
+/// `future<u32>` and `future<tuple<u32>>` both carry a `u32`.
+#[test]
+fn wit_guest_function_returns_a_future_of_a_one_element_tuple() {
+    let mut sandbox = wit_sandbox();
+    let (input, writer) = future::new();
+    writer.write(7).unwrap();
+
+    let output = sandbox.guest_streams().forward_count(input).unwrap();
+
+    assert_eq!(poll_once(output.into_future()), Poll::Ready(Ok(7)));
+}
+
+#[test]
+fn wit_guest_function_returns_a_future_without_a_value() {
+    let mut sandbox = wit_sandbox();
+    let output = sandbox.guest_streams().ready().unwrap();
+
+    assert_eq!(poll_once(output.into_future()), Poll::Ready(Ok(())));
+}
+
+/// The guest encodes the value, and the host decodes it.
+#[test]
+fn wit_guest_function_resolves_a_future() {
+    let mut sandbox = wit_sandbox();
+    let output = sandbox
+        .guest_streams()
+        .resolve(Err(host_streams::ErrorCode::TooLarge(7)))
+        .unwrap();
+
+    assert_matches!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(Err(host_streams::ErrorCode::TooLarge(7))))
+    );
+}
+
+/// The guest returns the host function's future to its origin.
+#[test]
+fn wit_host_function_resolves_a_future() {
+    let mut sandbox = wit_sandbox();
+    let output = sandbox
+        .guest_streams()
+        .resolve_on_host(Err(host_streams::ErrorCode::Closed))
+        .unwrap();
+
+    assert_matches!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(Err(host_streams::ErrorCode::Closed)))
+    );
+}
+
+/// The host encodes the value, and the guest decodes it.
+#[test]
+fn wit_guest_function_reads_a_host_future() {
+    let mut sandbox = wit_sandbox();
+    let (input, writer) = future::new();
+    writer
+        .write(Err(host_streams::ErrorCode::TooLarge(7)))
+        .unwrap();
+
+    let outcome = sandbox.guest_streams().read_outcome(input).unwrap();
+
+    assert_matches!(outcome, Err(host_streams::ErrorCode::TooLarge(7)));
+}
+
+#[test]
+fn wit_guest_function_returns_a_record_with_a_future() {
+    let mut sandbox = wit_sandbox();
+    let (outcome, writer) = future::new();
+    writer.write(Ok(())).unwrap();
+    let body = Body {
+        contents: closed_stream(b"one"),
+        outcome,
+    };
+
+    let mut output = sandbox.guest_streams().forward_body(body).unwrap();
+
+    assert_eq!(read_ended(&mut output.contents), b"one");
+    assert_matches!(
+        poll_once(output.outcome.into_future()),
+        Poll::Ready(Ok(Ok(())))
+    );
+}
+
+/// The host puts the token in its table before the call, and the guest reads its value.
+#[test]
+fn wit_guest_function_reads_a_host_token_future() {
+    let mut sandbox = wit_sandbox();
+    let (input, writer) = future::new();
+    writer.write(WitToken(7)).unwrap();
+
+    let value = sandbox.guest_streams().read_token(input).unwrap();
+
+    assert_eq!(value, 7);
+}
+
+/// The write after the call locks the table to put the token in it.
+#[test]
+fn wit_guest_function_returns_a_token_future_written_after_it_crosses() {
+    let mut sandbox = wit_sandbox();
+    let (input, writer) = future::new();
+    let output = sandbox.guest_streams().forward_token(input).unwrap();
+
+    writer.write(WitToken(7)).unwrap();
+
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(WitToken(7)))
+    );
+}
+
+/// The guest writes the handle of a host token, and the host takes the token from its table.
+#[test]
+fn wit_guest_function_returns_a_token_future() {
+    let mut sandbox = wit_sandbox();
+    let output = sandbox.guest_streams().make_token(7).unwrap();
+
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(WitToken(7)))
+    );
+}
+
+/// The guest returns the host function's token future to its origin.
+#[test]
+fn wit_host_function_returns_a_token_future() {
+    let mut sandbox = wit_sandbox();
+    let output = sandbox.guest_streams().make_token_on_host(7).unwrap();
+
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(WitToken(7)))
+    );
+}
+
+/// The token follows the Response, so the test reads it after the call.
+#[test]
+fn wit_host_function_receives_a_token_future() {
+    let (sender, receiver) = mpsc::channel();
+    let mut sandbox = wit_sandbox_with(WitHost {
+        kept_tokens: Some(sender),
+    });
+
+    sandbox.guest_streams().send_token(7).unwrap();
+    let reader = receiver.try_recv().unwrap();
+
+    assert_eq!(
+        poll_once(reader.into_future()),
+        Poll::Ready(Ok(WitToken(7)))
+    );
+}
+
+/// The token nests in a result and an option, as in wasi:http trailers.
+#[test]
+fn wit_guest_function_returns_a_trailers_future_written_after_it_crosses() {
+    let mut sandbox = wit_sandbox();
+    let (input, writer) = future::new();
+    let output = sandbox.guest_streams().forward_trailers(input).unwrap();
+
+    writer.write(Ok(Some(WitToken(7)))).unwrap();
+
+    assert_matches!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(Ok(Some(WitToken(7)))))
+    );
 }
