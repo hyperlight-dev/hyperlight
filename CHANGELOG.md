@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [v0.20.0] - 2026-12-09
 
 ### Added
+* Add .NET Framework 4.7.2 support to generated C# component bindings.
 * ARM64 guests support CPUs without LSE atomics when built with `-C target-feature=-lse`.
 * Add `SandboxBuilder::memory_reset_strategy` and sandbox configuration support for tuning snapshot restore and subsequent guest call performance.
 * Add `HYPERLIGHT_SURROGATE_EXTRACT_DIR` to configure the surrogate extraction directory on Windows.
@@ -15,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `Snapshot::compact`, which packs a snapshot's live pages into a single memory layer. Pass a base snapshot to keep the layers the two share and pack the rest into at most one new layer.
 
 ### Changed
+* Map WIT `char` to `Hyperlight.Component.UnicodeScalar` in generated C# bindings.
 * Use `jiff` for crash-dump and build timestamps.
 * `hyperlight-host` requires Rust 1.95.
 * `Snapshot::save` caches memory-layer hashes and trusts existing same-length
