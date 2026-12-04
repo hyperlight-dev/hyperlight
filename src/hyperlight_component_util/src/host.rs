@@ -41,21 +41,37 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .iter()
                         .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
                         .collect::<Vec<_>>();
+                    let marshalled_ident = if ft.params.is_empty() {
+                        format_ident!("_marshalled")
+                    } else {
+                        format_ident!("marshalled")
+                    };
+                    let arg_refs = (0..ft.params.len()).map(|i| {
+                        let idx = syn::Index::from(i);
+                        quote! { #marshalled_ident.#idx.as_slice() }
+                    });
+                    let materialize_ret = ft.result.as_ref().map(|_| {
+                        quote! {
+                            let #ret = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#ret);
+                        }
+                    });
                     let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
                     quote! {
                         fn #n(&mut self, #(#param_decls),*) -> #result_decl {
                             let mut to_cleanup = Vec::<Box<dyn Drop>>::new();
-                            let marshalled = {
+                            #[allow(clippy::let_unit_value)]
+                            let #marshalled_ident = {
                                 let mut rts = self.rt
                                     .lock()
                                     .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                                 #[allow(clippy::unused_unit)]
                                 (#(#marshal,)*)
                             };
-                            let #ret = ::hyperlight_host::sandbox::Callable::call::<::std::vec::Vec::<u8>>(&mut self.sb,
+                            let #ret = ::hyperlight_host::sandbox::Callable::call::<::std::vec::Vec<::hyperlight_common::func::Bytes>>(&mut self.sb,
                                 #hln,
-                                marshalled,
+                                (#(#arg_refs,)*),
                             )?;
+                            #materialize_ret
                             #[allow(clippy::unused_unit)]
                             let mut rts = self.rt
                                 .lock()
@@ -222,17 +238,22 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             tracing::debug!("providing host function {}", hln);
-            let (pds, pus) = ft
+            let (pds, (p_concats, pus)): (Vec<_>, (Vec<_>, Vec<_>)) = ft
                 .params
                 .iter()
                 .map(|p| {
                     let id = kebab_to_var(p.name.name);
                     (
-                        quote! { #id: ::std::vec::Vec<u8> },
-                        emit_hl_unmarshal_param(s, id, &p.ty),
+                        quote! { #id: ::std::vec::Vec<::hyperlight_common::func::Bytes> },
+                        (
+                            quote! {
+                                let #id = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#id);
+                            },
+                            emit_hl_unmarshal_param(s, id, &p.ty),
+                        ),
                     )
                 })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
+                .unzip();
             let tp = s.cur_trait_path();
             let callname = match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => quote! { #tp::#n },
@@ -259,6 +280,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 let #outer_id = #orig_id.clone();
                 let captured_rts = rts.clone();
                 sb.register_host_function(#hln, move |#(#pds),*| {
+                    #(#p_concats)*
                     let mut rts = captured_rts.lock()
                         .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                     #inner_preamble
@@ -268,7 +290,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                         ),
                         #(#pus),*
                     );
-                    Ok(#marshal_result)
+                    Ok(::std::vec![::hyperlight_common::func::Bytes::from(#marshal_result)])
                 })?;
             }
         }
