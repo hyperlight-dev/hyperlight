@@ -26,7 +26,10 @@
 //! The generated code can be examined by setting the environment
 //! variable `$HYPERLIGHT_COMPONENT_MACRO_DEBUG=/path/to/file.rs`,
 //! which will result in the generated code being written to that
-//! file, which is then included back into the Rust source.
+//! file. If the path contains `#`, it is replaced with the world
+//! name. The file is written for inspection only: the macro still
+//! expands to the tokens it generated, so multiple invocations in
+//! one crate do not overwrite each other's expansions.
 //!
 //! The macros also can be configured to output a great deal of debug
 //! information about the internal elaboration and codegen
