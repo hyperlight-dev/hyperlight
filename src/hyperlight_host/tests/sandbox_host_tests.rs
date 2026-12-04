@@ -841,18 +841,16 @@ fn g2h_reply_capacity_uses_available_upper_buffers() {
     with_rust_uninit_sandbox_cfg(cfg, |mut sandbox| {
         sandbox.set_max_guest_log_level(tracing_core::LevelFilter::OFF);
 
-        // The request uses one descriptor. The response needs three upper-tier buffers.
-        let expected = vec![1u8; 9 * 1024];
-        let host_result = expected.clone();
+        // The host reply holds all three upper-tier buffers.
+        const REPLY_LEN: usize = 9 * 1024;
+        let reply = vec![Bytes::from(vec![1; REPLY_LEN])];
         sandbox
-            .register("HostEchoVecBytes", move |_: Vec<u8>| host_result.clone())
+            .register("HostEchoByteChunks", move |_: Vec<Bytes>| reply.clone())
             .unwrap();
         let mut sandbox = sandbox.evolve().unwrap();
 
-        let result: Vec<u8> = sandbox
-            .call("RoundTripHostVecBytes", Vec::<u8>::new())
-            .unwrap();
-        assert_eq!(result, expected);
+        let forwarded: Vec<Bytes> = sandbox.call("ForwardHostBytesCopy", b"").unwrap();
+        assert_eq!(forwarded.concat(), [1; REPLY_LEN]);
     });
 }
 

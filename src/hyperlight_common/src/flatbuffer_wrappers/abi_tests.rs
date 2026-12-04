@@ -74,7 +74,7 @@ fn function_call() {
         3,                   // parameter count
         0, 1,                // Int(-1), zigzag varint
         6, 2, b'h', b'i',    // String("hi")
-        9, 3, 0,             // ExternalBytes { length: 3, chunked: false }
+        9, 3,                // ExternalBytes { length: 3 }
     ];
     assert_wire_bytes("FunctionCall", encoded, &expected);
     assert_eq!(external_values.total_len(), 3);
@@ -98,6 +98,16 @@ fn function_result() {
     // Err, code 4, message "no".
     assert_wire_bytes("FunctionCallResult::Err", encoded, &[1, 4, 2, b'n', b'o']);
     assert_eq!(external_values.total_len(), 0);
+
+    let bytes = FunctionCallResult::new(Ok(ReturnValue::ByteChunks(vec![
+        Bytes::from_static(b"ab"),
+        Bytes::from_static(b"c"),
+    ])));
+    let encoded = bytes
+        .encode(&mut buffer, &mut external_values, None)
+        .unwrap();
+    assert_wire_bytes("FunctionCallResult::Ok(ExternalBytes)", encoded, &[0, 9, 3]);
+    assert_eq!(external_values.total_len(), 3);
 }
 
 #[test]
@@ -112,13 +122,7 @@ fn value_tags() {
         (WireValue::String(""), 6),
         (WireValue::Bool(false), 7),
         (WireValue::Void, 8),
-        (
-            WireValue::ExternalBytes {
-                length: 0,
-                chunked: false,
-            },
-            9,
-        ),
+        (WireValue::ExternalBytes { length: 0 }, 9),
         (
             WireValue::StreamReader(Transfer {
                 sid: StreamId::new(Side::Host, 1).unwrap(),
@@ -145,7 +149,6 @@ fn return_type_tags() {
         ReturnType::String,
         ReturnType::Bool,
         ReturnType::Void,
-        ReturnType::VecBytes,
         ReturnType::ByteChunks,
         ReturnType::StreamReader,
     ];

@@ -91,7 +91,7 @@ impl ReplyCapacity {
     /// Select reply capacity for one host function return type.
     fn for_return_type(return_type: ReturnType) -> Self {
         match return_type {
-            ReturnType::String | ReturnType::VecBytes | ReturnType::ByteChunks => Self::Available,
+            ReturnType::String | ReturnType::ByteChunks => Self::Available,
             _ => Self::Bounded(G2H_LOWER_SLOT_SIZE),
         }
     }
@@ -255,8 +255,7 @@ impl GuestContext {
 
     /// Receive one host-to-guest dispatch action.
     ///
-    /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
-    /// `VecBytes` values copy directly into their final `Vec<u8>`.
+    /// External `ByteChunks` retain their owner-backed H2G slots.
     pub fn recv_h2g_dispatch(&mut self) -> Result<DispatchAction> {
         self.g2h_producer
             .reclaim()

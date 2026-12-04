@@ -991,13 +991,13 @@ mod tests {
 
         let mut consumer = VirtqConsumer::new(ring.layout(), mem.clone(), TestNotifier::new());
         let (mut recv, reply) = poll_data(&mut consumer);
-        let contiguous = recv.take_bytes(3).unwrap();
+        let first = recv.take_chunks(3).unwrap();
         let chunks = recv.take_chunks(5).unwrap();
         recv.finish().unwrap();
 
         mem.write(payload_addr, b"xxxxxxxx").unwrap();
 
-        assert_eq!(contiguous, b"abc");
+        assert_eq!(first.concat(), b"abc");
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].as_ref(), b"defgh");
         consumer.complete(recv, reply).unwrap();
@@ -1012,24 +1012,19 @@ mod tests {
         producer.submit(chain).unwrap();
 
         let (mut recv, reply) = poll_data(&mut consumer);
-        for error in [
-            recv.take_bytes(usize::MAX).unwrap_err(),
-            recv.take_chunks(usize::MAX).unwrap_err(),
-        ] {
-            assert!(matches!(
-                error.downcast_ref::<VirtqError>(),
-                Some(VirtqError::ReceiveTooShort {
-                    requested: usize::MAX,
-                    remaining: 4,
-                })
-            ));
-        }
+        let error = recv.take_chunks(usize::MAX).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<VirtqError>(),
+            Some(VirtqError::ReceiveTooShort {
+                requested: usize::MAX,
+                remaining: 4,
+            })
+        ));
 
-        assert!(recv.take_bytes(0).unwrap().is_empty());
         assert!(recv.take_chunks(0).unwrap().is_empty());
         assert_eq!(recv.remaining(), 4);
         assert!(recv.finish().is_err());
-        assert_eq!(recv.take_bytes(4).unwrap(), b"data");
+        assert_eq!(recv.take_chunks(4).unwrap(), [Bytes::from_static(b"data")]);
         recv.finish().unwrap();
 
         consumer.complete(recv, reply).unwrap();

@@ -37,7 +37,6 @@ macro_rules! for_each_param_type {
         $macro!(f32, Float);
         $macro!(f64, Double);
         $macro!(bool, Bool);
-        $macro!(Vec<u8>, VecBytes);
         $macro!(Vec<Bytes>, ByteChunks);
         $macro!(StreamReader<u8>, StreamReader);
     };

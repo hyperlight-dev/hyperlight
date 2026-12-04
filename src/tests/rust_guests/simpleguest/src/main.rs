@@ -755,8 +755,16 @@ fn round_trip_host_string(v: String) -> Result<String> {
 }
 
 #[guest_function("RoundTripHostVecBytes")]
-fn round_trip_host_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
-    host_echo_vec_bytes(v)
+fn round_trip_host_vec_bytes(v: Vec<Bytes>) -> Result<Vec<Bytes>> {
+    host_echo_vec_bytes(&v)
+}
+
+#[guest_function("ForwardHostBytesCopy")]
+fn forward_host_bytes_copy(v: Vec<Bytes>) -> Result<Vec<Bytes>> {
+    let chunks = host_echo_byte_chunks(&v)?;
+    let copy = chunks.concat();
+    drop(chunks);
+    Ok(vec![Bytes::from(copy)])
 }
 
 #[guest_function("RoundTripHostByteChunks")]

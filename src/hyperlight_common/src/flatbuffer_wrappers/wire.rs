@@ -31,7 +31,7 @@ pub(super) enum WireValue<'a> {
     String(&'a str),
     Bool(bool),
     Void,
-    ExternalBytes { length: u64, chunked: bool },
+    ExternalBytes { length: u64 },
     StreamReader(Transfer),
 }
 
@@ -52,13 +52,8 @@ impl<'a> WireValue<'a> {
             ParameterValue::Double(v) => Self::Double(*v),
             ParameterValue::String(v) => Self::String(v),
             ParameterValue::Bool(v) => Self::Bool(*v),
-            ParameterValue::VecBytes(v) => Self::ExternalBytes {
-                length: v.len() as u64,
-                chunked: false,
-            },
             ParameterValue::ByteChunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
-                chunked: true,
             },
             ParameterValue::StreamReader(_) => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
@@ -80,13 +75,8 @@ impl<'a> WireValue<'a> {
             ReturnValue::String(v) => Self::String(v),
             ReturnValue::Bool(v) => Self::Bool(*v),
             ReturnValue::Void(()) => Self::Void,
-            ReturnValue::VecBytes(v) => Self::ExternalBytes {
-                length: v.len() as u64,
-                chunked: false,
-            },
             ReturnValue::ByteChunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
-                chunked: true,
             },
             ReturnValue::StreamReader(_) => {
                 Self::StreamReader(xfer.ok_or_else(|| anyhow!("Missing transfer"))?)

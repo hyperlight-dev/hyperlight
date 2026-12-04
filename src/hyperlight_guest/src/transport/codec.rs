@@ -11,7 +11,7 @@ use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, FunctionCallResult};
 use hyperlight_common::stream::Mux;
 use hyperlight_common::transport::{MsgHeader, MsgKind};
-use hyperlight_common::virtq::Segments;
+use hyperlight_common::virtq::{Segments, VirtqError};
 
 use crate::bail;
 use crate::error::{GuestErrorContext, Result};
@@ -34,8 +34,7 @@ pub(super) fn decode_request(
 /// Decode one G2H host-function response, accepting a returned reader
 /// through `mux`.
 ///
-/// Contiguous byte values are flattened into `Vec<u8>`. Chunked values retain
-/// their transport-backed [`Bytes`] owners.
+/// Chunked values retain their transport-backed [`Bytes`] owners.
 pub(super) fn decode_response(
     segments: Segments,
     cid: u32,
@@ -71,16 +70,24 @@ pub(super) fn recv_stream(control_len: u32, segments: Segments, mux: &mut Mux) -
 struct CopyingSource(Segments);
 
 impl ExternalValueSource for CopyingSource {
-    fn take_bytes(&mut self, length: usize) -> anyhow::Result<Vec<u8>> {
-        self.0.take_bytes(length)
-    }
-
     fn take_chunks(&mut self, length: usize) -> anyhow::Result<Vec<Bytes>> {
         if length == 0 {
             return Ok(Vec::new());
         }
 
-        Ok(vec![Bytes::from(self.0.take_bytes(length)?)])
+        let segments = self
+            .0
+            .split_to(length)
+            .ok_or_else(|| VirtqError::ReceiveTooShort {
+                requested: length,
+                remaining: self.0.len(),
+            })?;
+        let mut value = Vec::new();
+        value.try_reserve_exact(length)?;
+        for segment in segments.iter() {
+            value.extend_from_slice(segment);
+        }
+        Ok(vec![Bytes::from(value)])
     }
 
     fn finish(&mut self) -> anyhow::Result<()> {

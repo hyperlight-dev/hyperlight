@@ -36,9 +36,6 @@ pub trait ExternalValueSink<'a> {
 /// Implementations must validate `length` against available input and the
 /// resource budget before allocating.
 pub trait ExternalValueSource {
-    /// Take the next external value as contiguous bytes.
-    fn take_bytes(&mut self, length: usize) -> Result<Vec<u8>>;
-
     /// Take the next external value as owned byte chunks.
     fn take_chunks(&mut self, length: usize) -> Result<Vec<Bytes>>;
 
@@ -147,7 +144,7 @@ mod tests {
 
         #[rustfmt::skip]
         let expected = [
-            1, b'f', 0, 11, // name, guest, ReturnType::StreamReader
+            1, b'f', 0, 10, // name, guest, ReturnType::StreamReader
             3,              // parameter count
             10, 2, 0,       // StreamReader, host sid 1 at position 0
             0, 2,           // Int(1)
@@ -303,10 +300,7 @@ mod tests {
 
         let params = [
             WireValue::StreamReader(arriving(1)),
-            WireValue::ExternalBytes {
-                length: 1,
-                chunked: false,
-            },
+            WireValue::ExternalBytes { length: 1 },
         ];
 
         assert!(decode_forged(&mut host, &params).is_err());
