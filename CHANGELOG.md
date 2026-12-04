@@ -58,6 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 * Component bindings return an error when a guest passes an invalid `char` to a host function.
+* A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 
 ## [v0.20.0] - 2026-12-09
 
