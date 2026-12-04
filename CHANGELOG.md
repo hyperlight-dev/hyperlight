@@ -25,8 +25,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `MultiUseSandbox::from_snapshot` are deprecated.
 * **Breaking:** Function calls, results and their values are not `Clone`, since a value can hold a stream reader. `SupportedParameterType`, `SupportedReturnType` and `ParameterTuple` do not require `Clone`. `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue` have `StreamReader` variants.
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
+* **Breaking:** Calls no longer accept owned `String` or `Vec<u8>` arguments. Pass `s.as_str()` or `&v` instead, as in `sandbox.call::<i32>("Parse", ("text", &bytes))`. This applies to `Sandbox::call`, `call_guest_function_by_name`, `Callable::call` and guest `call_host`. Guest `#[host_function]` declarations take `&str` and `&[u8]` instead of `String` and `Vec<u8>`.
+* **Breaking:** Byte parameters and return values are `Vec<Bytes>` instead of `Vec<u8>`. Call `concat()` to get one contiguous buffer. Use `ByteChunks` instead of the `VecBytes` variants of `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue`.
+* **Breaking:** C guests use `ByteChunks` instead of `VecBytes`, and `hl_get_host_return_value_as_ByteChunks` instead of `hl_get_host_return_value_as_VecBytes`. Join chunks with `hl_byte_chunks_concat` and free the result with `hl_free_vec`.
+* **Breaking:** Snapshots from ABI 12 no longer load. Rebuild guests and regenerate snapshots.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
+
+### Removed
+* **Breaking:** Remove `FunctionCall::new`. Use `OutgoingCall::new`.
+* **Breaking:** Remove `SupportedParameterType::into_value`, `ParameterTuple::into_value` and `ExternalValueSource::take_bytes`.
 
 ## [v0.20.0] - 2026-12-09
 

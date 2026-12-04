@@ -108,7 +108,9 @@ what the host loads with `GuestBinary::FilePath(...)`.
   can call it by name. Argument and return types must be supported parameter
   and return types, or `Result<T, HyperlightGuestError>` wrapping one.
 * `#[host_function]` turns an `extern`-style signature into a stub that
-  marshals arguments to the host and returns the host's reply.
+  marshals arguments to the host and returns the host's reply. Declare string
+  and byte parameters as `&str`, `&[u8]`, or `&[Bytes]`. The host function
+  receives bytes as `Vec<Bytes>`.
 * The runtime provides a default `hyperlight_main` entry point and a default
   dispatch function. You do not need to write either one for a typical guest.
 
@@ -151,21 +153,17 @@ one of two routes:
 | | Host function reply | Guest function argument |
 |---|---|---|
 | Started by | The guest, in `hyperlight_main` | The host, in a guest call |
-| Host code | Register the function before `SandboxBuilder::build` or `UninitializedSandbox::evolve` | Call the guest function with a `Vec<Bytes>` argument |
+| Host code | Register the function before `SandboxBuilder::build` or `UninitializedSandbox::evolve` | Call the guest function with a borrowed byte argument (`&[u8]` or `&[Bytes]`) |
 | Available | Before the first guest call | After the call that sends it |
 | Pool size | `SandboxBuilder::g2h_pool_pages` | `SandboxBuilder::h2g_pool_pages` |
 
 Use a host function reply for data the guest needs at startup. Use a guest
 function argument for data the host supplies or replaces later.
 
-Either route can retain or copy the data. The Rust type of the host function's
-return value or the guest function's parameter decides:
-
-* `Vec<Bytes>` retains the transport buffers without copying. The buffers stay
-  valid across calls, snapshots, restores, and forks until the last clone
-  drops.
-* `Vec<u8>` copies the data into guest memory and releases the transport
-  buffers at once.
+Either route retains the transport buffers without copying. A `Vec<Bytes>`
+stays valid across calls, snapshots, restores, and forks until the last clone
+drops. Call `concat()` and drop the `Vec<Bytes>` to copy the data into guest
+memory and release the transport buffers at once.
 
 Retained buffers keep their pool slots, which reduces the capacity left for
 later calls. Size the pool listed above for the retained data plus normal
