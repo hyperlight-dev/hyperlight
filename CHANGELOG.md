@@ -35,6 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
 
+### Fixed
+* A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
+
 ## [v0.20.0] - 2026-12-09
 
 ### Added

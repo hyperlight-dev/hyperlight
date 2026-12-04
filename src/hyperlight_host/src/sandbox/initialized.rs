@@ -5554,6 +5554,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(gdb))]
+    fn map_region_failure_frees_its_slot() {
+        let mem = allocate_guest_memory();
+        let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let region = region_for_memory(&mem, 0x200000000, MemoryRegionFlags::READ);
+        let used_slots = sbox.vm.used_slot_count();
+        let fault_plan = sbox
+            .vm
+            .inject_vm_faults([VmOperation::Map(MemoryRegionType::Heap)]);
+
+        // SAFETY: `mem` outlives `sbox`.
+        unsafe { sbox.map_region(&region) }.unwrap_err();
+        assert!(fault_plan.is_consumed());
+        assert_eq!(sbox.vm.used_slot_count(), used_slots);
+
+        // SAFETY: `mem` outlives `sbox`.
+        unsafe { sbox.map_region(&region).unwrap() };
+        assert_eq!(sbox.vm.used_slot_count(), used_slots + 1);
+    }
+
+    #[test]
     fn map_region_rejects_overlapping_regions() {
         let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()

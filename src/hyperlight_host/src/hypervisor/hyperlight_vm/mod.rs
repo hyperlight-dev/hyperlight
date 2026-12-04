@@ -490,8 +490,10 @@ impl HyperlightVm {
         // Try to reuse a freed slot first, otherwise use next_slot
         let slot = self.allocate_slot();
 
-        // Safety: slots are unique. It's up to caller to ensure that the region is valid
-        unsafe { self.vm.map_memory((slot, region))? };
+        // SAFETY: allocate_slot returns an unused slot, and a failed map_memory
+        // leaves it unused. The caller keeps the region valid.
+        unsafe { self.vm.map_memory((slot, region)) }
+            .inspect_err(|_| self.freed_slots.push(slot))?;
         self.mmap_regions.push((slot, region.clone()));
         Ok(())
     }
