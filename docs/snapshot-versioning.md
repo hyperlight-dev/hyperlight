@@ -23,8 +23,8 @@ A snapshot carries three independently evolvable version markers:
   `MT_SNAPSHOT_CURRENT`. This is the on-wire format of the snapshot
   blob: framing, section ordering, alignment, dirty/zero-page elision,
   anything about how the bytes are packed inside the OCI layer.
-* **Config schema**, `MT_CONFIG_V6`
-  (`application/vnd.hyperlight.snapshot.config.v6+json`), aliased as
+* **Config schema**, `MT_CONFIG_V7`
+  (`application/vnd.hyperlight.snapshot.config.v7+json`), aliased as
   `MT_CONFIG_CURRENT`. This is the JSON shape of the config blob:
   field names, types, required vs optional, the descriptors the loader
   needs in order to reconstruct the sandbox (memory sizes, buffer
@@ -33,7 +33,7 @@ A snapshot carries three independently evolvable version markers:
   bumps this constant. Version 4 describes snapshot blobs, the blob with
   the page tables, and transport geometry. Version 5 drops the heap size.
   Version 6 contains code and scratch geometry without init-data fields.
-  Config v1 to v5 are incompatible with the current ABI.
+  Version 7 adds a required snapshot ID and optional inherited base IDs.
 
 ABI 6 requires checkpoint readiness after guest initialization and permits
 H2G prefill to omit retained slots. Earlier snapshots must be regenerated.
@@ -61,6 +61,9 @@ The mailbox reports initialization readiness.
 Snapshot capture runs on the host while the guest is stopped. Earlier snapshots
 must be regenerated.
 
+ABI 13 requires config v7. Regenerate earlier snapshots. The guest ABI and
+memory-layer encoding are unchanged.
+
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
 
@@ -75,11 +78,6 @@ records it for diagnostics and does not gate loading on it.
 
 The optional `metadata` field stores application-owned values by namespace.
 Writers omit an empty map, and readers treat a missing field as empty.
-
-## Compatibility cleanup
-
-Record compatibility paths here when a future hard snapshot break can remove
-them.
 
 ## Enforcement
 

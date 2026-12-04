@@ -27,6 +27,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
+* **Breaking:** Snapshots use ABI 13 and config v7. Regenerate earlier snapshots.
+* `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
+  by reusing matching memory layers from the supplied snapshot.
+* `Snapshot::compact` accepts only a declared ancestor as its base.
+  Compacting without a base clears ancestry.
+* Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
+  declared digests. Checked saves reject content mismatches without repair.
 
 ## [v0.20.0] - 2026-12-09
 

@@ -12,7 +12,9 @@ snapshot carries the captured vCPU registers needed to resume a call.
 `Snapshot::compact(Some(&base))` retains referenced immutable layers identical
 to the base and packs other live pages into at most one new layer. Base matching
 uses the layer's address, geometry, and complete blob contents, so a separately
-loaded base works too. The base must have the same memory layout.
+loaded base works too. The base must be a declared ancestor with the same
+memory layout. The result keeps only that base and its ancestors in `bases`.
+Compacting without a base clears `bases`.
 
 Compaction leaves its inputs unchanged and preserves execution state, metadata,
 transport state, page-table topology, and cached hashes of retained layers.
@@ -50,13 +52,15 @@ Three blob kinds per tag:
 * **manifest** (`application/vnd.oci.image.manifest.v1+json`). Tiny JSON
   pointer record selected via `index.json`. References one config and the
   snapshot blobs by digest.
-* **config** (`application/vnd.hyperlight.snapshot.config.v6+json`). The
+* **config** (`application/vnd.hyperlight.snapshot.config.v7+json`). The
   snapshot descriptor: arch, hypervisor, CPU vendor, ABI version,
   resume address and captured registers, memory and transport layout,
   registered host functions, the start address, data length, and page-table
   length of each blob, the blob with the page tables for a restore, snapshot
-  generation counter, and namespaced application metadata.
-  Loaded eagerly and fully parsed.
+  generation counter, and namespaced application metadata. `snapshot_id` is
+  the snapshot's UUID. `bases` lists its ancestors. Snapshots written with
+  an earlier config version must be regenerated. The loader parses the
+  config eagerly.
 * **layers / data** (`application/vnd.hyperlight.snapshot.memory.v2`).
   One raw, host-page-aligned blob per snapshot blob, in config order. Each
   blob holds guest data followed by the page-table tree of the snapshot that
@@ -73,26 +77,16 @@ across tags are stored once.
 
 ### Immutable blob reuse
 
-`Snapshot::save` caches each shared memory layer's SHA-256. Existing regular
-blob files with the expected length are trusted by their content-addressed
-filenames without reading or hashing their contents, even at a new destination.
-There is no backing-file cache. Missing blobs are written atomically; symlinks
-and wrong-length files are replaced.
-`Snapshot::checked_load` seeds the digest cache during verification; unchecked
-`load` does not. Metadata blobs retain their normal write path.
+`Snapshot::save` caches each memory layer's SHA-256. For layers from an
+ordinary load, it keeps the declared digest without hashing the bytes.
+It reuses existing regular files by digest name and length. Keep loaded
+and published blobs immutable and outside writable guest mounts.
 
-Callers must keep loaded and published memory blobs immutable for the lifetime
-of these snapshots and outside writable guest mounts. Host-side mutation and
-silent storage corruption are outside the save-time threat boundary. Saving
-does not detect same-length corruption; use `Snapshot::checked_load` to verify
-persisted contents explicitly.
-
-`Snapshot::checked_save` takes the fully verifying path: it recomputes all
-memory-layer digests without using the cache and hashes existing memory blob
-files before reusing them. Mismatched contents are atomically replaced from
-the snapshot's memory. It otherwise has the same layout and tag semantics as
-`save`. This is not protection against concurrent modification of loaded
-backing files, which must remain immutable while snapshots use them.
+`Snapshot::checked_save` hashes every memory layer and each existing memory
+blob before reuse. A mismatch fails the save without replacing the blob or
+updating the index. A layer whose bytes disagree with its cached digest
+cannot be reused. Both save modes publish missing blobs atomically and
+reject symlinks, other nonregular files, and files of the wrong length.
 
 ## Application metadata
 
@@ -186,6 +180,18 @@ entrypoint bounds). The caller is responsible for trusting the source.
 
 A reference that matches no manifest, or a tag that matches more than
 one manifest in `index.json`, is rejected.
+
+`snapshot.load_in_lineage(path, reference)` loads an ancestor or descendant.
+One snapshot must list the other's ID in `bases`. A capture after restore
+inherits the restored snapshot's ID and ancestors. Metadata-only copies keep
+the same ID. These declarations do not authenticate ancestry. Supply only
+snapshots authorized to share memory.
+
+Layers with matching digest, size, guest physical address, and data and
+page-table lengths can be shared from `snapshot`. Their files need not be
+present in `path`. `checked_load_in_lineage` reuses only verified digests
+and verifies the remaining blobs. It does not check on-disk copies of
+shared layers.
 
 [`OciReference`]: https://docs.rs/hyperlight-host/latest/hyperlight_host/sandbox/snapshot/enum.OciReference.html
 

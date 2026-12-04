@@ -5,7 +5,7 @@
 //! `docs/snapshot-oci-format.md` for the on-disk format.
 
 mod config;
-mod digest;
+pub(super) mod digest;
 mod fsutil;
 mod media_types;
 pub(crate) mod reference;
@@ -22,14 +22,16 @@ use oci_spec::image::{
 use self::config::{
     Arch, CpuVendor, HostFunction, Hypervisor, MemoryLayout, OciSnapshotConfig, OciSnapshotLayer,
 };
-use self::digest::{Digest256, oci_digest, parse_oci_digest, verify_blob_bytes, verify_blob_file};
+use self::digest::{
+    BlobHash, Digest256, HashState, oci_digest, parse_oci_digest, verify_blob_bytes,
+};
 use self::fsutil::{put_blob, put_blob_if_absent, read_bounded, replace_file_atomic};
 use self::media_types::{
     ANNOTATION_ARCH, ANNOTATION_CPU, ANNOTATION_HYPERVISOR, ANNOTATION_REF_NAME,
 };
 pub(super) use self::media_types::{
     MT_CONFIG_CURRENT, MT_CONFIG_V1, MT_CONFIG_V2, MT_CONFIG_V3, MT_CONFIG_V4, MT_CONFIG_V5,
-    MT_CONFIG_V6, MT_SNAPSHOT_CURRENT, MT_SNAPSHOT_V2, SNAPSHOT_ABI_VERSION,
+    MT_CONFIG_V6, MT_CONFIG_V7, MT_SNAPSHOT_CURRENT, MT_SNAPSHOT_V2, SNAPSHOT_ABI_VERSION,
 };
 use self::reference::{OciDigest, OciReference, OciTag};
 use super::memory::{MAX_SNAPSHOT_LAYERS, host_page_size};
@@ -342,6 +344,7 @@ impl Snapshot {
     /// Memory-layer digests are cached across snapshots sharing those layers.
     /// Existing regular blob files with the expected length are trusted by
     /// their content-addressed filenames without reading or hashing them.
+    /// Existing nonfiles and wrong-length blobs are rejected, not replaced.
     ///
     /// The caller must keep loaded and saved memory blobs immutable for the
     /// lifetime of these snapshots and outside writable guest mounts. Saving
@@ -401,8 +404,12 @@ impl Snapshot {
     /// existing blob contents before reuse.
     ///
     /// Unlike [`Self::save`], this method bypasses the memory-layer digest
-    /// cache and hashes existing memory blob files. Blobs with mismatched
-    /// contents are atomically replaced with the snapshot's memory contents.
+    /// cache and hashes existing memory blob files. A digest differing from
+    /// the layer's declaration or cached computation is an error, as are
+    /// mismatched existing blob contents. No repair is attempted; existing
+    /// memory blobs and the published index remain unchanged on these errors.
+    /// A rejected layer hash cannot subsequently be reused by ordinary saves
+    /// or lineage loading through snapshots sharing that layer.
     /// It uses the same layout, tag semantics, durability guarantees and return
     /// value as [`Self::save`]; it does not sync files or directories.
     ///
@@ -577,12 +584,19 @@ impl Snapshot {
             .blobs()
             .map(|blob| {
                 let bytes = blob.memory().as_slice();
-                let digest = if verify_blobs {
-                    Digest256::from_bytes(bytes)
-                } else {
-                    let hex = blob.sha256.get_or_init(|| Digest256::from_bytes(bytes).hex);
-                    Digest256 { hex: hex.clone() }
-                };
+                if blob.hash.get()? == HashState::Unknown || verify_blobs {
+                    // Checked saves rehash even verified blobs to detect mutation
+                    // since the last verification.
+                    blob.hash.verify_bytes(bytes)?;
+                }
+                let hex = blob
+                    .hash
+                    .get()?
+                    .as_digest()
+                    // Verification resolves Unknown; states never revert to it.
+                    // Concurrent invalidation is returned by get()? above.
+                    .ok_or_else(|| crate::new_error!("save did not resolve a blob digest"))?;
+                let digest = Digest256 { hex };
                 put_blob_if_absent(&blobs_dir, &digest, bytes, verify_blobs)?;
                 blob_descriptor(MT_SNAPSHOT_CURRENT, &digest, bytes.len())
             })
@@ -709,6 +723,8 @@ impl Snapshot {
                 .ok_or_else(|| crate::new_error!("snapshot page-table blob is missing"))?,
             host_functions,
             snapshot_generation: self.state.snapshot_generation,
+            snapshot_id: self.state.memory.id,
+            bases: self.state.memory.bases.clone(),
             metadata: self.metadata.clone(),
         })
     }
@@ -749,9 +765,16 @@ impl Snapshot {
     ///
     /// # Verification
     ///
-    /// This method does not check the manifest, config, memory, or transport
+    /// This method does not check the manifest, config, or memory
     /// blobs against their recorded sha256 digests. Load only from a
     /// layout you trust.
+    /// Declared memory-layer digests are retained and reused by ordinary
+    /// [`Snapshot::save`] without hashing the mapped bytes. Incorrect declarations
+    /// can therefore publish bytes under incorrect filenames; use checked loading
+    /// or [`Snapshot::checked_save`] when content consistency is required.
+    /// Structural validation remains enabled. Declared hashes are kept separate
+    /// from computed or verified hashes, so checked APIs do not treat them as
+    /// established content identity.
     ///
     /// To check the digests on load at the expense of some
     /// performance, use [`Snapshot::checked_load`].
@@ -779,7 +802,7 @@ impl Snapshot {
     /// # }
     /// ```
     pub fn load(path: impl AsRef<Path>, reference: impl Into<OciReference>) -> crate::Result<Self> {
-        Self::load_inner(path.as_ref(), &reference.into(), false)
+        Self::load_inner(path.as_ref(), &reference.into(), false, None)
     }
 
     /// Loads a snapshot like [`Snapshot::load`]. See its rustdoc for
@@ -798,7 +821,47 @@ impl Snapshot {
         path: impl AsRef<Path>,
         reference: impl Into<OciReference>,
     ) -> crate::Result<Self> {
-        Self::load_inner(path.as_ref(), &reference.into(), true)
+        Self::load_inner(path.as_ref(), &reference.into(), true, None)
+    }
+
+    /// Loads an ancestor or descendant like [`Snapshot::load_in_lineage`], verifying digests.
+    ///
+    /// Only layers with computed or verified digests are shared without reading
+    /// their files. Other blobs are loaded and verified as in [`Snapshot::checked_load`].
+    /// Declared digests alone cannot supply missing files.
+    pub fn checked_load_in_lineage(
+        &self,
+        path: impl AsRef<Path>,
+        reference: impl Into<OciReference>,
+    ) -> crate::Result<Self> {
+        Self::load_inner(path.as_ref(), &reference.into(), true, Some(self))
+    }
+
+    /// Loads an ancestor or descendant, sharing matching memory layers with `self`.
+    ///
+    /// One snapshot must declare the other's ID in its ancestry. Siblings and
+    /// unrelated snapshots are rejected, even when they share memory. Compaction
+    /// can clear ancestry or restrict it to a chosen base's lineage.
+    ///
+    /// Layers with matching digests and geometry reuse `self`'s backing memory
+    /// without opening their files, which may be omitted from `path`. Other
+    /// layers load as in [`Snapshot::load`]. Memory layouts must match.
+    /// The saved snapshot supplies all execution state, metadata, and provenance.
+    ///
+    /// # Trust
+    ///
+    /// Digests and ancestry are trusted declarations, not authentication or
+    /// authorization. Only supply snapshots the caller may read. Keep backing
+    /// files immutable as required by [`Snapshot::load`]. Incorrect declarations
+    /// may substitute guest state or publish blobs under incorrect filenames.
+    /// [`Snapshot::checked_load_in_lineage`] requires verified layer digests for reuse.
+    /// [`Snapshot::checked_save`] verifies all memory bytes.
+    pub fn load_in_lineage(
+        &self,
+        path: impl AsRef<Path>,
+        reference: impl Into<OciReference>,
+    ) -> crate::Result<Self> {
+        Self::load_inner(path.as_ref(), &reference.into(), false, Some(self))
     }
 
     #[allow(deprecated)]
@@ -806,6 +869,7 @@ impl Snapshot {
         path: &Path,
         reference: &OciReference,
         verify_blobs: bool,
+        base: Option<&Snapshot>,
     ) -> crate::Result<Self> {
         let meta = std::fs::metadata(path)
             .map_err(|e| crate::new_error!("load failed to stat {:?}: {}", path, e))?;
@@ -830,19 +894,20 @@ impl Snapshot {
         // Loader dispatch on config media type.
         let cfg_media = cfg_desc.media_type().to_string();
         match cfg_media.as_str() {
-            MT_CONFIG_V6 => {}
-            MT_CONFIG_V1 | MT_CONFIG_V2 | MT_CONFIG_V3 | MT_CONFIG_V4 | MT_CONFIG_V5 => {
+            MT_CONFIG_V7 => {}
+            MT_CONFIG_V1 | MT_CONFIG_V2 | MT_CONFIG_V3 | MT_CONFIG_V4 | MT_CONFIG_V5
+            | MT_CONFIG_V6 => {
                 return Err(crate::new_error!(
-                    "snapshot config media type {:?} is incompatible with snapshot ABI {}",
+                    "snapshot config media type {:?} is incompatible with current config schema {:?}",
                     cfg_media,
-                    SNAPSHOT_ABI_VERSION
+                    MT_CONFIG_CURRENT
                 ));
             }
             other => {
                 return Err(crate::new_error!(
                     "unexpected config media type {:?} (supported: {:?})",
                     other,
-                    MT_CONFIG_V6
+                    MT_CONFIG_V7
                 ));
             }
         }
@@ -871,6 +936,14 @@ impl Snapshot {
 
         // Validate the ABI before interpreting the layer layout.
         let cfg = load_config(&blobs_dir, cfg_desc, verify_blobs)?;
+        if let Some(base) = base
+            && !cfg.bases.contains(&base.state.memory.id)
+            && !base.state.memory.bases.contains(&cfg.snapshot_id)
+        {
+            return Err(crate::new_error!(
+                "snapshot and supplied snapshot do not declare an ancestor relationship"
+            ));
+        }
         let data_descs = manifest.layers();
 
         for snap_desc in data_descs {
@@ -953,14 +1026,6 @@ impl Snapshot {
                 })?;
         }
 
-        // 5. snapshot blobs: open each once, hash and mmap the same
-        //    handle so an attacker cannot swap the file between
-        //    verification and mapping.
-        let mut snap_files = data_descs
-            .iter()
-            .map(|desc| open_snapshot_blob(&blobs_dir, desc))
-            .collect::<crate::Result<Vec<_>>>()?;
-
         // 6. Reconstruct layout.
         let mut sbox_cfg = crate::sandbox::SandboxConfiguration::default();
         sbox_cfg.set_scratch_size(cfg.layout.scratch_size);
@@ -978,6 +1043,13 @@ impl Snapshot {
         };
         layout.set_code_gva(code_gva)?;
         layout.ensure_page_tables_fit(cfg.layers[cfg.page_table_layer].page_table_len)?;
+        if let Some(base) = base
+            && base.state.layout != layout
+        {
+            return Err(crate::new_error!(
+                "supplied snapshot has an incompatible memory layout"
+            ));
+        }
 
         let virtq = VirtqSnapshot::bootstrap(&layout)?;
 
@@ -992,18 +1064,53 @@ impl Snapshot {
         //    next layer and with `map_file_cow` regions installed
         //    immediately after the snapshot in guest PA space.
         let scratch_base = hyperlight_common::layout::scratch_base_gpa(layout.get_scratch_size());
+        let mut snap_files = Vec::with_capacity(data_descs.len());
         let blobs = cfg
             .layers
             .iter()
             .zip(data_descs)
-            .zip(&snap_files)
-            .map(|((layer, desc), file)| {
-                Ok(Arc::new(SnapshotBlob::new(
-                    map_snapshot_blob(file, desc, layer.data_len)?,
+            .map(|(layer, desc)| {
+                let digest = parse_oci_digest(desc.digest())?;
+                let mut shared = None;
+                if let Some(base) = base {
+                    for blob in base.state.memory.blobs() {
+                        if blob.gpa_start() == layer.gpa_start
+                            && blob.data_len() == layer.data_len
+                            && blob.page_table_len() == layer.page_table_len
+                            && blob.memory().as_slice().len() as u64 == desc.size()
+                        {
+                            // Checked lineage loading may skip reading a shared blob
+                            // only if its immutable bytes were already verified.
+                            let hash = match blob.hash.get()? {
+                                HashState::Verified(hex) => Some(hex),
+                                HashState::Declared(hex) if !verify_blobs => Some(hex),
+                                _ => None,
+                            };
+                            if hash == Some(digest.as_str()) {
+                                shared = Some(blob.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(blob) = shared {
+                    snap_files.push(None);
+                    return Ok(blob);
+                }
+                // Verify and map the same handle; never reopen by pathname.
+                let file = open_snapshot_blob(&blobs_dir, desc)?;
+                let mut blob = SnapshotBlob::new(
+                    map_snapshot_blob(&file, desc, layer.data_len)?,
                     layer.gpa_start,
                     layer.page_table_len,
                     scratch_base,
-                )?))
+                )?;
+                // Checked loading must compare the file with this declaration,
+                // then promote it before exposing the snapshot to the caller.
+                blob.hash = BlobHash::declared(digest);
+                let blob = Arc::new(blob);
+                snap_files.push(Some(file));
+                Ok(blob)
             })
             .collect::<crate::Result<Vec<_>>>()?;
         let page_tables = blobs[cfg.page_table_layer].clone();
@@ -1012,14 +1119,19 @@ impl Snapshot {
             .filter(|blob| blob.data_len() > 0)
             .cloned()
             .collect();
-        let memory = Arc::new(SnapshotMemory::new(data_layers, page_tables)?);
+        let memory = Arc::new(SnapshotMemory::new_with_provenance(
+            data_layers,
+            page_tables,
+            cfg.snapshot_id,
+            cfg.bases,
+        )?);
         // Hash after validating the layers so malformed snapshots fail
         // cheaply.
         if verify_blobs {
-            for ((desc, file), blob) in data_descs.iter().zip(&mut snap_files).zip(&blobs) {
-                let digest = parse_oci_digest(desc.digest())?;
-                verify_blob_file("snapshot", file, &digest)?;
-                blob.sha256.get_or_init(|| digest);
+            for (file, blob) in snap_files.iter_mut().zip(&blobs) {
+                if let Some(file) = file {
+                    blob.hash.verify_file(file)?;
+                }
             }
         }
 
