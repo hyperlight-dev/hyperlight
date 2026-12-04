@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 
 ### Changed
+* Sandboxes configured for debugging cannot create snapshots on x86_64 or ARM64, including after debugger detach.
 * **Breaking:** `SandboxBuilder` queue methods and constants use
   `host_to_guest` and `guest_to_host` direction names.
 * `SandboxBuilder` exposes sandbox configuration defaults.
@@ -84,6 +85,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Host-written snapshot memory has instruction-cache coherence before guest execution.
 * Fix slow scratch zeroing on restore under KVM in default builds.
 * Fix C# component bindings keeping an entry for every resource handle passed to or from the guest.
+* GDB memory reads and writes translate each guest page on hosts with larger pages.
+* GDB snapshot recovery handles cancellation and crash detach. Restore rejects installed software breakpoints in ready sandboxes on x86_64 and ARM64.
 
 ### Removed
 * **Breaking:** `SandboxBuilder::init_data`, `GuestEnvironment`, `GuestBlob`,
