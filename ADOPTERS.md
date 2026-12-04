@@ -24,6 +24,7 @@ _Add your organization below. Adoption level and type are optional._
 
 | Organization | Type | Adoption Level | Description |
 | ------------ | ---- | -------------- | ----------- |
+| [Microsoft Agent Framework](https://github.com/microsoft/agent-framework) | Project | | Framework for building AI agents. The [`agent-framework-hyperlight`](https://pypi.org/project/agent-framework-hyperlight/) (Python) and [`Microsoft.Agents.AI.Hyperlight`](https://www.nuget.org/packages/Microsoft.Agents.AI.Hyperlight) (.NET) packages use Hyperlight to run model-generated code in sandboxes, mainly for CodeAct/CodeMode scenarios. |
 |              |      |                |             |
 | Microsoft | Service Provider | Production | [Azure Front Door edge actions](https://learn.microsoft.com/azure/frontdoor/edge-actions) runs custom JavaScript in Hyperlight micro VMs. |
 |              |      |                |             |
