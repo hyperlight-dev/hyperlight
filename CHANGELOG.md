@@ -51,6 +51,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** A result holds one value per returned value, so a tuple result is the list of its elements. `FunctionCallResult` holds `Values`, which is empty for `()`. `ReturnType::Void` and `ReturnValue::Void` are removed. `ValueTuple` replaces `SupportedReturnType` as the bound on function results and converts `()`, each `SupportedType` and tuples of up to 32 values. `()` does not implement `SupportedType`. A value count mismatch fails with `UnexpectedNoOfValues`.
 * **Breaking:** `host_comm::call_host_function` returns `Values`. Use `call_host::<T>` for a typed result. `GuestFunc`, `guest_dispatch_function` and `#[dispatch]` functions return `Result<Values>` instead of `Result<ReturnValue>`.
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
+* **Breaking:** Calls no longer accept owned `String` or `Vec<u8>` arguments. Pass `s.as_str()` or `&v` instead, as in `sandbox.call::<i32>("Parse", ("text", &bytes))`. This applies to `Sandbox::call`, `call_guest_function_by_name`, `Callable::call` and guest `call_host`. Guest `#[host_function]` declarations take `&str` and `&[u8]` instead of `String` and `Vec<u8>`.
+* **Breaking:** Byte parameters and return values are `Vec<Bytes>` instead of `Vec<u8>`. Call `concat()` to get one contiguous buffer. Use `ByteChunks` instead of the `VecBytes` variants of `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue`.
+* **Breaking:** C guests use `ByteChunks` instead of `VecBytes`, and `hl_get_host_return_value_as_ByteChunks` instead of `hl_get_host_return_value_as_VecBytes`. Join chunks with `hl_byte_chunks_concat` and free the result with `hl_free_vec`.
+* **Breaking:** Snapshots from ABI 12 no longer load. Rebuild guests and regenerate snapshots.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
 * Restoring, recreating, or dropping a sandbox fails host readers of guest streams with `StreamError::Aborted` after their buffered bytes, unless the stream already ended.
@@ -78,6 +82,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Component bindings return an error instead of panicking when a guest sends a malformed value, such as a truncated buffer, invalid UTF-8, an unknown enum or variant case, or an invalid resource handle.
 * A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 * `Sandbox::restore` no longer poisons the sandbox for a snapshot with incompatible MSRs or APIC base.
+
+### Removed
+* **Breaking:** Remove `FunctionCall::new`. Use `OutgoingCall::new`.
+* **Breaking:** Remove `SupportedParameterType::into_value`, `ParameterTuple::into_value` and `ExternalValueSource::take_bytes`.
 
 ## [v0.20.0] - 2026-12-09
 
