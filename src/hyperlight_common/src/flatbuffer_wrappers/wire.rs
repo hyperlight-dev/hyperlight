@@ -21,6 +21,7 @@ use super::codec::ExternalValueSource;
 use super::function_types::{Value, ValueType, ValueTypes, Values, decode_wire_value};
 use super::guest_error::GuestError;
 use super::util::byte_chunks_len;
+use crate::func::ParameterValueRef;
 use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, StreamReader, Transfer};
 
 /// One control value. Variant order is the wire tag.
@@ -39,6 +40,26 @@ pub(super) enum WireValue<'a> {
 }
 
 impl<'a> WireValue<'a> {
+    pub(super) fn from_parameter(
+        value: &ParameterValueRef<'a>,
+        xfers: &mut impl Iterator<Item = Transfer>,
+    ) -> Result<Self> {
+        Ok(match value {
+            ParameterValueRef::Int(v) => Self::Int(*v),
+            ParameterValueRef::UInt(v) => Self::UInt(*v),
+            ParameterValueRef::Long(v) => Self::Long(*v),
+            ParameterValueRef::ULong(v) => Self::ULong(*v),
+            ParameterValueRef::Float(v) => Self::Float(*v),
+            ParameterValueRef::Double(v) => Self::Double(*v),
+            ParameterValueRef::String(v) => Self::String(v),
+            ParameterValueRef::Bool(v) => Self::Bool(*v),
+            ParameterValueRef::Bytes(v) => Self::ExternalBytes { length: v.len() as u64 },
+            ParameterValueRef::ByteChunks(v) => Self::ExternalBytes { length: byte_chunks_len(v) as u64 },
+            ParameterValueRef::ByteSlices(v) => Self::ExternalBytes { length: byte_chunks_len(v) as u64 },
+            ParameterValueRef::StreamReader(_) => Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?),
+        })
+    }
+
     /// Encode `value` with the next prepared transfer for a reader.
     ///
     /// Byte lengths must have been checked by the caller.
@@ -62,6 +83,24 @@ impl<'a> WireValue<'a> {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
             }
         })
+    }
+}
+
+/// Serializes borrowed arguments without collecting their wire values.
+pub(super) struct ParamsOut<'a> {
+    pub(super) values: &'a [ParameterValueRef<'a>],
+    pub(super) xfers: &'a [Transfer],
+}
+
+impl Serialize for ParamsOut<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.values.len()))?;
+        let mut xfers = self.xfers.iter().copied();
+        for val in self.values {
+            let val = WireValue::from_parameter(val, &mut xfers).map_err(S::Error::custom)?;
+            seq.serialize_element(&val)?;
+        }
+        seq.end()
     }
 }
 

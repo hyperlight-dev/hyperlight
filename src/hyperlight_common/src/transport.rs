@@ -14,7 +14,7 @@ pub use bytes::Buf;
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use crate::flatbuffer_wrappers::function_call::FunctionCall;
+use crate::flatbuffer_wrappers::function_call::{FunctionCall, OutgoingCall};
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
 use crate::stream::{BatchEncoder, Mux, Record, Transfers};
@@ -400,14 +400,20 @@ impl Message {
 /// records pending. The Mux stays exclusively borrowed until settlement.
 #[must_use = "settle it with the publication result"]
 pub struct PendingMessage<'a> {
-    body: PendingBody,
+    body: PendingBody<'a>,
     streams: &'a mut Mux,
 }
 
 /// Message contents and the stream changes their publication commits.
-enum PendingBody {
+enum PendingBody<'a> {
     Message {
         message: Message,
+        xfers: Transfers,
+    },
+    Call {
+        kind: MsgKind,
+        cid: u32,
+        call: OutgoingCall<'a>,
         xfers: Transfers,
     },
     Stream {
@@ -434,8 +440,16 @@ impl<'a> PendingMessage<'a> {
     }
 
     /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        Self::new(Message::Request(cid, call), streams)
+    pub fn new_call(call: OutgoingCall<'a>, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        FunctionCall::check_return_types(call.return_types())?;
+        let xfers = streams.prepare_transfers(call.readers())?;
+        let body = PendingBody::Call {
+            kind: MsgKind::Request,
+            cid,
+            call,
+            xfers,
+        };
+        Ok(Self { streams, body })
     }
 
     /// Allow the callee to complete `cid` after the request's turn.
@@ -444,8 +458,16 @@ impl<'a> PendingMessage<'a> {
     }
 
     /// Prepare a host call with no reply. `call` must declare no return types.
-    pub fn new_post(call: FunctionCall, streams: &'a mut Mux) -> Result<Self> {
-        Self::new(Message::Post(call), streams)
+    pub fn new_post(call: OutgoingCall<'a>, streams: &'a mut Mux) -> Result<Self> {
+        let xfers = streams.prepare_transfers(call.readers())?;
+
+        let body = PendingBody::Call {
+            kind: MsgKind::Post,
+            cid: 0,
+            call,
+            xfers,
+        };
+        Ok(Self { streams, body })
     }
 
     /// Own `result` and prepare its reader transfers for publication as `cid`.
@@ -484,6 +506,9 @@ impl<'a> PendingMessage<'a> {
         let mut externals = ExternalValues::new();
 
         let (kind, cid, control) = match &self.body {
+            PendingBody::Call { kind, cid, call, xfers } => {
+                (*kind, *cid, call.encode(buffer, &mut externals, xfers)?)
+            }
             PendingBody::Message { message, xfers } => {
                 let (kind, cid) = message.header();
 
@@ -529,6 +554,9 @@ impl<'a> PendingMessage<'a> {
         match res {
             Ok(value) => {
                 match self.body {
+                    PendingBody::Call { call, xfers, .. } => {
+                        self.streams.commit_transfers(call.into_readers().zip(xfers));
+                    }
                     PendingBody::Message { message, xfers } => match message {
                         Message::Post(call)
                         | Message::Request(_, call)
@@ -564,14 +592,14 @@ impl<'a> PendingMessage<'a> {
     }
 
     /// Take back the call or result of an unpublished message with its readers open, so a later
-    /// message can publish it. Returns `None` for stream records.
+    /// message can publish it. Returns `None` for borrowed calls and stream records.
     ///
     /// Stream IDs reserved for the readers stay unused. Returning readers recompute their
     /// positions when prepared again.
     pub fn into_message(self) -> Option<Message> {
         match self.body {
             PendingBody::Message { message, .. } => Some(message),
-            PendingBody::Stream { .. } => None,
+            PendingBody::Call { .. } | PendingBody::Stream { .. } => None,
         }
     }
 }

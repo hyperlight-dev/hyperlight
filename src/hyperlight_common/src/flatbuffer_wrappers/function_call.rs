@@ -5,13 +5,12 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use anyhow::{Result, anyhow};
-#[cfg(feature = "tracing")]
-use tracing::{Span, instrument};
 
 use super::codec::{ExternalValueSink, ExternalValueSource, control_cap};
 use super::function_types::{Value, ValueType, ValueTypes, Values};
 use super::util::try_byte_chunks_len;
-use super::wire::{CallHead, ValuesOut, check_return_count, decode_call, encode_capped};
+use super::wire::{CallHead, ParamsOut, ValuesOut, check_return_count, decode_call, encode_capped};
+use crate::func::ParameterValueRef;
 use crate::stream::{Mux, StreamReader, Transfer};
 
 /// The type of function call.
@@ -36,7 +35,7 @@ pub struct FunctionCall {
 }
 
 impl FunctionCall {
-    #[cfg_attr(feature = "tracing", instrument(skip_all, parent = Span::current(), level= "Trace"))]
+    /// Build an owned call for queued publication.
     pub fn new(
         function_name: String,
         parameters: Values,
@@ -64,9 +63,6 @@ impl FunctionCall {
         return_types.iter().try_for_each(|ty| ty.check_supported())
     }
 
-    /// Encode control data and supply borrowed byte parameters to `external_values`.
-    ///
-    /// `transfers` describes the reader parameters in their value order.
     pub(crate) fn encode<'a, 'b, S>(
         &'a self,
         buffer: &'b mut Vec<u8>,
@@ -77,21 +73,15 @@ impl FunctionCall {
         S: ExternalValueSink<'a> + ?Sized,
     {
         let parameters = self.parameters.as_slice();
-        let mut external_len = 0usize;
-
-        for parameter in parameters {
-            let length = match parameter {
-                Value::VecBytes(value) => value.len(),
-                Value::ByteChunks(value) => try_byte_chunks_len(value)
-                    .ok_or_else(|| anyhow!("External ByteChunks parameter length overflow"))?,
-                _ => continue,
+        let external_len = parameters.iter().try_fold(0usize, |len, parameter| {
+            let Value::ByteChunks(chunks) = parameter else {
+                return Ok(len);
             };
-
-            external_len = external_len
-                .checked_add(length)
-                .ok_or_else(|| anyhow!("External parameters length overflow"))?;
-        }
-
+            let length = try_byte_chunks_len(chunks)
+                .ok_or_else(|| anyhow!("External ByteChunks parameter length overflow"))?;
+            len.checked_add(length)
+                .ok_or_else(|| anyhow!("External parameters length overflow"))
+        })?;
         let cap = control_cap(external_len)?;
         let head = CallHead {
             name: &self.function_name,
@@ -104,10 +94,8 @@ impl FunctionCall {
         encode_capped(&(head, self.return_types.as_slice(), params), buffer, cap)?;
 
         for parameter in parameters {
-            match parameter {
-                Value::VecBytes(value) => external_values.push_bytes(value)?,
-                Value::ByteChunks(value) => external_values.push_chunks(value)?,
-                _ => {}
+            if let Value::ByteChunks(chunks) = parameter {
+                external_values.push_chunks(chunks)?;
             }
         }
 
@@ -116,9 +104,8 @@ impl FunctionCall {
 
     /// Decode control data and receive its readers through `streams`.
     ///
-    /// Each parameter is built as it is parsed, taking byte values from `external_values` and
-    /// receiving readers in order. A failure drops the parameters built so far, which closes
-    /// their readers. It also fails `streams`, since later transfers stay unreceived.
+    /// Each parameter is built as it is parsed. A failure closes readers already
+    /// received and fails `streams`, since later transfers stay unreceived.
     pub fn decode<S>(control: &[u8], external_values: &mut S, streams: &mut Mux) -> Result<Self>
     where
         S: ExternalValueSource + ?Sized,
@@ -126,13 +113,11 @@ impl FunctionCall {
         let (head, return_types, parameters) = decode_call(control, external_values, streams)
             .and_then(|call| external_values.finish().map(|()| call))
             .inspect_err(|_| streams.fail())?;
-
         let function_call_type = if head.host {
             FunctionCallType::Host
         } else {
             FunctionCallType::Guest
         };
-
         Ok(Self {
             function_name: head.name.to_string(),
             parameters,
@@ -141,7 +126,6 @@ impl FunctionCall {
         })
     }
 
-    /// Borrow reader parameters in their wire order.
     pub(crate) fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
         self.parameters.iter().filter_map(|value| match value {
             Value::StreamReader(reader) => Some(reader),
@@ -149,10 +133,133 @@ impl FunctionCall {
         })
     }
 
-    /// Take reader parameters to commit their transfers.
     pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
         self.parameters.into_iter().filter_map(|value| match value {
             Value::StreamReader(reader) => Some(reader),
+            _ => None,
+        })
+    }
+}
+
+/// A call that borrows its name, strings, and byte arguments until publication.
+pub struct OutgoingCall<'a> {
+    function_name: &'a str,
+    parameters: Vec<ParameterValueRef<'a>>,
+    function_call_type: FunctionCallType,
+    return_types: &'a [ValueType],
+}
+
+impl<'a> OutgoingCall<'a> {
+    pub fn new(
+        function_name: &'a str,
+        parameters: Vec<ParameterValueRef<'a>>,
+        function_call_type: FunctionCallType,
+        return_types: &'a [ValueType],
+    ) -> Self {
+        Self { function_name, parameters, function_call_type, return_types }
+    }
+
+    pub fn return_types(&self) -> &[ValueType] {
+        self.return_types
+    }
+
+    /// Borrow prebuilt values. Readers move into the call and leave a `Bool(false)` placeholder.
+    #[doc(hidden)]
+    pub fn from_values(
+        function_name: &'a str,
+        parameters: &'a mut [Value],
+        function_call_type: FunctionCallType,
+        return_types: &'a [ValueType],
+    ) -> Self {
+        let parameters = parameters.iter_mut().map(|value| match value {
+            Value::Int(v) => ParameterValueRef::Int(*v),
+            Value::UInt(v) => ParameterValueRef::UInt(*v),
+            Value::Long(v) => ParameterValueRef::Long(*v),
+            Value::ULong(v) => ParameterValueRef::ULong(*v),
+            Value::Float(v) => ParameterValueRef::Float(*v),
+            Value::Double(v) => ParameterValueRef::Double(*v),
+            Value::String(v) => ParameterValueRef::String(v),
+            Value::Bool(v) => ParameterValueRef::Bool(*v),
+            Value::ByteChunks(v) => ParameterValueRef::ByteChunks(v),
+            Value::StreamReader(_) => {
+                let Value::StreamReader(reader) = core::mem::replace(value, Value::Bool(false)) else {
+                    unreachable!()
+                };
+                ParameterValueRef::StreamReader(reader)
+            }
+        }).collect();
+        Self::new(function_name, parameters, function_call_type, return_types)
+    }
+
+    /// Encode control data and supply borrowed byte parameters to `external_values`.
+    ///
+    /// `transfers` describes the reader parameters in their value order.
+    pub(crate) fn encode<'b, S>(
+        &self,
+        buffer: &'b mut Vec<u8>,
+        external_values: &mut S,
+        transfers: &[Transfer],
+    ) -> Result<&'b [u8]>
+    where
+        S: ExternalValueSink<'a> + ?Sized,
+    {
+        let parameters = self.parameters.as_slice();
+        let mut external_len = 0usize;
+
+        for parameter in parameters {
+            let length = match parameter {
+                ParameterValueRef::Bytes(value) => value.len(),
+                ParameterValueRef::ByteChunks(value) => try_byte_chunks_len(value)
+                    .ok_or_else(|| anyhow!("External ByteChunks parameter length overflow"))?,
+                ParameterValueRef::ByteSlices(value) => try_byte_chunks_len(value)
+                    .ok_or_else(|| anyhow!("External ByteSlices parameter length overflow"))?,
+                _ => continue,
+            };
+
+            external_len = external_len
+                .checked_add(length)
+                .ok_or_else(|| anyhow!("External parameters length overflow"))?;
+        }
+
+        let cap = control_cap(external_len)?;
+        let head = CallHead {
+            name: self.function_name,
+            host: self.function_call_type == FunctionCallType::Host,
+        };
+        let params = ParamsOut {
+            values: parameters,
+            xfers: transfers,
+        };
+        encode_capped(&(head, self.return_types, params), buffer, cap)?;
+
+        for parameter in parameters {
+            match parameter {
+                ParameterValueRef::Bytes(value) => external_values.push_bytes(value)?,
+                ParameterValueRef::ByteChunks(value) => external_values.push_chunks(value)?,
+                ParameterValueRef::ByteSlices(value) => {
+                    for slice in *value {
+                        external_values.push_bytes(slice)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(buffer.as_slice())
+    }
+
+    /// Borrow reader parameters in their wire order.
+    pub(crate) fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
+        self.parameters.iter().filter_map(|value| match value {
+            ParameterValueRef::StreamReader(reader) => Some(reader),
+            _ => None,
+        })
+    }
+
+    /// Take reader parameters to commit their transfers.
+    pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
+        self.parameters.into_iter().filter_map(|value| match value {
+            ParameterValueRef::StreamReader(reader) => Some(reader),
             _ => None,
         })
     }

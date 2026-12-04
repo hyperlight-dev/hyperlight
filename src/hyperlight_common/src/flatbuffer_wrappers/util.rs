@@ -21,15 +21,15 @@ pub fn byte_chunks_from_vec(value: Vec<u8>) -> Vec<Bytes> {
 }
 
 /// Return the complete logical length of a chunked byte value.
-pub(crate) fn byte_chunks_len(value: &[Bytes]) -> usize {
-    value.iter().map(Bytes::len).sum()
+pub(crate) fn byte_chunks_len<T: AsRef<[u8]>>(value: &[T]) -> usize {
+    value.iter().map(|chunk| chunk.as_ref().len()).sum()
 }
 
 /// Return the complete logical length, or `None` if the sum overflows.
-pub(crate) fn try_byte_chunks_len(value: &[Bytes]) -> Option<usize> {
-    value
-        .iter()
-        .try_fold(0usize, |length, chunk| length.checked_add(chunk.len()))
+pub(crate) fn try_byte_chunks_len<T: AsRef<[u8]>>(value: &[T]) -> Option<usize> {
+    value.iter().try_fold(0usize, |length, chunk| {
+        length.checked_add(chunk.as_ref().len())
+    })
 }
 
 /// Materialize byte chunks as contiguous [`Bytes`].
