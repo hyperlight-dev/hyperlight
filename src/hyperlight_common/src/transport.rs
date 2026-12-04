@@ -13,7 +13,7 @@ pub use bytes::Buf;
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};
 
-use crate::flatbuffer_wrappers::function_call::FunctionCall;
+use crate::flatbuffer_wrappers::function_call::{FunctionCall, OutgoingCall};
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
 use crate::stream::{BatchEncoder, Mux, Record, StatusFlags, Transfer};
@@ -362,7 +362,7 @@ pub struct PendingMessage<'a> {
 enum PendingBody {
     Call {
         cid: u32,
-        call: FunctionCall,
+        call: OutgoingCall<'a>,
         xfers: SmallVec<[Transfer; 4]>,
     },
     Result {
@@ -378,8 +378,8 @@ enum PendingBody {
 
 impl<'a> PendingMessage<'a> {
     /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        FunctionCall::check_return_types(&call.return_types)?;
+    pub fn new_call(call: OutgoingCall<'a>, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        FunctionCall::check_return_types(call.return_types())?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
         let body = PendingBody::Call { call, cid, xfers };
