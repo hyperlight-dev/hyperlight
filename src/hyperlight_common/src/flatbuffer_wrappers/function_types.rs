@@ -45,7 +45,6 @@ impl FunctionCallResult {
 
         for value in self.values() {
             let length = match value {
-                Value::VecBytes(v) => v.len(),
                 Value::ByteChunks(v) => try_byte_chunks_len(v)
                     .ok_or_else(|| anyhow!("External ByteChunks length overflow"))?,
                 _ => continue,
@@ -61,7 +60,6 @@ impl FunctionCallResult {
 
         for value in self.values() {
             match value {
-                Value::VecBytes(value) => external_values.push_bytes(value)?,
                 Value::ByteChunks(value) => external_values.push_chunks(value)?,
                 _ => {}
             }
@@ -155,8 +153,6 @@ pub enum Value {
     String(String),
     /// bool
     Bool(bool),
-    /// `Vec<u8>`
-    VecBytes(Vec<u8>),
     /// One logical byte sequence represented as chunks.
     ///
     /// Chunk boundaries are a storage detail and may change during transport.
@@ -192,8 +188,6 @@ pub enum ValueType {
     String,
     /// bool
     Bool,
-    /// `Vec<u8>`
-    VecBytes,
     /// One logical byte sequence represented as chunks.
     ByteChunks,
     /// A stream reader.
@@ -219,21 +213,6 @@ impl ValueType {
 fn external_length(length: u64) -> Result<usize> {
     usize::try_from(length)
         .map_err(|_| anyhow!("External byte length {length} does not fit in usize"))
-}
-
-/// Take a `VecBytes` value of the declared `length`.
-fn decode_vec_bytes<S>(length: u64, externals: &mut S) -> Result<Vec<u8>>
-where
-    S: ExternalValueSource + ?Sized,
-{
-    let length = external_length(length)?;
-    let value = externals.take_bytes(length)?;
-    let value_len = value.len();
-
-    if value_len != length {
-        bail!("External VecBytes length mismatch: declared {length}, received {value_len}",);
-    }
-    Ok(value)
 }
 
 /// Take a `ByteChunks` value of the declared `length`. Sources define chunk boundaries.
@@ -271,14 +250,9 @@ where
         WireValue::Double(v) => Value::Double(v),
         WireValue::String(v) => Value::String(v.to_string()),
         WireValue::Bool(v) => Value::Bool(v),
-        WireValue::ExternalBytes {
-            length,
-            chunked: false,
-        } => Value::VecBytes(decode_vec_bytes(length, externals)?),
-        WireValue::ExternalBytes {
-            length,
-            chunked: true,
-        } => Value::ByteChunks(decode_byte_chunks(length, externals)?),
+        WireValue::ExternalBytes { length } => {
+            Value::ByteChunks(decode_byte_chunks(length, externals)?)
+        }
         WireValue::StreamReader(xfer) => Value::StreamReader(streams.recv_transfer(xfer)?),
     })
 }
@@ -295,7 +269,6 @@ impl From<&Value> for ValueType {
             Value::Double(_) => ValueType::Double,
             Value::String(_) => ValueType::String,
             Value::Bool(_) => ValueType::Bool,
-            Value::VecBytes(_) => ValueType::VecBytes,
             Value::ByteChunks(_) => ValueType::ByteChunks,
             Value::StreamReader(_) => ValueType::StreamReader,
         }
