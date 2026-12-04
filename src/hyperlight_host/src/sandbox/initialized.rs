@@ -15,10 +15,8 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "streams")]
 use std::thread::{self, Thread};
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    FunctionCallResult, ValueType, Values,
-};
+use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
+use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, ValueType, Values};
 use hyperlight_common::transport::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -30,7 +28,7 @@ use super::dispatch::{
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{NextAction, Snapshot, SnapshotOptions};
-use crate::func::ValueTuple;
+use crate::func::{Arguments, ValueTuple};
 #[cfg(feature = "streams")]
 use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
@@ -1071,10 +1069,10 @@ impl Sandbox {
         note = "Deprecated in favour of call and snapshot/restore."
     )]
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call_guest_function_by_name<Output: ValueTuple>(
+    pub fn call_guest_function_by_name<'a, Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ValueTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         let snapshot = self.snapshot()?;
@@ -1086,6 +1084,9 @@ impl Sandbox {
     /// Calls a guest function by name with the specified arguments.
     ///
     /// Changes made to the sandbox during execution are persisted.
+    ///
+    /// Borrow strings and bytes. Byte results are `Vec<Bytes>`. See
+    /// [supported types](crate::func::Arguments#supported-types).
     ///
     /// ## Poisoned Sandbox
     ///
@@ -1154,10 +1155,10 @@ impl Sandbox {
     /// # }
     /// ```
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call<Output: ValueTuple>(
+    pub fn call<'a, Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ValueTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         // A rejected call leaves the guest unchanged and its cached snapshot valid.
@@ -1165,11 +1166,13 @@ impl Sandbox {
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
-            let ret = self.call_guest_function_by_name_no_reset(
+            let call = OutgoingCall::new(
                 func_name,
-                args.into_value(),
+                args.into_parameters(),
+                FunctionCallType::Guest,
                 Output::TYPES,
             );
+            let ret = self.call_guest_function_by_name_no_reset(call);
             // Use the ? operator to allow converting any hyperlight_common::func::Error
             // returned by from_value into a HyperlightError
             let ret = Output::from_value(ret?)?;
@@ -1363,7 +1366,7 @@ impl Sandbox {
     pub fn call_type_erased_guest_function_by_name(
         &mut self,
         func_name: &str,
-        args: Values,
+        mut args: Values,
         return_types: &[ValueType],
     ) -> Result<Values> {
         self.check_ready()?;
@@ -1373,15 +1376,15 @@ impl Sandbox {
         self.snapshot = None;
 
         maybe_time_and_emit_guest_call(func_name, || {
-            self.call_guest_function_by_name_no_reset(func_name, args, return_types)
+            let call =
+                OutgoingCall::from_values(func_name, &mut args, FunctionCallType::Guest, return_types);
+            self.call_guest_function_by_name_no_reset(call)
         })
     }
 
     fn call_guest_function_by_name_no_reset(
         &mut self,
-        function_name: &str,
-        args: Values,
-        return_types: &[ValueType],
+        call: OutgoingCall<'_>,
     ) -> Result<Values> {
         self.check_ready()?;
 
@@ -1397,14 +1400,7 @@ impl Sandbox {
         }
 
         let result = self.with_guest_execution(|sbox| {
-            let fc = FunctionCall::new(
-                function_name.to_string(),
-                args,
-                FunctionCallType::Guest,
-                return_types,
-            );
-
-            let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
+            let cid = sbox.mem_mgr.write_guest_function_call(call)?;
             let mut call = PendingCall::new(cid);
             sbox.dispatch_turn(Some(&mut call))?;
             on_call_halt(&mut sbox.mem_mgr, &sbox.host_funcs, call).map_err(Into::into)
@@ -1663,10 +1659,10 @@ impl Sandbox {
 }
 
 impl Callable for Sandbox {
-    fn call<Output: ValueTuple>(
+    fn call<'a, Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ValueTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         self.call(func_name, args)
