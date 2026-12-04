@@ -935,6 +935,20 @@ fn round_trip_host_i32(v: i32) -> Result<i32> {
     host_echo_i32(v)
 }
 
+#[guest_function("CallHostWithLoggingName")]
+fn call_host_with_logging_name(value: i32) -> Result<i32> {
+    struct LoggingName(&'static str);
+
+    impl AsRef<str> for LoggingName {
+        fn as_ref(&self) -> &str {
+            log::info!("calling {}", self.0);
+            self.0
+        }
+    }
+
+    call_host(LoggingName("HostEchoI32"), value)
+}
+
 #[guest_function("ConvertHostReturnWithHostCall")]
 fn convert_host_return_with_host_call(value: i32) -> Result<i32> {
     struct Converted(i32);
