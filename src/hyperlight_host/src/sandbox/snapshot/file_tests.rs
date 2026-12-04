@@ -479,16 +479,16 @@ fn layered_writer_preserves_blobs_and_transport_geometry() {
     let layers = manifest["layers"].as_array().unwrap();
     assert_eq!(
         manifest["config"]["mediaType"],
-        "application/vnd.hyperlight.snapshot.config.v6+json"
+        "application/vnd.hyperlight.snapshot.config.v7+json"
     );
     // `artifactType` mirrors `config.mediaType` so registries that surface
     // the distribution-spec referrers API report a useful type, and tooling
     // that falls back to `config.mediaType` sees the same value.
     assert_eq!(
         manifest["artifactType"],
-        "application/vnd.hyperlight.snapshot.config.v6+json"
+        "application/vnd.hyperlight.snapshot.config.v7+json"
     );
-    assert_eq!(config["abi_version"], 12);
+    assert_eq!(config["abi_version"], 13);
     let blobs = snapshot.snapshot_memory().blobs().collect::<Vec<_>>();
     assert_eq!(layers.len(), blobs.len());
 
@@ -2626,6 +2626,7 @@ fn legacy_config_versions_rejected() {
         "application/vnd.hyperlight.snapshot.config.v3+json",
         "application/vnd.hyperlight.snapshot.config.v4+json",
         "application/vnd.hyperlight.snapshot.config.v5+json",
+        "application/vnd.hyperlight.snapshot.config.v6+json",
     ] {
         let (_dir, path) = save_for_mutation();
         rewrite_manifest(&path, |m| {
@@ -2635,7 +2636,7 @@ fn legacy_config_versions_rejected() {
             &path,
             OciTag::new("latest").unwrap(),
         ));
-        assert_err_contains(err, "incompatible with snapshot ABI 12");
+        assert_err_contains(err, "incompatible with snapshot ABI 13");
     }
 }
 
