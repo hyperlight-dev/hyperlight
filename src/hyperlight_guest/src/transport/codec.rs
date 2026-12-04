@@ -260,14 +260,17 @@ mod tests {
 
     #[test]
     fn request_byte_chunks_retain_transport_storage() {
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCallType, OutgoingCall,
+        };
         use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
+        use hyperlight_common::func::Arguments;
 
         let external = Bytes::from(vec![1, 2, 3, 4]);
         let external_ptr = external.as_ptr();
-        let call = FunctionCall::new(
-            "echo".into(),
-            Some(vec![ParameterValue::ByteChunks(vec![external.clone()])]),
+        let call = OutgoingCall::new(
+            "echo",
+            external.as_ref().into_parameters(),
             FunctionCallType::Guest,
             ReturnType::ByteChunks,
         );
@@ -276,7 +279,7 @@ mod tests {
         let pending = PendingMessage::new_call(call, 1, &mut host).unwrap();
         let msg = pending.encode(&mut buffer).unwrap();
         let control_len = msg.header().control_len;
-        let segments = Segments::new([Bytes::copy_from_slice(msg.control()), external]);
+        let segments = Segments::new([Bytes::copy_from_slice(msg.control()), external.clone()]);
 
         let decoded = decode_request(control_len, segments, &mut mux(Side::Guest)).unwrap();
         assert_eq!(decoded.function_name, "echo");
@@ -297,8 +300,11 @@ mod tests {
         use core::pin::pin;
         use core::task::{Context, Poll, Waker};
 
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCallType, OutgoingCall,
+        };
         use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
+        use hyperlight_common::func::Arguments;
         use hyperlight_common::stream;
 
         let mut host = mux(Side::Host);
@@ -310,9 +316,9 @@ mod tests {
         let written = pin!(writer.write(b"data")).poll(&mut cx);
         assert!(matches!(written, Poll::Ready(Ok(4))));
 
-        let call = FunctionCall::new(
-            "read".into(),
-            Some(vec![ParameterValue::StreamReader(reader)]),
+        let call = OutgoingCall::new(
+            "read",
+            reader.into_parameters(),
             FunctionCallType::Guest,
             ReturnType::Void,
         );

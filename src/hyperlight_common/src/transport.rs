@@ -13,7 +13,7 @@ pub use bytes::Buf;
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};
 
-use crate::flatbuffer_wrappers::function_call::FunctionCall;
+use crate::flatbuffer_wrappers::function_call::OutgoingCall;
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
 use crate::stream::{BatchEncoder, Mux, Record, StatusFlags, Transfer};
@@ -347,22 +347,22 @@ impl<'a> ExternalValueSink<'a> for ExternalValues<'a> {
     }
 }
 
-/// Owned values and prepared stream changes held until publication settles.
+/// Message contents and prepared stream changes held until publication settles.
 ///
 /// Publish [`Self::encode`], retrying on backpressure, then pass the publication result to
 /// [`Self::settle`]. Dropping an unpublished message closes transferred readers and leaves stream
 /// records pending. The Mux stays exclusively borrowed until settlement.
 #[must_use = "settle it with the publication result"]
 pub struct PendingMessage<'a> {
-    body: PendingBody,
+    body: PendingBody<'a>,
     streams: &'a mut Mux,
 }
 
 /// Message contents and the stream changes their publication commits.
-enum PendingBody {
+enum PendingBody<'a> {
     Call {
         cid: u32,
-        call: FunctionCall,
+        call: OutgoingCall<'a>,
         xfers: SmallVec<[Transfer; 4]>,
     },
     Result {
@@ -377,9 +377,9 @@ enum PendingBody {
 }
 
 impl<'a> PendingMessage<'a> {
-    /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        call.expected_return_type.check_supported()?;
+    /// Hold `call` and prepare its reader transfers for publication as `cid`.
+    pub fn new_call(call: OutgoingCall<'a>, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        call.expected_return_type().check_supported()?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
         let body = PendingBody::Call { call, cid, xfers };

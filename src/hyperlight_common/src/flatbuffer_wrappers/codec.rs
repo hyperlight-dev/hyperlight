@@ -21,7 +21,7 @@ pub(super) fn control_cap(external_len: usize) -> Result<usize> {
 /// values. The value lifetime allows a sink to retain references until the
 /// control buffer has been written, without copying payload bytes.
 pub trait ExternalValueSink<'a> {
-    /// Receive one contiguous byte value.
+    /// Receive contiguous bytes. One logical value may span several calls.
     fn push_bytes(&mut self, value: &'a [u8]) -> Result<()>;
 
     /// Receive one logical byte sequence represented as chunks.
@@ -45,7 +45,6 @@ pub trait ExternalValueSource {
 
 #[cfg(all(test, not(loom), feature = "streams"))]
 mod tests {
-    use alloc::string::ToString;
     use alloc::sync::Arc;
     use alloc::vec;
     use core::assert_matches;
@@ -53,17 +52,18 @@ mod tests {
     use core::task::{Context, Poll, Waker};
 
     use super::*;
-    use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+    use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
     use crate::flatbuffer_wrappers::function_types::{
         FunctionCallResult, ParameterValue, ReturnType, ReturnValue,
     };
     use crate::flatbuffer_wrappers::wire::WireValue;
+    use crate::func::{Arguments, ParameterValueRef};
     use crate::stream::{
         self, DEFAULT_WINDOW, MAX_TRANSFERS, Mux, ProtocolError, Side, StreamError, StreamId,
         StreamReader, StreamWriter, Transfer,
     };
     use crate::transport::{MsgHeader, MsgKind, PendingMessage};
-    use crate::virtq::{Segments, VirtqError};
+    use crate::virtq::Segments;
 
     const G1: StreamId = StreamId::new(Side::Guest, 1).unwrap();
 
@@ -82,13 +82,8 @@ mod tests {
     }
 
     /// A guest call to `f` with `params`.
-    fn call(params: Vec<ParameterValue>) -> FunctionCall {
-        FunctionCall::new(
-            "f".to_string(),
-            Some(params),
-            FunctionCallType::Guest,
-            ReturnType::Void,
-        )
+    fn call(params: Vec<ParameterValueRef<'_>>) -> OutgoingCall<'_> {
+        OutgoingCall::new("f", params, FunctionCallType::Guest, ReturnType::Void)
     }
 
     /// Publish `out` and return its header, control data, and external values.
@@ -129,13 +124,9 @@ mod tests {
         let (b, _b) = stream::new();
         let b_pipe = Arc::clone(b.pipe());
 
-        let call = FunctionCall::new(
-            "f".to_string(),
-            Some(vec![
-                ParameterValue::StreamReader(a),
-                ParameterValue::Int(1),
-                ParameterValue::StreamReader(b),
-            ]),
+        let call = OutgoingCall::new(
+            "f",
+            (a, 1, b).into_parameters(),
             FunctionCallType::Guest,
             ReturnType::StreamReader,
         );
@@ -180,13 +171,8 @@ mod tests {
     fn byte_values_travel_beside_readers() {
         let (mut host, mut guest) = pair();
         let (reader, _writer) = stream::new();
-        let chunks = || vec![Bytes::from_static(b"ab"), Bytes::from_static(b"c")];
-
-        let call = call(vec![
-            ParameterValue::VecBytes(vec![1, 2]),
-            ParameterValue::StreamReader(reader),
-            ParameterValue::ByteChunks(chunks()),
-        ]);
+        let chunks = vec![Bytes::from_static(b"ab"), Bytes::from_static(b"c")];
+        let call = call((b"12", reader, &chunks).into_parameters());
         let (_, control, mut externals) =
             publish(PendingMessage::new_call(call, 1, &mut host).unwrap());
 
@@ -197,53 +183,22 @@ mod tests {
             .parameters
             .unwrap();
 
-        assert_eq!(params[0], ParameterValue::VecBytes(vec![1, 2]));
+        assert_eq!(
+            params[0],
+            ParameterValue::ByteChunks(vec![Bytes::from_static(b"12")])
+        );
         assert_matches!(params[1], ParameterValue::StreamReader(_));
-        assert_eq!(params[2], ParameterValue::ByteChunks(chunks()));
+        assert_eq!(params[2], ParameterValue::ByteChunks(chunks.clone()));
 
-        let result = FunctionCallResult::new(Ok(ReturnValue::ByteChunks(chunks())));
+        let result = FunctionCallResult::new(Ok(ReturnValue::ByteChunks(chunks.clone())));
         let (_, control, mut externals) =
             publish(PendingMessage::new_result(result, 1, &mut guest).unwrap());
 
         let result = FunctionCallResult::decode(&control, &mut externals, &mut host).unwrap();
         assert_eq!(
             result.into_inner().unwrap(),
-            ReturnValue::ByteChunks(chunks())
+            ReturnValue::ByteChunks(chunks)
         );
-    }
-
-    #[test]
-    fn pending_message_keeps_byte_owners() {
-        let (mut host, _) = pair();
-        let mut buffer = Vec::new();
-        let bytes = vec![1, 2, 3];
-        let bytes_ptr = bytes.as_ptr();
-        let chunk = Bytes::from(vec![4, 5]);
-        let params = vec![
-            ParameterValue::VecBytes(bytes),
-            ParameterValue::ByteChunks(vec![chunk.clone()]),
-        ];
-        let pending = PendingMessage::new_call(call(params), 1, &mut host).unwrap();
-        let message = pending.encode(&mut buffer).unwrap();
-
-        assert!(!chunk.is_unique());
-
-        for _ in 0..2 {
-            let mut chunks = message.external_chunks();
-
-            assert_eq!(chunks.next().unwrap().as_ptr(), bytes_ptr);
-            assert_eq!(chunks.next().unwrap().as_ptr(), chunk.as_ptr());
-            assert!(chunks.next().is_none());
-        }
-
-        drop(message);
-        assert!(!chunk.is_unique());
-
-        assert_matches!(
-            pending.settle(Err::<(), _>(VirtqError::Backpressure)),
-            Err(VirtqError::Backpressure)
-        );
-        assert!(chunk.is_unique());
     }
 
     #[test]
@@ -272,7 +227,7 @@ mod tests {
         // The count rejects the returning reader before its transfer is received.
         let (_, mut guest) = pair();
         let (sent, mut writer) = stream::new();
-        let params = vec![ParameterValue::StreamReader(sent)];
+        let params = sent.into_parameters();
         publish(PendingMessage::new_call(call(params), 1, &mut guest).unwrap());
 
         readers.push(WireValue::StreamReader(Transfer {
@@ -294,7 +249,7 @@ mod tests {
     fn failed_call_decode_closes_readers_and_fails_the_session() {
         let (mut host, _) = pair();
         let (reader, mut writer) = stream::new();
-        let params = vec![ParameterValue::StreamReader(reader)];
+        let params = reader.into_parameters();
 
         publish(PendingMessage::new_call(call(params), 1, &mut host).unwrap());
 
@@ -315,7 +270,7 @@ mod tests {
     fn failed_result_decode_closes_its_reader_and_keeps_the_session() {
         let (mut host, _) = pair();
         let (reader, mut writer) = stream::new();
-        let params = vec![ParameterValue::StreamReader(reader)];
+        let params = reader.into_parameters();
 
         publish(PendingMessage::new_call(call(params), 1, &mut host).unwrap());
 
@@ -337,12 +292,14 @@ mod tests {
         let foreign = other.recv_transfer(arriving(1)).unwrap();
         let (reader, mut writer) = stream::new();
 
-        let params = vec![
+        let mut params = [
             ParameterValue::StreamReader(reader),
             ParameterValue::StreamReader(foreign),
         ];
+        let call =
+            OutgoingCall::from_values("f", &mut params, FunctionCallType::Guest, ReturnType::Void);
 
-        assert!(PendingMessage::new_call(call(params), 1, &mut guest).is_err());
+        assert!(PendingMessage::new_call(call, 1, &mut guest).is_err());
         assert_matches!(
             write(&mut writer),
             Poll::Ready(Err(StreamError::ReaderClosed))

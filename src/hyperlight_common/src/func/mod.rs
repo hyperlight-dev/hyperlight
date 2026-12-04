@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+mod argument;
+
 /// Error types related to function support
 pub(crate) mod error;
 /// Definitions and functionality to enable guest-to-host function calling,
@@ -20,6 +22,7 @@ pub(crate) mod param_type;
 /// Definitions and functionality for supported return types
 pub(crate) mod ret_type;
 
+pub use argument::{Argument, Arguments, ParameterValueRef};
 pub use error::Error;
 /// Re-export for `HostFunction` trait
 pub use functions::Function;

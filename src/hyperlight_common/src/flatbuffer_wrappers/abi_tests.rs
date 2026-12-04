@@ -12,12 +12,13 @@ use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::function_call::{FunctionCall, FunctionCallType};
-use super::function_types::{FunctionCallResult, ParameterValue, ReturnType, ReturnValue};
+use super::function_call::{FunctionCallType, OutgoingCall};
+use super::function_types::{Bytes, FunctionCallResult, ReturnType, ReturnValue};
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
 use super::wire::WireValue;
+use crate::func::Arguments;
 use crate::stream::{Side, StreamId, Transfer};
 use crate::transport::{ExternalValues, MsgHeader, MsgKind};
 
@@ -52,13 +53,9 @@ fn message_header() {
 
 #[test]
 fn function_call() {
-    let call = FunctionCall::new(
-        "add".to_string(),
-        Some(vec![
-            ParameterValue::Int(-1),
-            ParameterValue::String("hi".to_string()),
-            ParameterValue::VecBytes(vec![1, 2, 3]),
-        ]),
+    let call = OutgoingCall::new(
+        "add",
+        (-1, "hi", &[1, 2, 3]).into_parameters(),
         FunctionCallType::Host,
         ReturnType::Long,
     );

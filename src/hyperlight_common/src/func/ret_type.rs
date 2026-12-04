@@ -12,6 +12,7 @@ use crate::flatbuffer_wrappers::function_types::{ReturnType, ReturnValue};
 /// `Vec<Bytes>` represents one logical byte sequence as chunks and may avoid
 /// flattening them into one allocation. Chunk boundaries are a storage detail
 /// and may change during transport. They do not delimit messages or values.
+#[diagnostic::on_unimplemented(note = "byte return values use `Vec<Bytes>`")]
 pub trait SupportedReturnType: Sized + Send + Sync + 'static {
     /// The return type of the supported return value
     const TYPE: ReturnType;
