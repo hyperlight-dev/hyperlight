@@ -84,6 +84,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use sha2::{Digest, Sha256};
 
