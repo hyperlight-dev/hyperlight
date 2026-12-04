@@ -28,7 +28,7 @@ let mut sandbox = SandboxBuilder::from_file(guest_path)
     .build()?;
 
 // Call a function inside the VM
-let greeting: String = sandbox.call("SayHello", "World".to_string())?;
+let greeting: String = sandbox.call("SayHello", "World")?;
 println!("{greeting}"); // "Hello, World! Today is Monday."
 ```
 
