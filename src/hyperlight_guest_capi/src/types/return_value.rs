@@ -3,13 +3,14 @@
 
 use alloc::borrow::ToOwned;
 use alloc::ffi::CString;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::mem::ManuallyDrop;
 
 use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 
-use super::{FfiByteChunks, FfiValue, FfiValueType, FfiVec};
+use super::{FfiByteChunks, FfiValue, FfiValueType};
 
 /// An owned FFI return value.
 #[repr(C)]
@@ -87,10 +88,9 @@ impl FfiReturnValue {
 
     pub fn vec_bytes(value: Vec<u8>) -> Self {
         Self {
-            tag: FfiValueType::VecBytes,
-            // SAFETY: `FfiReturnValue` reclaims the allocation when consumed or dropped.
+            tag: FfiValueType::ByteChunks,
             value: FfiValue {
-                VecBytes: unsafe { FfiVec::from_vec(value) },
+                ByteChunks: FfiByteChunks::from_owned_chunks(vec![value]),
             },
         }
     }
@@ -132,7 +132,6 @@ impl FfiReturnValue {
                     let value = CString::from_raw(value.value.String);
                     Value::String(value.to_string_lossy().into_owned())
                 }
-                FfiValueType::VecBytes => Value::VecBytes(value.value.VecBytes.into_vec()),
                 FfiValueType::ByteChunks => {
                     Value::ByteChunks(value.value.ByteChunks.into_owned_bytes())
                 }
@@ -152,7 +151,6 @@ impl Drop for FfiReturnValue {
         unsafe {
             match self.tag {
                 FfiValueType::String => drop(CString::from_raw(self.value.String)),
-                FfiValueType::VecBytes => drop(self.value.VecBytes.into_vec()),
                 FfiValueType::ByteChunks => self.value.ByteChunks.drop_owned(),
                 _ => {}
             }
