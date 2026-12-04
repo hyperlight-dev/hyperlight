@@ -484,7 +484,8 @@ pub enum HvfSyncError {
 /// Trait for single-vCPU VMs. Provides a common interface for basic VM operations.
 /// Abstracts over differences between KVM, MSHV and WHP implementations.
 pub(crate) trait VirtualMachine: Debug + Send {
-    /// Map memory region into this VM
+    /// Map memory region into this VM. Implementations must leave the slot
+    /// unused when they return an error.
     ///
     /// # Safety
     /// The caller must ensure that the memory region is valid and points to valid memory,
