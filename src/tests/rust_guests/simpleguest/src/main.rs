@@ -38,7 +38,9 @@ use hyperlight_guest::stream::{self, StreamError, StreamReader};
 use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
 use hyperlight_guest_bin::guest_function::register::register_function;
-use hyperlight_guest_bin::host_comm::{call_host_function, print_output_with_host_print};
+use hyperlight_guest_bin::host_comm::{
+    call_host, call_host_function, print_output_with_host_print,
+};
 use hyperlight_guest_bin::memory::malloc;
 use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
 // `log` is intentionally kept here: the LogMessage guest function exercises the
@@ -695,6 +697,20 @@ fn host_noop() -> Result<()>;
 #[guest_function("RoundTripHostI32")]
 fn round_trip_host_i32(v: i32) -> Result<i32> {
     host_echo_i32(v)
+}
+
+#[guest_function("CallHostWithLoggingName")]
+fn call_host_with_logging_name(value: i32) -> Result<i32> {
+    struct LoggingName(&'static str);
+
+    impl AsRef<str> for LoggingName {
+        fn as_ref(&self) -> &str {
+            log::info!("calling {}", self.0);
+            self.0
+        }
+    }
+
+    call_host(LoggingName("HostEchoI32"), value)
 }
 
 #[guest_function("ConvertHostReturnWithHostCall")]

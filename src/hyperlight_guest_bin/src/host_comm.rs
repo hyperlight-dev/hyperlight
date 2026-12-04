@@ -10,7 +10,7 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
     ParameterValue, ReturnType, ReturnValue,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::func::{ParameterTuple, SupportedReturnType};
+use hyperlight_common::func::{Arguments, SupportedReturnType};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::{bail, transport};
 
@@ -33,11 +33,22 @@ where
     Ok(val)
 }
 
-pub fn call_host<T>(function_name: impl AsRef<str>, args: impl ParameterTuple) -> Result<T>
+/// Call a host function with borrowed arguments and decode its return value.
+///
+/// See [supported types](hyperlight_common::func::Arguments#supported-types).
+pub fn call_host<'a, T>(function_name: impl AsRef<str>, args: impl Arguments<'a>) -> Result<T>
 where
     T: SupportedReturnType + TryFrom<ReturnValue>,
 {
-    call_host_function::<T>(function_name.as_ref(), Some(args.into_value()), T::TYPE)
+    let function_name = function_name.as_ref();
+    let parameters = args.into_parameters();
+    let val = transport::with_ctx(|ctx| ctx.call_host(function_name, parameters, T::TYPE))?;
+
+    let Ok(val) = T::try_from(val) else {
+        bail!("G2H: host return value type mismatch");
+    };
+
+    Ok(val)
 }
 
 /// Print a message using the host's print function.

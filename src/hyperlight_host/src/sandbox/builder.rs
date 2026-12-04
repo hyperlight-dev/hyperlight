@@ -270,6 +270,9 @@ impl SandboxBuilder {
 impl SandboxBuilder {
     /// Registers a host function that the guest can call.
     ///
+    /// Use `Vec<Bytes>` for byte parameters and return values. See
+    /// [supported types](crate::func::Arguments#supported-types).
+    ///
     /// Note: registering under the name `HostPrint` overrides guest printing.
     /// Prefer [`Self::host_print`], which checks the signature at compile time.
     pub fn host_function<Args: ParameterTuple, Output: SupportedReturnType>(

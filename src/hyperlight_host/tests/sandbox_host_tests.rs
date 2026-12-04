@@ -269,6 +269,20 @@ fn custom_guest_dispatch_is_working() {
 }
 
 #[test]
+fn host_call_name_conversion_can_log() {
+    let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+        .guest_log_level(tracing_core::LevelFilter::INFO)
+        .host_function("HostEchoI32", |value: i32| value)
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        sandbox.call::<i32>("CallHostWithLoggingName", 42).unwrap(),
+        42
+    );
+}
+
+#[test]
 fn host_return_conversion_can_call_host() {
     // The guest's TryFrom implementation calls HostNoOp while converting an integer.
     let calls = Arc::new(AtomicUsize::new(0));

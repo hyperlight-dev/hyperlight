@@ -7,11 +7,14 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::result;
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
+};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ParameterValue, ReturnType, ReturnValue,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
+use hyperlight_common::func::ParameterValueRef;
 use hyperlight_common::layout::scratch_transport_end_gva;
 use hyperlight_common::outb::OutBAction;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -190,21 +193,38 @@ impl GuestContext {
         parameters: Option<Vec<ParameterValue>>,
         return_type: ReturnType,
     ) -> Result<ReturnValue> {
-        let fc = FunctionCall::new(
-            function_name.into(),
+        let mut parameters = parameters.unwrap_or_default();
+        self.send_call(OutgoingCall::from_values(
+            function_name,
+            &mut parameters,
+            FunctionCallType::Host,
+            return_type,
+        ))
+    }
+
+    /// Call a host function with borrowed arguments.
+    pub fn call_host(
+        &mut self,
+        function_name: &str,
+        parameters: Vec<ParameterValueRef<'_>>,
+        return_type: ReturnType,
+    ) -> Result<ReturnValue> {
+        self.send_call(OutgoingCall::new(
+            function_name,
             parameters,
             FunctionCallType::Host,
             return_type,
-        );
+        ))
+    }
 
+    fn send_call(&mut self, call: OutgoingCall<'_>) -> Result<ReturnValue> {
+        let reply_cap = ReplyCapacity::for_return_type(call.expected_return_type());
         let cid = self.allocate_cid();
-        let pending = PendingMessage::new_call(fc, cid, &mut self.mux)
+        let pending = PendingMessage::new_call(call, cid, &mut self.mux)
             .with_context(|| "failed to prepare host function call")?;
         let message = pending
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode host function call")?;
-
-        let reply_cap = ReplyCapacity::for_return_type(return_type);
 
         // Submit once more after forcing the host to drain on backpressure.
         let mut res = Self::try_send(&mut self.g2h_producer, &message, reply_cap);
