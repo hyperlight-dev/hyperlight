@@ -987,6 +987,282 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
+// ============================================================================
+// Benchmark Category: Guest to Host Streams
+// ============================================================================
+
+/// Guest to host streams, against function calls that return the same bytes. Each fixture takes
+/// `(count, len)` and produces `count * len` bytes.
+#[cfg(feature = "streams")]
+fn g2h_streams_benchmark(c: &mut Criterion) {
+    use hyperlight_host::stream::StreamReader;
+
+    /// Calls `ReturnVecBytes` in each iteration.
+    fn bench_call_vec_bytes(b: &mut criterion::Bencher, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let total = count as usize * len as usize;
+
+        warm_up(|| {
+            sandbox
+                .call::<Vec<u8>>("ReturnVecBytes", (count, len))
+                .unwrap()
+        });
+
+        b.iter(|| {
+            let bytes: Vec<u8> = sandbox.call("ReturnVecBytes", (count, len)).unwrap();
+            assert_eq!(bytes.len(), total);
+            bytes
+        });
+    }
+
+    /// Calls `ReturnByteChunks` in each iteration.
+    fn bench_call_byte_chunks(b: &mut criterion::Bencher, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let total = count as usize * len as usize;
+
+        warm_up(|| {
+            sandbox
+                .call::<Vec<Bytes>>("ReturnByteChunks", (count, len))
+                .unwrap()
+        });
+
+        b.iter(|| {
+            let chunks: Vec<Bytes> = sandbox.call("ReturnByteChunks", (count, len)).unwrap();
+            assert_eq!(chunks.iter().map(Bytes::len).sum::<usize>(), total);
+            chunks
+        });
+    }
+
+    /// Reads `reader` to its end. Returns the bytes read.
+    async fn drain(mut reader: StreamReader<u8>) -> anyhow::Result<usize> {
+        let mut received = 0;
+
+        while let Some(chunk) = reader.read_chunk().await? {
+            received += chunk.len();
+        }
+
+        Ok(received)
+    }
+
+    /// Calls `function` and reads the stream it returns to its end. Returns the bytes read.
+    fn read_stream(sandbox: &mut Sandbox, function: &str, count: u32, len: u32) -> usize {
+        let reader = sandbox.call(function, (count, len)).unwrap();
+
+        sandbox.block_on(drain(reader)).unwrap()
+    }
+
+    /// Calls `StreamChunks` four times and reads the four streams together in one `block_on`.
+    /// Returns the bytes read.
+    fn read_four_streams(sandbox: &mut Sandbox, count: u32, len: u32) -> usize {
+        let a = sandbox.call("StreamChunks", (count, len)).unwrap();
+        let b = sandbox.call("StreamChunks", (count, len)).unwrap();
+        let c = sandbox.call("StreamChunks", (count, len)).unwrap();
+        let d = sandbox.call("StreamChunks", (count, len)).unwrap();
+
+        let (a, b, c, d) = sandbox
+            .block_on(async { tokio::try_join!(drain(a), drain(b), drain(c), drain(d)) })
+            .unwrap();
+
+        a + b + c + d
+    }
+
+    /// Reads the stream that `function` returns in each iteration.
+    fn bench_stream(b: &mut criterion::Bencher, function: &str, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let total = count as usize * len as usize;
+
+        warm_up(|| read_stream(&mut sandbox, function, count, len));
+        b.iter(|| assert_eq!(read_stream(&mut sandbox, function, count, len), total));
+    }
+
+    /// Reads four streams together in each iteration.
+    fn bench_four_streams(b: &mut criterion::Bencher, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let total = 4 * count as usize * len as usize;
+
+        warm_up(|| read_four_streams(&mut sandbox, count, len));
+        b.iter(|| assert_eq!(read_four_streams(&mut sandbox, count, len), total));
+    }
+
+    let mut group = c.benchmark_group("g2h_streams");
+
+    group.throughput(Throughput::Bytes(128));
+
+    group.bench_function(BenchmarkId::new("call_vec_bytes", "128B"), |b| {
+        bench_call_vec_bytes(b, 1, 128)
+    });
+    group.bench_function(BenchmarkId::new("write_chunk", "128B"), |b| {
+        bench_stream(b, "StreamChunks", 1, 128)
+    });
+
+    group.throughput(Throughput::Bytes(4000));
+
+    group.bench_function(BenchmarkId::new("call_vec_bytes", "4000B"), |b| {
+        bench_call_vec_bytes(b, 1, 4000)
+    });
+    group.bench_function(BenchmarkId::new("write_chunk", "4000B"), |b| {
+        bench_stream(b, "StreamChunks", 1, 4000)
+    });
+
+    group.throughput(Throughput::Bytes(16 * 1024));
+
+    group.bench_function(BenchmarkId::new("call_vec_bytes", "16KiB"), |b| {
+        bench_call_vec_bytes(b, 4, 4096)
+    });
+    group.bench_function(BenchmarkId::new("call_byte_chunks", "16KiB"), |b| {
+        bench_call_byte_chunks(b, 4, 4096)
+    });
+    group.bench_function(BenchmarkId::new("write_all", "16KiB"), |b| {
+        bench_stream(b, "StreamCopies", 4, 4096)
+    });
+    group.bench_function(BenchmarkId::new("write_chunk", "16KiB"), |b| {
+        bench_stream(b, "StreamChunks", 4, 4096)
+    });
+
+    group.throughput(Throughput::Bytes(1024 * 1024));
+
+    group.bench_function(BenchmarkId::new("write_all", "1MiB"), |b| {
+        bench_stream(b, "StreamCopies", 256, 4096)
+    });
+    group.bench_function(BenchmarkId::new("write_chunk", "1MiB"), |b| {
+        bench_stream(b, "StreamChunks", 256, 4096)
+    });
+    group.bench_function(BenchmarkId::new("write_chunk_256B", "1MiB"), |b| {
+        bench_stream(b, "StreamChunks", 4096, 256)
+    });
+    group.bench_function(BenchmarkId::new("four_streams", "1MiB"), |b| {
+        bench_four_streams(b, 64, 4096)
+    });
+
+    group.finish();
+}
+
+#[cfg(not(feature = "streams"))]
+fn g2h_streams_benchmark(_: &mut Criterion) {}
+
+// ============================================================================
+// Benchmark Category: Host to Guest Streams
+// ============================================================================
+
+/// Host to guest streams, against function calls that pass the same bytes. Each benchmark sends
+/// `count * len` bytes and checks the byte count that the guest returns.
+#[cfg(feature = "streams")]
+fn h2g_streams_benchmark(c: &mut Criterion) {
+    use hyperlight_host::future::FutureReader;
+    use hyperlight_host::stream;
+
+    /// Calls `VecBytesLen` in each iteration.
+    fn bench_call_vec_bytes(b: &mut criterion::Bencher, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let data = vec![0x5a; count as usize * len as usize];
+        let total = data.len() as i32;
+
+        warm_up(|| sandbox.call::<i32>("VecBytesLen", data.clone()).unwrap());
+
+        b.iter_with_setup(
+            || data.clone(),
+            |data| assert_eq!(sandbox.call::<i32>("VecBytesLen", data).unwrap(), total),
+        );
+    }
+
+    /// Calls `ByteChunksLen` in each iteration.
+    fn bench_call_byte_chunks(b: &mut criterion::Bencher, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let chunks = vec![Bytes::from(vec![0x5a; len as usize]); count as usize];
+        let total = count as i32 * len as i32;
+
+        warm_up(|| {
+            sandbox
+                .call::<i32>("ByteChunksLen", chunks.clone())
+                .unwrap()
+        });
+
+        b.iter_with_setup(
+            || chunks.clone(),
+            |chunks| assert_eq!(sandbox.call::<i32>("ByteChunksLen", chunks).unwrap(), total),
+        );
+    }
+
+    /// Calls `function` with a stream, then writes `count` clones of `chunk` to it and closes it.
+    /// Returns the byte count from the future that `function` returns.
+    fn write_stream(sandbox: &mut Sandbox, function: &str, count: u32, chunk: &Bytes) -> usize {
+        let (input, mut writer) = stream::new();
+        let len: FutureReader<String> = sandbox.call(function, input).unwrap();
+
+        let len = sandbox
+            .block_on(async {
+                for _ in 0..count {
+                    writer.write_chunk(chunk.clone()).await?;
+                }
+
+                writer.close();
+                Ok::<_, anyhow::Error>(len.await?)
+            })
+            .unwrap();
+
+        len.parse().unwrap()
+    }
+
+    /// Writes a stream to `function` in each iteration.
+    fn bench_stream(b: &mut criterion::Bencher, function: &str, count: u32, len: u32) {
+        let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
+        let chunk = Bytes::from(vec![0x5a; len as usize]);
+        let total = count as usize * len as usize;
+
+        warm_up(|| write_stream(&mut sandbox, function, count, &chunk));
+        b.iter(|| assert_eq!(write_stream(&mut sandbox, function, count, &chunk), total));
+    }
+
+    let mut group = c.benchmark_group("h2g_streams");
+
+    group.throughput(Throughput::Bytes(128));
+
+    group.bench_function(BenchmarkId::new("call_vec_bytes", "128B"), |b| {
+        bench_call_vec_bytes(b, 1, 128)
+    });
+    group.bench_function(BenchmarkId::new("read_chunk", "128B"), |b| {
+        bench_stream(b, "CountStream", 1, 128)
+    });
+
+    group.throughput(Throughput::Bytes(4000));
+
+    group.bench_function(BenchmarkId::new("call_vec_bytes", "4000B"), |b| {
+        bench_call_vec_bytes(b, 1, 4000)
+    });
+    group.bench_function(BenchmarkId::new("read_chunk", "4000B"), |b| {
+        bench_stream(b, "CountStream", 1, 4000)
+    });
+
+    group.throughput(Throughput::Bytes(16 * 1024));
+
+    group.bench_function(BenchmarkId::new("call_vec_bytes", "16KiB"), |b| {
+        bench_call_vec_bytes(b, 4, 4096)
+    });
+    group.bench_function(BenchmarkId::new("call_byte_chunks", "16KiB"), |b| {
+        bench_call_byte_chunks(b, 4, 4096)
+    });
+    group.bench_function(BenchmarkId::new("read", "16KiB"), |b| {
+        bench_stream(b, "CountStreamRead", 4, 4096)
+    });
+    group.bench_function(BenchmarkId::new("read_chunk", "16KiB"), |b| {
+        bench_stream(b, "CountStream", 4, 4096)
+    });
+
+    group.throughput(Throughput::Bytes(1024 * 1024));
+
+    group.bench_function(BenchmarkId::new("read", "1MiB"), |b| {
+        bench_stream(b, "CountStreamRead", 256, 4096)
+    });
+    group.bench_function(BenchmarkId::new("read_chunk", "1MiB"), |b| {
+        bench_stream(b, "CountStream", 256, 4096)
+    });
+
+    group.finish();
+}
+
+#[cfg(not(feature = "streams"))]
+fn h2g_streams_benchmark(_: &mut Criterion) {}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
@@ -999,6 +1275,8 @@ criterion_group! {
         function_call_codec_benchmark,
         sample_workloads_benchmark,
         shared_memory_benchmark,
-        snapshot_file_benchmark
+        snapshot_file_benchmark,
+        g2h_streams_benchmark,
+        h2g_streams_benchmark
 }
 criterion_main!(benches);

@@ -446,6 +446,12 @@ fn byte_chunks_len(data: Vec<Bytes>) -> i32 {
     len as i32
 }
 
+/// Return the length of `data`, which the call copies into the guest.
+#[guest_function("VecBytesLen")]
+fn vec_bytes_len(data: Vec<u8>) -> i32 {
+    data.len() as i32
+}
+
 static mut RETAINED_GUEST_CHUNKS: Option<Vec<Bytes>> = None;
 static mut RETAINED_HOST_CHUNKS: Option<Vec<Bytes>> = None;
 
@@ -455,6 +461,18 @@ fn retain_guest_byte_chunks(data: Vec<Bytes>) -> i32 {
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { RETAINED_GUEST_CHUNKS = Some(data) };
     len as i32
+}
+
+/// Retain `data` after the bytes already retained, and return the total retained length.
+#[guest_function("AppendGuestByteChunks")]
+fn append_guest_byte_chunks(data: Vec<Bytes>) -> i32 {
+    // SAFETY: the guest is single threaded, so the static has no concurrent access.
+    #[allow(static_mut_refs)]
+    unsafe {
+        let retained = RETAINED_GUEST_CHUNKS.get_or_insert_default();
+        retained.extend(data);
+        retained.iter().map(Bytes::len).sum::<usize>() as i32
+    }
 }
 
 /// Return the retained bytes without releasing their buffers.
@@ -512,7 +530,7 @@ fn release_host_byte_chunks() -> i32 {
 #[guest_function("StreamBytes")]
 fn stream_bytes(data: Vec<u8>, abort: bool) -> StreamReader<u8> {
     stream::produce(async move |writer| {
-        writer.write_all(&data).await?;
+        writer.write_chunk(data.into()).await?;
 
         if abort {
             Err(StreamError::Aborted)
@@ -541,7 +559,7 @@ fn stream_panic() -> StreamReader<u8> {
     let data = vec![0; len];
 
     stream::produce::<_, StreamError>(async move |writer| {
-        writer.write_all(&data).await?;
+        writer.write_chunk(data.into()).await?;
         panic!("stream task panic");
     })
 }
@@ -572,6 +590,46 @@ fn stream_pattern(len: u32) -> StreamReader<u8> {
     stream::produce(async move |writer| write_pattern(writer, len).await)
 }
 
+/// Return a reader of `count` clones of one `len`-byte chunk, each written with `write_chunk`.
+#[guest_function("StreamChunks")]
+fn stream_chunks(count: u32, len: u32) -> StreamReader<u8> {
+    let chunk = Bytes::from(vec![0x5a; len as usize]);
+
+    stream::produce(async move |writer| {
+        for _ in 0..count {
+            writer.write_chunk(chunk.clone()).await?;
+        }
+
+        Ok::<_, StreamError>(())
+    })
+}
+
+/// Return a reader of one `len`-byte buffer, written `count` times with `write_all`.
+#[guest_function("StreamCopies")]
+fn stream_copies(count: u32, len: u32) -> StreamReader<u8> {
+    let data = vec![0x5a; len as usize];
+
+    stream::produce(async move |writer| {
+        for _ in 0..count {
+            writer.write_all(&data).await?;
+        }
+
+        Ok::<_, StreamError>(())
+    })
+}
+
+/// Return `count` clones of one `len`-byte chunk.
+#[guest_function("ReturnByteChunks")]
+fn return_byte_chunks(count: u32, len: u32) -> Vec<Bytes> {
+    vec![Bytes::from(vec![0x5a; len as usize]); count as usize]
+}
+
+/// Return `count * len` bytes.
+#[guest_function("ReturnVecBytes")]
+fn return_vec_bytes(count: u32, len: u32) -> Vec<u8> {
+    vec![0x5a; count as usize * len as usize]
+}
+
 /// The `StreamThenWait` producers that have not dropped.
 static LIVE_PRODUCERS: AtomicU32 = AtomicU32::new(0);
 
@@ -598,7 +656,7 @@ fn stream_then_wait(data: Vec<u8>) -> StreamReader<u8> {
 
     stream::produce(async move |writer| {
         let _live = live;
-        writer.write_all(&data).await?;
+        writer.write_chunk(data.into()).await?;
         core::future::pending::<core::result::Result<(), StreamError>>().await
     })
 }
@@ -739,6 +797,23 @@ fn count_stream(mut input: StreamReader<u8>) -> FutureReader<String> {
     })
 }
 
+/// Return a future of the number of bytes that `input` carries, copied out with `read` into a
+/// 4 KiB buffer.
+#[guest_function("CountStreamRead")]
+fn count_stream_read(mut input: StreamReader<u8>) -> FutureReader<String> {
+    future::produce(async move {
+        let mut buffer = vec![0; 4096];
+        let mut len = 0;
+
+        loop {
+            match input.read(&mut buffer).await? {
+                0 => return Ok::<_, StreamError>(len.to_string()),
+                read => len += read,
+            }
+        }
+    })
+}
+
 #[host_function("HostKeepStream")]
 fn host_keep_stream(reader: StreamReader<u8>) -> Result<()>;
 
@@ -750,7 +825,7 @@ fn send_stream(data: Vec<u8>) -> Result<FutureReader<()>> {
     host_keep_stream(reader)?;
 
     Ok(future::produce(async move {
-        writer.write_all(&data).await?;
+        writer.write_chunk(data.into()).await?;
         writer.close();
         Ok::<_, StreamError>(())
     }))

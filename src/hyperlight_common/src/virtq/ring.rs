@@ -861,6 +861,11 @@ impl<M: MemOps> RingProducer<M> {
         &self.mem
     }
 
+    /// Use `mem` for subsequent ring operations.
+    pub(super) fn set_mem(&mut self, mem: M) {
+        self.mem = mem;
+    }
+
     /// Get descriptor table reference
     #[inline]
     pub fn desc_table(&self) -> &DescTable {
@@ -1282,6 +1287,39 @@ impl<M: MemOps> RingConsumer<M> {
             .map_err(|_| RingError::mem_err(MemOp::ReadDesc, addr))?;
 
         Ok(flags.is_avail(self.avail_cursor.wrap()))
+    }
+
+    /// Count the available chains without consuming them.
+    pub fn avail_count(&self) -> Result<usize, RingError> {
+        let mut pos = self.avail_cursor;
+        let mut count = 0;
+        let mut is_head = true;
+
+        // Only free descriptors can hold available chains. A chain that runs past them does not
+        // count.
+        for _ in 0..self.num_free() {
+            let Some(addr) = self.desc_table.desc_addr(pos.head()) else {
+                return Err(RingError::InvalidState);
+            };
+
+            let flags = Descriptor::read_flags_acquire(&self.mem, addr)
+                .map_err(|_| RingError::mem_err(MemOp::ReadDesc, addr))?;
+
+            if is_head && !flags.is_avail(pos.wrap()) {
+                break;
+            }
+
+            // A descriptor without NEXT ends its chain.
+            is_head = !flags.contains(DescFlags::NEXT);
+
+            if is_head {
+                count += 1;
+            }
+
+            pos.advance();
+        }
+
+        Ok(count)
     }
 
     /// Capture the local state needed to undo subsequent polls.
@@ -2549,6 +2587,67 @@ pub(crate) mod tests {
         let empty_ring = make_ring(4);
         let empty_consumer = make_consumer(&empty_ring);
         assert!(!empty_consumer.peek_available().unwrap());
+    }
+
+    #[test]
+    fn test_consumer_avail_count() {
+        let ring = make_ring(8);
+        let mut producer = make_producer(&ring);
+        let mut consumer = make_consumer(&ring);
+        assert_eq!(consumer.avail_count().unwrap(), 0);
+
+        let chain = BufferChainBuilder::new()
+            .writable(0x1000, 256)
+            .writable(0x2000, 256)
+            .build()
+            .unwrap();
+
+        producer.submit_available(&chain).unwrap();
+        producer.submit_one(0x3000, 512, true).unwrap();
+        assert_eq!(consumer.avail_count().unwrap(), 2);
+
+        consumer.poll_available().unwrap();
+        assert_eq!(consumer.avail_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_consumer_avail_count_across_wrap() {
+        let ring = make_ring(4);
+        let mut producer = make_producer(&ring);
+        let mut consumer = make_consumer(&ring);
+
+        for addr in [0x1000, 0x2000, 0x3000] {
+            producer.submit_one(addr, 512, true).unwrap();
+            let (id, _) = consumer.poll_available().unwrap();
+            consumer.submit_used(id, 0).unwrap();
+            producer.poll_used().unwrap();
+        }
+
+        // The first chain takes the last and the first descriptor.
+        let chain = BufferChainBuilder::new()
+            .writable(0x1000, 256)
+            .writable(0x2000, 256)
+            .build()
+            .unwrap();
+
+        producer.submit_available(&chain).unwrap();
+        producer.submit_one(0x3000, 512, true).unwrap();
+        assert_eq!(consumer.avail_cursor().head(), 3);
+        assert_eq!(consumer.avail_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_consumer_avail_count_skips_chain_past_free_descriptors() {
+        let ring = make_ring(4);
+        let consumer = make_consumer(&ring);
+
+        for idx in 0..4 {
+            let mut desc = Descriptor::new(0x1000, 16, 0, DescFlags::NEXT);
+            desc.mark_avail(true);
+            ring.write_desc(idx, desc);
+        }
+
+        assert_eq!(consumer.avail_count().unwrap(), 0);
     }
 
     #[test]

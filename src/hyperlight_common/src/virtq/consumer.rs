@@ -519,6 +519,11 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
         Ok(Some((chain, reply)))
     }
 
+    /// Count the available chains without polling them.
+    pub fn avail_count(&self) -> Result<usize, VirtqError> {
+        Ok(self.inner.avail_count()?)
+    }
+
     /// Poll `count` chains while keeping at least `keep_avail` available.
     ///
     /// Returns `None` and restores the consumer's local state when fewer than
