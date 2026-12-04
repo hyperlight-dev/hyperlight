@@ -11,6 +11,7 @@ use std::ptr;
 
 #[allow(deprecated)]
 use hyperlight_host::UninitializedSandbox;
+use hyperlight_host::func::Bytes as ByteChunk;
 use hyperlight_host::{GuestBinary, HyperlightError, Sandbox};
 
 /// Bytes the caller owns.
@@ -154,7 +155,7 @@ struct Callback {
 }
 
 impl Callback {
-    fn call(self, args: Vec<Vec<u8>>) -> Result<Vec<u8>, HyperlightError> {
+    fn call(self, args: Vec<Vec<u8>>) -> Result<Vec<ByteChunk>, HyperlightError> {
         let args = args
             .iter()
             .map(|a| Bytes {
@@ -174,7 +175,10 @@ impl Callback {
                 &mut result,
             )
         };
-        result.0.map_err(HyperlightError::Error)
+        result
+            .0
+            .map(|v| vec![ByteChunk::from(v)])
+            .map_err(HyperlightError::Error)
     }
 }
 
@@ -212,7 +216,7 @@ pub unsafe extern "C" fn hltest_register(
     macro_rules! register {
         ($($n:literal => ($($a:ident),*)),*) => {
             match count {
-                $($n => uninit.register(&name, move |$($a: Vec<u8>),*| cb.call(vec![$($a),*])),)*
+                $($n => uninit.register(&name, move |$($a: Vec<ByteChunk>),*| cb.call(vec![$($a.concat()),*])),)*
                 n => return report(format!("host functions take at most 2 parameters, not {n}")),
             }
         };
@@ -276,9 +280,9 @@ pub unsafe extern "C" fn hltest_evolve(sandbox: *mut TestSandbox) -> OwnedBytes 
 ///
 /// # Safety
 ///
-/// `sandbox` must be live and not in use by another call. `name` and
-/// `count` elements of `args` must be valid for reads, and `out` valid for
-/// writes.
+/// `sandbox` must be live and not in use by another call. `name` and all
+/// `count` elements of `args` must be valid for reads. The argument buffers
+/// must stay readable and unchanged for the call. `out` must be valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hltest_call(
     sandbox: *mut TestSandbox,
@@ -298,17 +302,17 @@ pub unsafe extern "C" fn hltest_call(
         Ok(name) => name,
         Err(e) => return e,
     };
-    let args = (0..count)
-        // SAFETY: the caller guarantees `args` has `count` valid elements.
-        .map(|i| unsafe { slice(*args.add(i)) }.to_vec())
-        .collect::<Vec<_>>();
-    let mut args = args.into_iter();
+    let mut args = (0..count).map(|i| {
+        // SAFETY: the caller guarantees `args` has `count` valid elements
+        // and their buffers are readable and immutable for the call.
+        unsafe { slice(*args.add(i)) }
+    });
     macro_rules! call {
         ($($n:literal => ($($a:ident),*)),*) => {
             match count {
                 $($n => {
                     $(let $a = args.next().unwrap();)*
-                    sb.call::<Vec<u8>>(&name, ($($a,)*))
+                    sb.call::<Vec<ByteChunk>>(&name, ($($a,)*))
                 })*
                 n => return report(format!("guest functions take at most 2 parameters, not {n}")),
             }
@@ -322,7 +326,7 @@ pub unsafe extern "C" fn hltest_call(
     match result {
         Ok(bytes) => {
             // SAFETY: the caller guarantees `out` is valid for writes.
-            unsafe { *out = owned(bytes) };
+            unsafe { *out = owned(bytes.concat()) };
             OK
         }
         Err(e) => report(format!("{e:?}")),

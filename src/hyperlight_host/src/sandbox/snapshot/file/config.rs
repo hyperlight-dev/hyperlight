@@ -163,7 +163,7 @@ impl CpuVendor {
 
 /// Top-level Hyperlight snapshot config JSON. Lives at
 /// `blobs/sha256/<config-digest>` with media type
-/// `application/vnd.hyperlight.snapshot.config.v6+json`.
+/// `application/vnd.hyperlight.snapshot.config.v7+json`.
 ///
 /// In OCI terms this is the "image config" blob that the manifest's
 /// `config` descriptor points to. It describes the accompanying
@@ -284,7 +284,6 @@ enum ParameterTypeRepr {
     Double,
     String,
     Bool,
-    VecBytes,
     ByteChunks,
     StreamReader,
 }
@@ -303,7 +302,6 @@ enum ReturnTypeRepr {
     String,
     Bool,
     Void,
-    VecBytes,
     ByteChunks,
     StreamReader,
 }
@@ -319,7 +317,6 @@ impl From<&ParameterType> for ParameterTypeRepr {
             ParameterType::Double => Self::Double,
             ParameterType::String => Self::String,
             ParameterType::Bool => Self::Bool,
-            ParameterType::VecBytes => Self::VecBytes,
             ParameterType::ByteChunks => Self::ByteChunks,
             ParameterType::StreamReader => Self::StreamReader,
         }
@@ -337,7 +334,6 @@ impl From<ParameterTypeRepr> for ParameterType {
             ParameterTypeRepr::Double => Self::Double,
             ParameterTypeRepr::String => Self::String,
             ParameterTypeRepr::Bool => Self::Bool,
-            ParameterTypeRepr::VecBytes => Self::VecBytes,
             ParameterTypeRepr::ByteChunks => Self::ByteChunks,
             ParameterTypeRepr::StreamReader => Self::StreamReader,
         }
@@ -356,7 +352,6 @@ impl From<&ReturnType> for ReturnTypeRepr {
             ReturnType::String => Self::String,
             ReturnType::Bool => Self::Bool,
             ReturnType::Void => Self::Void,
-            ReturnType::VecBytes => Self::VecBytes,
             ReturnType::ByteChunks => Self::ByteChunks,
             ReturnType::StreamReader => Self::StreamReader,
         }
@@ -375,7 +370,6 @@ impl From<ReturnTypeRepr> for ReturnType {
             ReturnTypeRepr::String => Self::String,
             ReturnTypeRepr::Bool => Self::Bool,
             ReturnTypeRepr::Void => Self::Void,
-            ReturnTypeRepr::VecBytes => Self::VecBytes,
             ReturnTypeRepr::ByteChunks => Self::ByteChunks,
             ReturnTypeRepr::StreamReader => Self::StreamReader,
         }
@@ -743,7 +737,6 @@ mod tests {
             ParameterType::Double,
             ParameterType::String,
             ParameterType::Bool,
-            ParameterType::VecBytes,
             ParameterType::ByteChunks,
             ParameterType::StreamReader,
         ];
@@ -767,7 +760,6 @@ mod tests {
             ReturnType::String,
             ReturnType::Bool,
             ReturnType::Void,
-            ReturnType::VecBytes,
             ReturnType::ByteChunks,
             ReturnType::StreamReader,
         ];

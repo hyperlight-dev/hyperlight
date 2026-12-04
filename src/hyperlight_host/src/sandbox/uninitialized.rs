@@ -235,6 +235,9 @@ impl UninitializedSandbox {
     }
 
     /// Registers a host function that the guest can call.
+    ///
+    /// Use `Vec<Bytes>` for byte parameters and return values. See
+    /// [supported types](crate::func::Arguments#supported-types).
     pub fn register<Args: ParameterTuple, Output: SupportedReturnType>(
         &mut self,
         name: impl AsRef<str>,

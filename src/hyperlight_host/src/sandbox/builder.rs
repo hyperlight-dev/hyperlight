@@ -61,7 +61,7 @@ impl Source {
 ///     .host_function("Add", |a: i32, b: i32| a + b)
 ///     .build()?;
 ///
-/// let result: String = sandbox.call("Echo", "hello".to_string())?;
+/// let result: String = sandbox.call("Echo", "hello")?;
 /// # Ok(())
 /// # }
 /// ```
@@ -82,7 +82,7 @@ impl Source {
 ///     .host_function("Add", |a: i32, b: i32| a + b)
 ///     .build()?;
 ///
-/// let result: String = restored.call("Echo", "hello".to_string())?;
+/// let result: String = restored.call("Echo", "hello")?;
 /// # Ok(())
 /// # }
 /// ```
@@ -269,6 +269,9 @@ impl SandboxBuilder {
 
 impl SandboxBuilder {
     /// Registers a host function that the guest can call.
+    ///
+    /// Use `Vec<Bytes>` for byte parameters and return values. See
+    /// [supported types](crate::func::Arguments#supported-types).
     ///
     /// Note: registering under the name `HostPrint` overrides guest printing.
     /// Prefer [`Self::host_print`], which checks the signature at compile time.
@@ -755,7 +758,7 @@ mod tests {
         let path = simple_guest_as_string().unwrap();
         let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
 
-        let result = sandbox.call::<String>("Echo", "hello".to_string()).unwrap();
+        let result = sandbox.call::<String>("Echo", "hello").unwrap();
         assert_eq!(result, "hello");
     }
 
@@ -764,7 +767,7 @@ mod tests {
         let bytes = std::fs::read(simple_guest_as_string().unwrap()).unwrap();
         let mut sandbox = SandboxBuilder::from_bytes(bytes).build().unwrap();
 
-        let result = sandbox.call::<String>("Echo", "hello".to_string()).unwrap();
+        let result = sandbox.call::<String>("Echo", "hello").unwrap();
         assert_eq!(result, "hello");
     }
 
@@ -776,9 +779,7 @@ mod tests {
 
         let mut restored = SandboxBuilder::from_snapshot(snapshot).build().unwrap();
 
-        let result = restored
-            .call::<String>("Echo", "hello".to_string())
-            .unwrap();
+        let result = restored.call::<String>("Echo", "hello").unwrap();
         assert_eq!(result, "hello");
     }
 

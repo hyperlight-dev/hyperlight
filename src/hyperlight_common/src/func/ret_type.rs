@@ -9,11 +9,10 @@ use crate::flatbuffer_wrappers::function_types::{ReturnType, ReturnValue};
 
 /// This is a marker trait that is used to indicate that a type is a valid Hyperlight return type.
 ///
-/// `Vec<u8>` and `Vec<Bytes>` both represent one logical byte sequence.
-/// `Vec<u8>` stores it contiguously. `Vec<Bytes>` represents it as chunks and
-/// may avoid flattening them into one allocation. Chunk boundaries are a
-/// storage detail and may change during transport. They do not delimit messages
-/// or values.
+/// `Vec<Bytes>` represents one logical byte sequence as chunks and may avoid
+/// flattening them into one allocation. Chunk boundaries are a storage detail
+/// and may change during transport. They do not delimit messages or values.
+#[diagnostic::on_unimplemented(note = "byte return values use `Vec<Bytes>`")]
 pub trait SupportedReturnType: Sized + Send + Sync + 'static {
     /// The return type of the supported return value
     const TYPE: ReturnType;
@@ -38,7 +37,6 @@ macro_rules! for_each_return_type {
         $macro!(f32, Float);
         $macro!(f64, Double);
         $macro!(bool, Bool);
-        $macro!(Vec<u8>, VecBytes);
         $macro!(Vec<$crate::func::Bytes>, ByteChunks);
         $macro!($crate::stream::StreamReader<u8>, StreamReader);
     };

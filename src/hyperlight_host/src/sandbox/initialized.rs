@@ -15,10 +15,10 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "streams")]
 use std::thread::{self, Thread};
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    ParameterValue, ReturnType, ReturnValue,
-};
+use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
+use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+#[cfg(feature = "fuzzing")]
+use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
 use hyperlight_common::stream::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -27,7 +27,7 @@ use super::Callable;
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{Snapshot, SnapshotOptions};
-use crate::func::{ParameterTuple, SupportedReturnType};
+use crate::func::{Arguments, SupportedReturnType};
 #[cfg(feature = "streams")]
 use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
@@ -314,7 +314,7 @@ impl Sandbox {
     /// let tag = OciTag::new("latest")?;
     /// let snapshot = Arc::new(Snapshot::load("./guest_snapshot", tag)?);
     /// let mut sandbox = SandboxBuilder::from_snapshot(snapshot).build()?;
-    /// let result: String = sandbox.call("Echo", "hello".to_string())?;
+    /// let result: String = sandbox.call("Echo", "hello")?;
     /// # Ok(())
     /// # }
     /// ```
@@ -781,7 +781,7 @@ impl Sandbox {
     ///         assert!(sandbox.status().is_ready());
     ///         
     ///         // Sandbox is now usable again
-    ///         sandbox.call::<String>("Echo", "hello".to_string())?;
+    ///         sandbox.call::<String>("Echo", "hello")?;
     ///     }
     /// }
     /// # Ok(())
@@ -973,7 +973,7 @@ impl Sandbox {
     /// assert_eq!(sum, 42);
     ///
     /// // Call function returning string
-    /// let message: String = sandbox.call_guest_function_by_name("Echo", "Hello, World!".to_string())?;
+    /// let message: String = sandbox.call_guest_function_by_name("Echo", "Hello, World!")?;
     /// assert_eq!(message, "Hello, World!");
     /// # Ok(())
     /// # }
@@ -984,10 +984,10 @@ impl Sandbox {
         note = "Deprecated in favour of call and snapshot/restore."
     )]
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call_guest_function_by_name<Output: SupportedReturnType>(
+    pub fn call_guest_function_by_name<'a, Output: SupportedReturnType>(
         &mut self,
         func_name: &str,
-        args: impl ParameterTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         let snapshot = self.snapshot()?;
@@ -999,6 +999,9 @@ impl Sandbox {
     /// Calls a guest function by name with the specified arguments.
     ///
     /// Changes made to the sandbox during execution are persisted.
+    ///
+    /// Borrow strings and bytes. Byte results are `Vec<Bytes>`. See
+    /// [supported types](crate::func::Arguments#supported-types).
     ///
     /// ## Poisoned Sandbox
     ///
@@ -1035,7 +1038,7 @@ impl Sandbox {
     /// assert_eq!(sum, 42);
     ///
     /// // Call function returning string
-    /// let message: String = sandbox.call("Echo", "Hello, World!".to_string())?;
+    /// let message: String = sandbox.call("Echo", "Hello, World!")?;
     /// assert_eq!(message, "Hello, World!");
     /// # Ok(())
     /// # }
@@ -1052,7 +1055,7 @@ impl Sandbox {
     /// let snapshot = sandbox.snapshot()?;
     ///
     /// // Call potentially unsafe guest function
-    /// let result = sandbox.call::<String>("RiskyOperation", "input".to_string());
+    /// let result = sandbox.call::<String>("RiskyOperation", "input");
     ///
     /// // Check if the call failed and poisoned the sandbox
     /// if let Err(e) = result {
@@ -1067,20 +1070,22 @@ impl Sandbox {
     /// # }
     /// ```
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call<Output: SupportedReturnType>(
+    pub fn call<'a, Output: SupportedReturnType>(
         &mut self,
         func_name: &str,
-        args: impl ParameterTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
-            let ret = self.call_guest_function_by_name_no_reset(
+            let call = OutgoingCall::new(
                 func_name,
+                args.into_parameters(),
+                FunctionCallType::Guest,
                 Output::TYPE,
-                args.into_value(),
             );
+            let ret = self.call_guest_function_by_name_no_reset(call);
             // Use the ? operator to allow converting any hyperlight_common::func::Error
             // returned by from_value into a HyperlightError
             let ret = Output::from_value(ret?)?;
@@ -1276,21 +1281,21 @@ impl Sandbox {
         &mut self,
         func_name: &str,
         ret_type: ReturnType,
-        args: Vec<ParameterValue>,
+        mut args: Vec<ParameterValue>,
     ) -> Result<ReturnValue> {
         self.check_ready()?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
-            self.call_guest_function_by_name_no_reset(func_name, ret_type, args)
+            let call =
+                OutgoingCall::from_values(func_name, &mut args, FunctionCallType::Guest, ret_type);
+            self.call_guest_function_by_name_no_reset(call)
         })
     }
 
     fn call_guest_function_by_name_no_reset(
         &mut self,
-        function_name: &str,
-        return_type: ReturnType,
-        args: Vec<ParameterValue>,
+        call: OutgoingCall<'_>,
     ) -> Result<ReturnValue> {
         self.check_ready()?;
 
@@ -1306,14 +1311,7 @@ impl Sandbox {
         }
 
         let result = self.with_guest_execution(|sbox| {
-            let fc = FunctionCall::new(
-                function_name.to_string(),
-                Some(args),
-                FunctionCallType::Guest,
-                return_type,
-            );
-
-            let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
+            let cid = sbox.mem_mgr.write_guest_function_call(call)?;
             sbox.dispatch_turn(DispatchKind::Call)?;
             sbox.mem_mgr
                 .read_h2g_result_from_g2h(cid)
@@ -1551,10 +1549,10 @@ impl Sandbox {
 }
 
 impl Callable for Sandbox {
-    fn call<Output: SupportedReturnType>(
+    fn call<'a, Output: SupportedReturnType>(
         &mut self,
         func_name: &str,
-        args: impl ParameterTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         self.call(func_name, args)
@@ -1638,7 +1636,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::{assert_matches, thread};
 
-    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
     #[cfg(feature = "streams")]
     use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, ReturnValue};
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
@@ -1812,7 +1810,7 @@ mod tests {
             sbox.snapshot_with_options(&scratch(32 << 30)),
             Err(HyperlightError::MemoryRequestTooBig(..))
         ));
-        let echo: String = sbox.call("Echo", "still".to_string()).unwrap();
+        let echo: String = sbox.call("Echo", "still").unwrap();
         assert_eq!(echo, "still");
         assert!(sbox.snapshot_with_options(&scratch(4096)).is_err());
         assert!(sbox.snapshot_with_options(&scratch(32 << 30)).is_err());
@@ -1824,7 +1822,7 @@ mod tests {
             sbox.snapshot_with_options(&scratch(no_pt_room)),
             Err(HyperlightError::MemoryRequestTooSmall(..))
         ));
-        let echo: String = sbox.call("Echo", "usable".to_string()).unwrap();
+        let echo: String = sbox.call("Echo", "usable").unwrap();
         assert_eq!(echo, "usable");
 
         for _ in 0..3 {
@@ -1832,7 +1830,7 @@ mod tests {
             assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
             #[cfg(all(target_os = "linux", not(miri)))]
             assert_scratch_matches_gpa_offset(&sbox);
-            let echo: String = sbox.call("Echo", "hello".to_string()).unwrap();
+            let echo: String = sbox.call("Echo", "hello").unwrap();
             assert_eq!(echo, "hello");
             sbox.call::<()>("AllocAndWritePattern", 32u64 << 10)
                 .unwrap();
@@ -1850,14 +1848,14 @@ mod tests {
         assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
         #[cfg(all(target_os = "linux", not(miri)))]
         assert_scratch_matches_gpa_offset(&sbox);
-        let echo: String = sbox.call("Echo", "loaded".to_string()).unwrap();
+        let echo: String = sbox.call("Echo", "loaded").unwrap();
         assert_eq!(echo, "loaded");
 
         sbox.restore(full).unwrap();
         assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
         #[cfg(all(target_os = "linux", not(miri)))]
         assert_scratch_matches_gpa_offset(&sbox);
-        let echo: String = sbox.call("Echo", "back".to_string()).unwrap();
+        let echo: String = sbox.call("Echo", "back").unwrap();
         assert_eq!(echo, "back");
     }
 
@@ -1883,7 +1881,7 @@ mod tests {
             sbox.restore(large.clone()).unwrap();
             assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 16 << 20);
             sbox.call::<()>("AllocAndWritePattern", 8u64 << 20).unwrap();
-            let echo: String = sbox.call("Echo", "grown".to_string()).unwrap();
+            let echo: String = sbox.call("Echo", "grown").unwrap();
             assert_eq!(echo, "grown");
         }
     }
@@ -1933,7 +1931,7 @@ mod tests {
         ] {
             sbox.restore(base.clone()).unwrap();
             let held = chunks(seed);
-            let len: i32 = sbox.call(hold, held.clone()).unwrap();
+            let len: i32 = sbox.call(hold, &held).unwrap();
             assert_eq!(len, 11 * 1024);
             assert_eq!(read_back(&mut sbox, read), held.concat());
 
@@ -1945,7 +1943,7 @@ mod tests {
                 // can bring the first ones back, and the restore must drop
                 // the live ones.
                 assert_eq!(sbox.call::<i32>(release, ()).unwrap(), len);
-                assert_eq!(sbox.call::<i32>(hold, chunks(!seed)).unwrap(), len);
+                assert_eq!(sbox.call::<i32>(hold, &chunks(!seed)).unwrap(), len);
                 sbox.restore(snapshot).unwrap();
                 assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), size);
 
@@ -1953,8 +1951,7 @@ mod tests {
                 // a restore. The held chunks read from their captured copy, so
                 // this traffic must not change them.
                 let other = chunks(seed ^ 0x80);
-                let echoed: Vec<Bytes> =
-                    sbox.call("RoundTripHostByteChunks", other.clone()).unwrap();
+                let echoed: Vec<Bytes> = sbox.call("RoundTripHostByteChunks", &other).unwrap();
                 assert_eq!(echoed.concat(), other.concat());
                 assert_eq!(read_back(&mut sbox, read), held.concat());
             }
@@ -1966,7 +1963,7 @@ mod tests {
             // release that leaks its slot runs the pool dry.
             for round in 1..=32 {
                 let next = chunks(seed + round);
-                assert_eq!(sbox.call::<i32>(hold, next.clone()).unwrap(), len);
+                assert_eq!(sbox.call::<i32>(hold, &next).unwrap(), len);
                 assert_eq!(read_back(&mut sbox, read), next.concat());
                 assert_eq!(sbox.call::<i32>(release, ()).unwrap(), len);
             }
@@ -1977,7 +1974,7 @@ mod tests {
             sbox.restore(back).unwrap();
             assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
             let last = chunks(seed + 0x21);
-            assert_eq!(sbox.call::<i32>(hold, last.clone()).unwrap(), len);
+            assert_eq!(sbox.call::<i32>(hold, &last).unwrap(), len);
             assert_eq!(read_back(&mut sbox, read), last.concat());
             assert_eq!(sbox.call::<i32>(release, ()).unwrap(), len);
         }
@@ -2013,7 +2010,7 @@ mod tests {
         assert!(allocator < arena.base_addr() + 0x4000, "{allocator:#x}");
 
         sbox.restore(small).unwrap();
-        let echo: String = sbox.call("Echo", "recovered".to_string()).unwrap();
+        let echo: String = sbox.call("Echo", "recovered").unwrap();
         assert_eq!(echo, "recovered");
     }
 
@@ -2061,7 +2058,7 @@ mod tests {
         unsafe { sbox.map_region(&region).unwrap() };
         let len = hyperlight_common::vmem::PAGE_SIZE as u64;
         let mapped = sbox
-            .call::<Vec<u8>>("ReadMappedBuffer", (guest_base, len, true))
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (guest_base, len, true))
             .unwrap();
 
         let small = sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
@@ -2072,9 +2069,9 @@ mod tests {
         assert_virtq_attached(&sbox);
         assert_eq!(sbox.call::<i32>("GetStatic", ()).unwrap(), 42);
         let read = sbox
-            .call::<Vec<u8>>("ReadMappedBuffer", (guest_base, len, false))
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (guest_base, len, false))
             .unwrap();
-        assert_eq!(read, mapped);
+        assert_eq!(read.concat(), mapped.concat());
     }
 
     /// The guest applies host requests on its next entry. A resized capture
@@ -2212,18 +2209,14 @@ mod tests {
         let snapshot = sbox.snapshot().unwrap();
 
         // poison on purpose
-        let res = sbox
-            .call::<()>("guest_panic", "hello".to_string())
-            .unwrap_err();
+        let res = sbox.call::<()>("guest_panic", "hello").unwrap_err();
         assert!(
             matches!(res, HyperlightError::GuestAborted(code, context) if code == ErrorCode::UnknownError as u8 && context.contains("hello"))
         );
         assert!(sbox.status().is_poisoned());
 
         // guest calls should fail when poisoned
-        let res = sbox
-            .call::<()>("guest_panic", "hello2".to_string())
-            .unwrap_err();
+        let res = sbox.call::<()>("guest_panic", "hello2").unwrap_err();
         assert!(matches!(res, HyperlightError::PoisonedSandbox));
 
         // snapshot should fail when poisoned
@@ -2254,7 +2247,7 @@ mod tests {
         // call_guest_function_by_name (deprecated) should fail when poisoned
         #[allow(deprecated)]
         let res = sbox
-            .call_guest_function_by_name::<String>("Echo", "test".to_string())
+            .call_guest_function_by_name::<String>("Echo", "test")
             .unwrap_err();
         assert!(matches!(res, HyperlightError::PoisonedSandbox));
 
@@ -2263,14 +2256,12 @@ mod tests {
         assert_eq!(sbox.status(), SandboxStatus::Ready);
 
         // guest calls should work again after restore
-        let res = sbox.call::<String>("Echo", "hello2".to_string()).unwrap();
+        let res = sbox.call::<String>("Echo", "hello2").unwrap();
         assert_eq!(res, "hello2".to_string());
         assert_eq!(sbox.status(), SandboxStatus::Ready);
 
         // re-poison on purpose
-        let res = sbox
-            .call::<()>("guest_panic", "hello".to_string())
-            .unwrap_err();
+        let res = sbox.call::<()>("guest_panic", "hello").unwrap_err();
         assert!(
             matches!(res, HyperlightError::GuestAborted(code, context) if code == ErrorCode::UnknownError as u8 && context.contains("hello"))
         );
@@ -2281,7 +2272,7 @@ mod tests {
         assert_eq!(sbox.status(), SandboxStatus::Ready);
 
         // guest calls should work again
-        let res = sbox.call::<String>("Echo", "hello3".to_string()).unwrap();
+        let res = sbox.call::<String>("Echo", "hello3").unwrap();
         assert_eq!(res, "hello3".to_string());
         assert_eq!(sbox.status(), SandboxStatus::Ready);
 
@@ -2303,10 +2294,7 @@ mod tests {
         // Repeated calls exhaust the transport if buffers leak.
         for _ in 0..1000 {
             let result = sandbox
-                .call::<i64>(
-                    "CallGivenParamlessHostFuncThatReturnsI64",
-                    "HostError".to_string(),
-                )
+                .call::<i64>("CallGivenParamlessHostFuncThatReturnsI64", "HostError")
                 .unwrap_err();
 
             assert!(
@@ -2320,7 +2308,7 @@ mod tests {
         let path = simple_guest_as_pathbuf();
         let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
         sandbox
-            .call::<()>("CallHostExpectError", "SomeUnknownHostFunc".to_string())
+            .call::<()>("CallHostExpectError", "SomeUnknownHostFunc")
             .unwrap();
     }
 
@@ -2384,7 +2372,7 @@ mod tests {
             .unwrap();
 
         for _ in 0..1000 {
-            sbox1.call::<String>("Echo", "hello".to_string()).unwrap();
+            sbox1.call::<String>("Echo", "hello").unwrap();
         }
 
         let mut sbox2 = SandboxBuilder::from_file(simple_guest_as_pathbuf())
@@ -2394,10 +2382,7 @@ mod tests {
 
         for i in 0..1000 {
             sbox2
-                .call::<i32>(
-                    "PrintUsingPrintf",
-                    format!("Hello World {}\n", i).to_string(),
-                )
+                .call::<i32>("PrintUsingPrintf", &format!("Hello World {}\n", i))
                 .unwrap();
         }
     }
@@ -2474,8 +2459,9 @@ mod tests {
             sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
             assert_eq!(
                 sandbox
-                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
-                    .unwrap(),
+                    .call::<Vec<Bytes>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap()
+                    .concat(),
                 [0xff; 8]
             );
 
@@ -2486,8 +2472,9 @@ mod tests {
             assert_eq!(sandbox.mem_mgr.scratch_mem.base_addr() != base, replaces);
             assert_eq!(
                 sandbox
-                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
-                    .unwrap(),
+                    .call::<Vec<Bytes>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap()
+                    .concat(),
                 [0; 8]
             );
         }
@@ -2545,8 +2532,9 @@ mod tests {
                 assert_eq!(sandbox.status(), SandboxStatus::Ready);
                 assert_eq!(
                     sandbox
-                        .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
-                        .unwrap(),
+                        .call::<Vec<Bytes>>("ReadMappedBuffer", (gpa, 8u64, true))
+                        .unwrap()
+                        .concat(),
                     [0; 8]
                 );
                 assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
@@ -2761,8 +2749,7 @@ mod tests {
             .unwrap();
 
         let data: Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
-        let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (data.clone(), false)).unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamBytes", (&data, false)).unwrap();
 
         // The Response and STATUS fill the queue, so the call sends no DATA.
         assert_eq!(read_ready(&mut reader), (Vec::new(), false));
@@ -2851,7 +2838,10 @@ mod tests {
         assert!(sandbox.snapshot.is_some());
 
         let expected = vec![0x5a; 2 * hyperlight_common::vmem::PAGE_SIZE + 137];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestByteChunks", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
     }
 
@@ -2896,7 +2886,7 @@ mod tests {
         let error = sandbox
             .with_guest_execution(|sandbox| {
                 let call =
-                    FunctionCall::new("GetStatic".into(), None, FunctionCallType::Guest, i32::TYPE);
+                    OutgoingCall::new("GetStatic", Vec::new(), FunctionCallType::Guest, i32::TYPE);
                 sandbox.mem_mgr.write_guest_function_call(call)?;
                 assert!(!sandbox.interrupt_handle().kill());
                 sandbox.dispatch_turn(DispatchKind::Call)
@@ -2985,7 +2975,7 @@ mod tests {
             ("RetainGuestByteChunks", "ReleaseGuestByteChunks"),
             ("RetainHostByteChunks", "ReleaseHostByteChunks"),
         ] {
-            let retained_len: i32 = sandbox.call(retain, retained.clone()).unwrap();
+            let retained_len: i32 = sandbox.call(retain, &retained).unwrap();
             assert_eq!(retained_len, 6 * 1024);
             sandbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 8]);
 
@@ -3007,17 +2997,17 @@ mod tests {
             .build()
             .unwrap();
         sandbox
-            .call::<i32>(
-                "RetainGuestByteChunks",
-                vec![Bytes::from(vec![0x5a; 6 * 1024])],
-            )
+            .call::<i32>("RetainGuestByteChunks", &[0x5a; 6 * 1024])
             .unwrap();
         let source_root = sandbox.vm.get_root_pt().unwrap();
         sandbox.snapshot().unwrap();
         assert_eq!(sandbox.vm.get_root_pt().unwrap(), source_root);
 
         let expected = vec![0x3c; 24 * 1024];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestByteChunks", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
 
         let retained: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -3034,16 +3024,16 @@ mod tests {
             .build()
             .unwrap();
         sandbox
-            .call::<i32>(
-                "RetainGuestByteChunks",
-                vec![Bytes::from(vec![0x5a; 6 * 1024])],
-            )
+            .call::<i32>("RetainGuestByteChunks", &[0x5a; 6 * 1024])
             .unwrap();
         let snapshot = sandbox.snapshot().unwrap();
         sandbox.restore(snapshot).unwrap();
 
         let expected = vec![0x3c; 24 * 1024];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestByteChunks", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
 
         let retained: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -3060,17 +3050,17 @@ mod tests {
             .build()
             .unwrap();
         sandbox
-            .call::<i32>(
-                "RetainGuestByteChunks",
-                vec![Bytes::from(vec![0x5a; 6 * 1024])],
-            )
+            .call::<i32>("RetainGuestByteChunks", &[0x5a; 6 * 1024])
             .unwrap();
         let snapshot = sandbox.snapshot().unwrap();
         let mut clone =
             Sandbox::from_snapshot(snapshot, crate::HostFunctions::default(), None).unwrap();
 
         let expected = vec![0x3c; 24 * 1024];
-        let actual: Vec<u8> = clone.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        let actual = clone
+            .call::<Vec<Bytes>>("EchoGuestByteChunks", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
 
         let retained: Vec<Bytes> = clone.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -3174,12 +3164,13 @@ mod tests {
         }
 
         let _guard = map_mem.lock.try_read().unwrap();
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base as u64, expected.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(actual, expected);
     }
@@ -3337,7 +3328,7 @@ mod tests {
         unsafe { sbox.map_region(&region).unwrap() };
         assert_eq!(sbox.vm.get_mapped_regions().count(), 1);
         let orig_read = sbox
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3370,7 +3361,7 @@ mod tests {
 
         // Verify the region is the same
         let new_read = sbox
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3379,7 +3370,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(new_read, orig_read);
+        assert_eq!(new_read.concat(), orig_read.concat());
     }
 
     /// `map_region` invalidates the cached snapshot without running the guest,
@@ -3429,10 +3420,7 @@ mod tests {
         );
 
         sbox.restore(second).unwrap();
-        assert_eq!(
-            sbox.call::<String>("Echo", "hello".to_string()).unwrap(),
-            "hello"
-        );
+        assert_eq!(sbox.call::<String>("Echo", "hello").unwrap(), "hello");
     }
 
     /// Compaction copies mapped-region pages into the snapshot blob,
@@ -3451,7 +3439,7 @@ mod tests {
 
         // do_map=true installs the guest PTE for the region.
         let orig_read = source
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3474,7 +3462,7 @@ mod tests {
         // Snapshot PTEs resolve to GPAs in the snapshot blob, so the
         // data is readable without re-mapping.
         let new_read = target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3483,7 +3471,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(new_read, orig_read);
+        assert_eq!(new_read.concat(), orig_read.concat());
     }
 
     #[test]
@@ -3681,9 +3669,7 @@ mod tests {
             .unwrap();
         sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
         let snapshot = sandbox.snapshot().unwrap();
-        sandbox
-            .call::<()>("guest_panic", "poison".to_string())
-            .unwrap_err();
+        sandbox.call::<()>("guest_panic", "poison").unwrap_err();
         assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
 
         sandbox.recreate(snapshot).unwrap();
@@ -3719,10 +3705,7 @@ mod tests {
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 42);
         assert_eq!(
             target
-                .call::<i64>(
-                    "CallGivenParamlessHostFuncThatReturnsI64",
-                    "Echo42".to_string(),
-                )
+                .call::<i64>("CallGivenParamlessHostFuncThatReturnsI64", "Echo42")
                 .unwrap(),
             42
         );
@@ -4061,9 +4044,9 @@ mod tests {
         assert!(after[free_start..free_end].iter().all(|&byte| byte == 0));
 
         let page = sandbox
-            .call::<Vec<u8>>("ReadMappedBuffer", (page_gva, page_size as u64, false))
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (page_gva, page_size as u64, false))
             .unwrap();
-        assert_eq!(page, vec![0; page_size]);
+        assert_eq!(page.concat(), vec![0; page_size]);
     }
 
     /// The guest writes the allocator value that bounds install's scratch zeroing.
@@ -4119,10 +4102,7 @@ mod tests {
                     .unwrap(),
                 scratch_size as u64
             );
-            assert_eq!(
-                sbox.call::<String>("Echo", "hello\n".to_string()).unwrap(),
-                "hello\n"
-            );
+            assert_eq!(sbox.call::<String>("Echo", "hello\n").unwrap(), "hello\n");
         }
     }
 
@@ -4323,16 +4303,16 @@ mod tests {
             .unwrap();
         let large = "x".repeat(4 * hyperlight_common::vmem::PAGE_SIZE);
 
-        assert_eq!(target.call::<String>("Echo", large.clone()).unwrap(), large);
+        assert_eq!(
+            target.call::<String>("Echo", large.as_str()).unwrap(),
+            large
+        );
         target.restore(snapshot).unwrap();
         assert_eq!(target.mem_mgr.layout.get_h2g_pool_pages(), 4);
-        let error = target.call::<String>("Echo", large).unwrap_err();
+        let error = target.call::<String>("Echo", large.as_str()).unwrap_err();
         assert!(error.to_string().contains("H2G capacity"));
         assert!(!target.status().is_poisoned());
-        assert_eq!(
-            target.call::<String>("Echo", "small".to_string()).unwrap(),
-            "small"
-        );
+        assert_eq!(target.call::<String>("Echo", "small").unwrap(), "small");
     }
 
     #[test]
@@ -4573,10 +4553,7 @@ mod tests {
         target.restore(snapshot).unwrap();
         assert_eq!(
             target
-                .call::<i64>(
-                    "CallGivenParamlessHostFuncThatReturnsI64",
-                    "Echo42".to_string(),
-                )
+                .call::<i64>("CallGivenParamlessHostFuncThatReturnsI64", "Echo42")
                 .unwrap(),
             42
         );
@@ -4635,7 +4612,7 @@ mod tests {
         // SAFETY: `map_mem` is page-aligned and outlives every use of `target`.
         unsafe { target.map_region(&region).unwrap() };
         target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -4775,7 +4752,7 @@ mod tests {
         let source_region = region_for_memory(&source_mem, source_base, MemoryRegionFlags::READ);
         unsafe { source.map_region(&source_region).unwrap() };
         let orig_read = source
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     source_base as u64,
@@ -4802,7 +4779,7 @@ mod tests {
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 9);
 
         let new_read = target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     source_base as u64,
@@ -4811,7 +4788,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(new_read, orig_read);
+        assert_eq!(new_read.concat(), orig_read.concat());
     }
 
     /// Repeated restore of the same snapshot is idempotent.
@@ -4922,7 +4899,7 @@ mod tests {
         // Simulate a partial abort
         sbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 1020]);
 
-        let res = sbox.call::<String>("Echo", "hello".to_string());
+        let res = sbox.call::<String>("Echo", "hello");
         assert!(
             res.is_ok(),
             "Expected Ok after stale abort buffer, got: {:?}",
@@ -4968,9 +4945,10 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn assert_gva_read_matches(sbox: &mut Sandbox, gva: u64, len: usize) {
         // Guest reads via its own page tables
-        let expected: Vec<u8> = sbox
-            .call("ReadMappedBuffer", (gva, len as u64, true))
-            .unwrap();
+        let expected = sbox
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (gva, len as u64, true))
+            .unwrap()
+            .concat();
         assert_eq!(expected.len(), len);
 
         // Host reads by walking the same page tables
@@ -5086,12 +5064,13 @@ mod tests {
         );
 
         // Read the content back from the guest
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(
             actual, expected_bytes,
@@ -5145,9 +5124,7 @@ mod tests {
         let snapshot = sbox.snapshot().unwrap();
 
         // Poison the sandbox
-        let _ = sbox
-            .call::<()>("guest_panic", "hello".to_string())
-            .unwrap_err();
+        let _ = sbox.call::<()>("guest_panic", "hello").unwrap_err();
         assert!(sbox.status().is_poisoned());
 
         // map_file_cow should fail with PoisonedSandbox
@@ -5186,18 +5163,20 @@ mod tests {
         sbox2.map_file_cow(&path, guest_base).unwrap();
 
         // Both should read the correct content
-        let actual1: Vec<u8> = sbox1
-            .call(
+        let actual1 = sbox1
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
-        let actual2: Vec<u8> = sbox2
-            .call(
+            .unwrap()
+            .concat();
+        let actual2 = sbox2
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(
             actual1, expected_bytes,
@@ -5240,12 +5219,13 @@ mod tests {
                 let guest_base: u64 = 0x1_0000_0000;
                 sbox.map_file_cow(&path, guest_base).unwrap();
 
-                let actual: Vec<u8> = sbox
-                    .call(
+                let actual = sbox
+                    .call::<Vec<Bytes>>(
                         "ReadMappedBuffer",
                         (guest_base, expected_bytes.len() as u64, true),
                     )
-                    .unwrap();
+                    .unwrap()
+                    .concat();
 
                 assert_eq!(actual, *expected_bytes);
             }));
@@ -5300,12 +5280,13 @@ mod tests {
         sbox.map_file_cow(&path, guest_base).unwrap();
 
         // Verify we can read it
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected_bytes);
 
         // 3. snapshot₂ — file mapped (data folded into snapshot)
@@ -5327,12 +5308,13 @@ mod tests {
             is_mapped,
             "Region should be mapped after restoring to snapshot₂"
         );
-        let actual2: Vec<u8> = sbox
-            .call(
+        let actual2 = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, false),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(
             actual2, expected_bytes,
             "Data should be intact after snapshot₂ restore"
@@ -5357,12 +5339,13 @@ mod tests {
         sbox.map_file_cow(&path, guest_base).unwrap();
 
         // Read the content to verify mapping works
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected_bytes);
 
         // Take snapshot — folds file data into snapshot memory
@@ -5372,12 +5355,13 @@ mod tests {
         sbox.restore(snapshot).unwrap();
 
         // Data should still be readable from snapshot memory
-        let actual2: Vec<u8> = sbox
-            .call(
+        let actual2 = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, false),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(
             actual2, expected_bytes,
             "Data should be readable after restore from snapshot"
@@ -5413,12 +5397,13 @@ mod tests {
         let mut sbox = u_sbox.evolve().unwrap();
 
         // Verify the guest can read the mapped content.
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(
             actual, expected_bytes,
@@ -5985,7 +5970,7 @@ mod tests {
                 assert_snapshot_msr_index_invalid(&err);
                 assert!(target.status().is_poisoned());
                 assert!(matches!(
-                    target.call::<String>("Echo", "hi".to_string()),
+                    target.call::<String>("Echo", "hi"),
                     Err(HyperlightError::PoisonedSandbox)
                 ));
             }
@@ -6166,19 +6151,22 @@ mod tests {
                 .unwrap();
 
             assert_eq!(
-                sbox.call::<Vec<u8>>("ProbeReadableMSRs", (0u32, 4096u32))
+                sbox.call::<Vec<Bytes>>("ProbeReadableMSRs", (0u32, 4096u32))
                     .unwrap()
+                    .concat()
                     .len(),
                 512
             );
             assert_eq!(
-                sbox.call::<Vec<u8>>("ProbeReadableMSRs", (KERNEL_GS_BASE, 1u32))
-                    .unwrap(),
+                sbox.call::<Vec<Bytes>>("ProbeReadableMSRs", (KERNEL_GS_BASE, 1u32))
+                    .unwrap()
+                    .concat(),
                 vec![1]
             );
             assert_eq!(
-                sbox.call::<Vec<u8>>("ProbeReadableMSRs", (KVM_CUSTOM_MSR, 1u32))
-                    .unwrap(),
+                sbox.call::<Vec<Bytes>>("ProbeReadableMSRs", (KVM_CUSTOM_MSR, 1u32))
+                    .unwrap()
+                    .concat(),
                 vec![0]
             );
             assert!(!sbox.status().is_poisoned());
@@ -6749,9 +6737,10 @@ mod tests {
                 let window_end = *window.end();
                 for chunk_start in window.step_by(PROBE_CHUNK_SIZE as usize) {
                     let chunk_len = PROBE_CHUNK_SIZE.min(window_end - chunk_start + 1);
-                    let bitmap: Vec<u8> = sbox
-                        .call("ProbeReadableMSRs", (chunk_start, chunk_len))
-                        .unwrap();
+                    let bitmap = sbox
+                        .call::<Vec<Bytes>>("ProbeReadableMSRs", (chunk_start, chunk_len))
+                        .unwrap()
+                        .concat();
                     assert_eq!(bitmap.len(), chunk_len.div_ceil(8) as usize);
                     readable_msrs.extend((0..chunk_len).filter_map(|offset| {
                         let byte = bitmap[offset as usize / 8];
@@ -6987,7 +6976,7 @@ mod tests {
             let mut sbox2 = SandboxBuilder::from_snapshot(snapshot).build().unwrap();
             super::assert_virtq_attached(&sbox2);
             assert_eq!(sbox2.call::<i32>("GetStatic", ()).unwrap(), 11);
-            let echoed: String = sbox2.call("Echo", "hi".to_string()).unwrap();
+            let echoed: String = sbox2.call("Echo", "hi").unwrap();
             assert_eq!(echoed, "hi");
         }
 
@@ -7071,7 +7060,7 @@ mod tests {
                     LevelFilter::ERROR,
                 ] {
                     let encoded: u64 = GuestLogFilter::from(level).into();
-                    sbox.call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
+                    sbox.call::<()>("LogMessage", ("hello", encoded as i32))
                         .unwrap();
                 }
 
@@ -7140,7 +7129,7 @@ mod tests {
                     ] {
                         let encoded: u64 = GuestLogFilter::from(level).into();
                         sandbox
-                            .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
+                            .call::<()>("LogMessage", ("hello", encoded as i32))
                             .unwrap();
                     }
 
@@ -7209,7 +7198,7 @@ mod tests {
                 ] {
                     let encoded: u64 = GuestLogFilter::from(level).into();
                     sandbox
-                        .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
+                        .call::<()>("LogMessage", ("hello", encoded as i32))
                         .unwrap();
                 }
                 let count = (0..LOGGER.num_log_calls())
@@ -7250,7 +7239,7 @@ mod tests {
             let count_guest_logs = |sandbox: &mut Sandbox| {
                 LOGGER.clear_log_calls();
                 sandbox
-                    .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
+                    .call::<()>("LogMessage", ("hello", encoded as i32))
                     .unwrap();
                 (0..LOGGER.num_log_calls())
                     .filter_map(|i| LOGGER.get_log_call(i))
@@ -7284,7 +7273,7 @@ mod tests {
             let count_guest_logs = |sandbox: &mut Sandbox| {
                 LOGGER.clear_log_calls();
                 sandbox
-                    .call::<()>("LogMessage", ("hello".to_string(), encoded as i32))
+                    .call::<()>("LogMessage", ("hello", encoded as i32))
                     .unwrap();
                 (0..LOGGER.num_log_calls())
                     .filter_map(|i| LOGGER.get_log_call(i))
@@ -7520,10 +7509,7 @@ mod tests {
                 .unwrap();
 
             let got: i64 = sbox2
-                .call(
-                    "CallGivenParamlessHostFuncThatReturnsI64",
-                    "Echo42".to_string(),
-                )
+                .call("CallGivenParamlessHostFuncThatReturnsI64", "Echo42")
                 .unwrap();
             assert_eq!(got, 42);
         }

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use super::codec::ExternalValueSource;
 use super::function_types::{ParameterValue, ReturnType, ReturnValue, decode_parameter_value};
 use super::util::byte_chunks_len;
+use crate::func::ParameterValueRef;
 use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, Transfer};
 
 /// One control value. Variant order is the wire tag.
@@ -31,7 +32,7 @@ pub(super) enum WireValue<'a> {
     String(&'a str),
     Bool(bool),
     Void,
-    ExternalBytes { length: u64, chunked: bool },
+    ExternalBytes { length: u64 },
     StreamReader(Transfer),
 }
 
@@ -40,27 +41,28 @@ impl<'a> WireValue<'a> {
     ///
     /// Byte lengths must have been checked by the caller.
     pub(super) fn from_parameter(
-        value: &'a ParameterValue,
+        value: &ParameterValueRef<'a>,
         xfers: &mut impl Iterator<Item = Transfer>,
     ) -> Result<Self> {
         Ok(match value {
-            ParameterValue::Int(v) => Self::Int(*v),
-            ParameterValue::UInt(v) => Self::UInt(*v),
-            ParameterValue::Long(v) => Self::Long(*v),
-            ParameterValue::ULong(v) => Self::ULong(*v),
-            ParameterValue::Float(v) => Self::Float(*v),
-            ParameterValue::Double(v) => Self::Double(*v),
-            ParameterValue::String(v) => Self::String(v),
-            ParameterValue::Bool(v) => Self::Bool(*v),
-            ParameterValue::VecBytes(v) => Self::ExternalBytes {
+            ParameterValueRef::Int(v) => Self::Int(*v),
+            ParameterValueRef::UInt(v) => Self::UInt(*v),
+            ParameterValueRef::Long(v) => Self::Long(*v),
+            ParameterValueRef::ULong(v) => Self::ULong(*v),
+            ParameterValueRef::Float(v) => Self::Float(*v),
+            ParameterValueRef::Double(v) => Self::Double(*v),
+            ParameterValueRef::String(v) => Self::String(v),
+            ParameterValueRef::Bool(v) => Self::Bool(*v),
+            ParameterValueRef::Bytes(v) => Self::ExternalBytes {
                 length: v.len() as u64,
-                chunked: false,
             },
-            ParameterValue::ByteChunks(v) => Self::ExternalBytes {
+            ParameterValueRef::ByteChunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
-                chunked: true,
             },
-            ParameterValue::StreamReader(_) => {
+            ParameterValueRef::ByteSlices(v) => Self::ExternalBytes {
+                length: byte_chunks_len(v) as u64,
+            },
+            ParameterValueRef::StreamReader(_) => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
             }
         })
@@ -80,13 +82,8 @@ impl<'a> WireValue<'a> {
             ReturnValue::String(v) => Self::String(v),
             ReturnValue::Bool(v) => Self::Bool(*v),
             ReturnValue::Void(()) => Self::Void,
-            ReturnValue::VecBytes(v) => Self::ExternalBytes {
-                length: v.len() as u64,
-                chunked: false,
-            },
             ReturnValue::ByteChunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
-                chunked: true,
             },
             ReturnValue::StreamReader(_) => {
                 Self::StreamReader(xfer.ok_or_else(|| anyhow!("Missing transfer"))?)
@@ -97,7 +94,7 @@ impl<'a> WireValue<'a> {
 
 /// Serializes parameters as a sequence without collecting them first.
 pub(super) struct ParamsOut<'a> {
-    pub(super) values: &'a [ParameterValue],
+    pub(super) values: &'a [ParameterValueRef<'a>],
     pub(super) xfers: &'a [Transfer],
 }
 

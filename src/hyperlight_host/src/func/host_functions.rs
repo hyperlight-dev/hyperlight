@@ -16,7 +16,10 @@ use crate::{HyperlightError, Result, new_error};
 /// A sandbox on which (primitive) host functions can be registered
 ///
 pub trait Registerable {
-    /// Register a primitive host function
+    /// Register a primitive host function.
+    ///
+    /// Use `Vec<Bytes>` for byte parameters and return values. See
+    /// [supported types](crate::func::Arguments#supported-types).
     fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
         &mut self,
         name: &str,

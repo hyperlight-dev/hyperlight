@@ -698,8 +698,9 @@ mod tests {
     use bytes::Buf;
 
     use super::*;
-    use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-    use crate::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
+    use crate::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
+    use crate::flatbuffer_wrappers::function_types::ReturnType;
+    use crate::func::Argument;
     use crate::stream::{BatchEncoder, DEFAULT_WINDOW, StreamError};
     use crate::transport::{EncodedMessage, MsgHeader, MsgKind, PendingMessage};
     use crate::virtq::{Segments, VirtqError};
@@ -757,14 +758,9 @@ mod tests {
 
     /// Build a function call that moves `readers` out of `mux`.
     fn call(mux: &mut Mux, readers: Vec<StreamReader<u8>>) -> PendingMessage<'_> {
-        let call = FunctionCall::new(
-            "f".into(),
-            Some(
-                readers
-                    .into_iter()
-                    .map(ParameterValue::StreamReader)
-                    .collect(),
-            ),
+        let call = OutgoingCall::new(
+            "f",
+            readers.into_iter().map(Argument::into_parameter).collect(),
             FunctionCallType::Guest,
             ReturnType::Void,
         );
