@@ -25,6 +25,7 @@ _Add your organization below. Adoption level and type are optional._
 | Organization | Type | Adoption Level | Description |
 | ------------ | ---- | -------------- | ----------- |
 |              |      |                |             |
+| Microsoft | Service Provider | Production | [Azure Front Door edge actions](https://learn.microsoft.com/azure/frontdoor/edge-actions) runs custom JavaScript in Hyperlight micro VMs. |
 |              |      |                |             |
 
 ## Adding your organization
