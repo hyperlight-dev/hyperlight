@@ -129,7 +129,15 @@ count after restore = 1
 
 ## Troubleshooting
 
-If you get `Error: NoHypervisorFound`, check that your hypervisor device exists and is accessible:
+If you get `Error: NoHypervisorFound`, check that your hypervisor device exists and is accessible.
+
+The `hyperlight-check` binary runs these checks for you and prints how to fix anything it finds:
+
+```sh
+cargo run -p hyperlight-host --bin hyperlight-check
+```
+
+It exits with a non-zero status when no usable hypervisor is found.
 
 **Linux:**
 
