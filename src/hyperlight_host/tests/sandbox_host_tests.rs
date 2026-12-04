@@ -305,6 +305,22 @@ fn host_return_conversion_can_call_host() {
 }
 
 #[test]
+fn c_byte_chunks_concat_keeps_contents_and_order() {
+    with_c_sandbox(|mut sbox| {
+        // 24 KiB spans several H2G buffers, so the guest receives several chunks.
+        let input: Vec<u8> = (0..24 * 1024).map(|i| (i % 251) as u8).collect();
+        let joined = sbox
+            .call::<Vec<Bytes>>("ConcatByteChunks", &input)
+            .unwrap()
+            .concat();
+        assert_eq!(joined, input);
+
+        let empty = sbox.call::<Vec<Bytes>>("ConcatByteChunks", b"").unwrap();
+        assert!(empty.concat().is_empty());
+    });
+}
+
+#[test]
 fn c_registered_null_returns_guest_error() {
     with_c_sandbox(|mut sbox| {
         // A registered callback has no implicit "function not found" fallback.

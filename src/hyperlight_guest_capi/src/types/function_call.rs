@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::slice;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{CStr, c_char};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
+use hyperlight_common::flatbuffer_wrappers::function_types::ReturnType;
 use hyperlight_guest::error::Result;
 
 use crate::types::{FfiParameter, OwnedFfiParameter};
@@ -72,32 +72,25 @@ impl OwnedFfiFunctionCall {
 }
 
 impl FfiFunctionCall {
-    /// Copies the parameters of `self` into a new `Vec<ParameterValue>`.
+    /// Borrows the parameters of `self`.
     /// # Safety
-    /// Every pointer in `self` must reference a live value of the declared
-    /// length.
-    pub unsafe fn copy_parameters(&self) -> Vec<ParameterValue> {
-        let slice = if self.parameters_len == 0 {
+    /// `parameters` must reference `parameters_len` live values when
+    /// `parameters_len` is nonzero.
+    pub(crate) unsafe fn parameters(&self) -> &[FfiParameter] {
+        if self.parameters_len == 0 {
             &[]
         } else {
             // SAFETY: required by the caller.
             unsafe { slice::from_raw_parts(self.parameters, self.parameters_len) }
-        };
-        slice
-            .iter()
-            .map(|param| unsafe { param.copy_to_parameter_value() })
-            .collect()
+        }
     }
 
-    /// Copies the function name of `self` into a new `String`.
+    /// Borrows the function name of `self`, replacing invalid UTF-8.
     /// # Safety
     /// `function_name` must point to a live NUL-terminated string.
-    pub unsafe fn copy_function_name(&self) -> String {
-        unsafe {
-            CStr::from_ptr(self.function_name)
-                .to_string_lossy()
-                .into_owned()
-        }
+    pub(crate) unsafe fn function_name(&self) -> Cow<'_, str> {
+        // SAFETY: required by the caller.
+        unsafe { CStr::from_ptr(self.function_name) }.to_string_lossy()
     }
 
     /// Copies the return type of `self` into a new `ReturnType`.

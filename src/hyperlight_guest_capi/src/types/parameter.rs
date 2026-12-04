@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use alloc::borrow::Cow;
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::{CStr, c_char};
 
 use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterType, ParameterValue};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
+use hyperlight_common::func::ParameterValueRef;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 
-use crate::types::{FfiByteChunks, FfiByteChunksOwner, FfiVec};
+use crate::types::{FfiByteChunks, FfiByteChunksOwner};
 
 /// A union of the value stored in a ParameterValue, used for FFI.
 /// On it's own, this union has no way to know which value type is stored
@@ -26,7 +28,6 @@ pub union FfiParameterValue {
     pub Double: f64,
     pub Bool: bool,
     pub String: *mut c_char,
-    pub VecBytes: FfiVec,
     pub ByteChunks: FfiByteChunks,
 }
 
@@ -42,7 +43,6 @@ pub struct FfiParameter {
 enum FfiParameterOwner {
     None,
     String { _value: CString },
-    VecBytes { _value: Vec<u8> },
     ByteChunks { _value: FfiByteChunksOwner },
 }
 
@@ -98,14 +98,6 @@ impl OwnedFfiParameter {
                     FfiParameterOwner::String { _value: value },
                 )
             }
-            ParameterValue::VecBytes(mut v) => {
-                let view = FfiVec::from_mut_slice(&mut v);
-                (
-                    ParameterType::VecBytes,
-                    FfiParameterValue { VecBytes: view },
-                    FfiParameterOwner::VecBytes { _value: v },
-                )
-            }
             ParameterValue::ByteChunks(v) => {
                 let owner = FfiByteChunksOwner::new(v);
                 (
@@ -135,32 +127,58 @@ impl OwnedFfiParameter {
 }
 
 impl FfiParameter {
-    /// Copies self into a new `ParameterValue`.
+    /// Borrows self as a host call argument.
     /// # Safety
     /// Every pointer selected by `tag` must reference a live value of the
-    /// declared length.
-    pub unsafe fn copy_to_parameter_value(&self) -> ParameterValue {
-        match self.tag {
-            ParameterType::Int => ParameterValue::Int(unsafe { self.value.Int }),
-            ParameterType::UInt => ParameterValue::UInt(unsafe { self.value.UInt }),
-            ParameterType::Long => ParameterValue::Long(unsafe { self.value.Long }),
-            ParameterType::ULong => ParameterValue::ULong(unsafe { self.value.ULong }),
-            ParameterType::Float => ParameterValue::Float(unsafe { self.value.Float }),
-            ParameterType::Double => ParameterValue::Double(unsafe { self.value.Double }),
-            ParameterType::Bool => ParameterValue::Bool(unsafe { self.value.Bool }),
-            ParameterType::String => ParameterValue::String(
-                unsafe { CStr::from_ptr(self.value.String) }
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            ParameterType::VecBytes => {
-                ParameterValue::VecBytes(unsafe { self.value.VecBytes.copy_to_vec() })
+    /// declared length for the lifetime of the result.
+    pub(crate) unsafe fn to_argument(&self) -> FfiArgument<'_> {
+        // SAFETY: `tag` selects the initialized field. The caller keeps its pointers live.
+        unsafe {
+            match self.tag {
+                ParameterType::Int => FfiArgument::Int(self.value.Int),
+                ParameterType::UInt => FfiArgument::UInt(self.value.UInt),
+                ParameterType::Long => FfiArgument::Long(self.value.Long),
+                ParameterType::ULong => FfiArgument::ULong(self.value.ULong),
+                ParameterType::Float => FfiArgument::Float(self.value.Float),
+                ParameterType::Double => FfiArgument::Double(self.value.Double),
+                ParameterType::Bool => FfiArgument::Bool(self.value.Bool),
+                ParameterType::String => {
+                    FfiArgument::String(CStr::from_ptr(self.value.String).to_string_lossy())
+                }
+                ParameterType::ByteChunks => {
+                    FfiArgument::ByteChunks(self.value.ByteChunks.chunk_slices())
+                }
+                ParameterType::StreamReader => panic!("C guests cannot send stream readers"),
             }
-            ParameterType::ByteChunks => {
-                // SAFETY: required by the caller.
-                ParameterValue::ByteChunks(unsafe { self.value.ByteChunks.copy_to_bytes() })
-            }
-            ParameterType::StreamReader => panic!("C guests cannot send stream readers"),
+        }
+    }
+}
+
+/// A host call argument borrowed from an [`FfiParameter`].
+pub(crate) enum FfiArgument<'a> {
+    Int(i32),
+    UInt(u32),
+    Long(i64),
+    ULong(u64),
+    Float(f32),
+    Double(f64),
+    Bool(bool),
+    String(Cow<'a, str>),
+    ByteChunks(Vec<&'a [u8]>),
+}
+
+impl FfiArgument<'_> {
+    pub(crate) fn as_parameter(&self) -> ParameterValueRef<'_> {
+        match self {
+            Self::Int(v) => ParameterValueRef::Int(*v),
+            Self::UInt(v) => ParameterValueRef::UInt(*v),
+            Self::Long(v) => ParameterValueRef::Long(*v),
+            Self::ULong(v) => ParameterValueRef::ULong(*v),
+            Self::Float(v) => ParameterValueRef::Float(*v),
+            Self::Double(v) => ParameterValueRef::Double(*v),
+            Self::Bool(v) => ParameterValueRef::Bool(*v),
+            Self::String(v) => ParameterValueRef::String(v),
+            Self::ByteChunks(v) => ParameterValueRef::ByteSlices(v),
         }
     }
 }
@@ -188,13 +206,14 @@ mod tests {
         assert_eq!(descriptors[1].data(), addresses[1]);
 
         // SAFETY: `parameter` keeps every pointer in `ffi` alive.
-        let copied = unsafe { ffi.copy_to_parameter_value() };
-        assert_eq!(
-            copied,
-            ParameterValue::ByteChunks(vec![
-                Bytes::from_static(b"first"),
-                Bytes::from_static(b"second")
-            ])
-        );
+        let argument = unsafe { ffi.to_argument() };
+        let ParameterValueRef::ByteSlices(borrowed) = argument.as_parameter() else {
+            panic!("expected ByteSlices");
+        };
+        let borrowed = borrowed
+            .iter()
+            .map(|chunk| chunk.as_ptr())
+            .collect::<Vec<_>>();
+        assert_eq!(borrowed, addresses);
     }
 }
