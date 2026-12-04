@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(async_driver)]
 use std::thread::{self, Thread};
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
 use hyperlight_common::flatbuffer_wrappers::function_types::{ValueType, Values};
 use hyperlight_common::transport::Message;
 #[cfg(async_driver)]
@@ -32,7 +32,7 @@ use super::session::CallHandle;
 use super::session::FlushOutcome;
 use super::session::{DispatchError, Session, SyncReply, check_guest_result};
 use super::snapshot::{NextAction, Snapshot, SnapshotOptions};
-use crate::func::ValueTuple;
+use crate::func::{Arguments, ValueTuple};
 #[cfg(async_driver)]
 use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
@@ -1031,10 +1031,10 @@ impl Sandbox {
         note = "Deprecated in favour of call and snapshot/restore."
     )]
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call_guest_function_by_name<Output: ValueTuple>(
+    pub fn call_guest_function_by_name<'a, Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ValueTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         let snapshot = self.snapshot()?;
@@ -1046,6 +1046,9 @@ impl Sandbox {
     /// Calls a guest function by name with the specified arguments.
     ///
     /// Changes made to the sandbox during execution are persisted.
+    ///
+    /// Borrow strings and bytes. Byte results are `Vec<Bytes>`. See
+    /// [supported types](crate::func::Arguments#supported-types).
     ///
     /// ## Poisoned Sandbox
     ///
@@ -1114,10 +1117,10 @@ impl Sandbox {
     /// # }
     /// ```
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call<Output: ValueTuple>(
+    pub fn call<'a, Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ValueTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         // A rejected call leaves the guest unchanged and its cached snapshot valid.
@@ -1125,11 +1128,13 @@ impl Sandbox {
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
-            let ret = self.call_guest_function_by_name_no_reset(
+            let call = OutgoingCall::new(
                 func_name,
-                args.into_value(),
+                args.into_parameters(),
+                FunctionCallType::Guest,
                 Output::TYPES,
             );
+            let ret = self.call_guest_function_by_name_no_reset(call);
             // Use the ? operator to allow converting any hyperlight_common::func::Error
             // returned by from_value into a HyperlightError
             let ret = Output::from_value(ret?)?;
@@ -1399,7 +1404,7 @@ impl Sandbox {
     pub fn call_type_erased_guest_function_by_name(
         &mut self,
         func_name: &str,
-        args: Values,
+        mut args: Values,
         return_types: &[ValueType],
     ) -> Result<Values> {
         self.check_ready()?;
@@ -1409,7 +1414,9 @@ impl Sandbox {
         self.snapshot = None;
 
         maybe_time_and_emit_guest_call(func_name, || {
-            self.call_guest_function_by_name_no_reset(func_name, args, return_types)
+            let call =
+                OutgoingCall::from_values(func_name, &mut args, FunctionCallType::Guest, return_types);
+            self.call_guest_function_by_name_no_reset(call)
         })
     }
 
@@ -1431,11 +1438,8 @@ impl Sandbox {
     ///
     /// The outbox follows the request in its batch. Messages that do not fit wait for the next
     /// turn.
-    fn publish_guest_call(&mut self, request: Message) -> Result<()> {
-        let unsent = self.session.write_message(&mut self.mem_mgr, request)?;
-
-        // Dropping a request that does not fit closes its readers.
-        if unsent.is_some() {
+    fn publish_guest_call(&mut self, call: OutgoingCall<'_>, cid: u32) -> Result<()> {
+        if !self.session.write_call(&mut self.mem_mgr, call, cid)? {
             return Err(crate::new_error!(
                 "Too few H2G buffers are posted for the call"
             ));
@@ -1447,9 +1451,7 @@ impl Sandbox {
 
     fn call_guest_function_by_name_no_reset(
         &mut self,
-        function_name: &str,
-        args: Values,
-        return_types: &[ValueType],
+        call: OutgoingCall<'_>,
     ) -> Result<Values> {
         self.check_ready()?;
 
@@ -1465,15 +1467,8 @@ impl Sandbox {
         }
 
         let result = self.with_guest_execution(|sbox| {
-            let call = FunctionCall::new(
-                function_name.to_string(),
-                args,
-                FunctionCallType::Guest,
-                return_types,
-            );
-
             let cid = sbox.allocate_guest_cid()?;
-            sbox.publish_guest_call(Message::Request(cid, call))?;
+            sbox.publish_guest_call(call, cid)?;
             let mut sync_reply = SyncReply::new(cid);
 
             sbox.dispatch_turn(Some(&mut sync_reply))?;
@@ -1766,10 +1761,10 @@ impl Sandbox {
 }
 
 impl Callable for Sandbox {
-    fn call<Output: ValueTuple>(
+    fn call<'a, Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ValueTuple,
+        args: impl Arguments<'a>,
     ) -> Result<Output> {
         self.check_ready()?;
         self.call(func_name, args)

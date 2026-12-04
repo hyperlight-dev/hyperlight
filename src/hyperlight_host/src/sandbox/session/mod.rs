@@ -20,6 +20,7 @@ pub use guest_calls::CallHandle;
 use guest_calls::GuestCalls;
 #[cfg(feature = "async-calls")]
 use host_calls::HostCalls;
+use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -340,10 +341,27 @@ impl Session {
         mem: &mut HostMem,
         message: Message,
     ) -> Result<Option<Message>> {
+        let pending = PendingMessage::new(message, &mut self.mux)?;
+        Ok(Self::write_pending(mem, pending)?.and_then(PendingMessage::into_message))
+    }
+
+    pub(crate) fn write_call(
+        &mut self,
+        mem: &mut HostMem,
+        call: OutgoingCall<'_>,
+        cid: u32,
+    ) -> Result<bool> {
+        let pending = PendingMessage::new_call(call, cid, &mut self.mux)?;
+        Ok(Self::write_pending(mem, pending)?.is_none())
+    }
+
+    fn write_pending<'a>(
+        mem: &mut HostMem,
+        pending: PendingMessage<'a>,
+    ) -> Result<Option<PendingMessage<'a>>> {
         let buffer_size = mem.layout.get_h2g_buffer_size();
         let consumer = attached(&mut mem.h2g_consumer)?;
 
-        let pending = PendingMessage::new(message, &mut self.mux)?;
         let encoded = pending.encode(&mut mem.encode_buffer)?;
         let needed = encoded.total_len().div_ceil(buffer_size);
 
@@ -360,7 +378,7 @@ impl Session {
                     return Err(new_error!("H2G capacity cannot provide {needed} buffers"));
                 }
 
-                Ok(pending.into_message())
+                Ok(Some(pending))
             }
             Err(err) => {
                 pending.fail();
