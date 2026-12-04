@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::func::Registerable;
+use crate::func::{Bytes, Registerable};
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemory as _};
 use crate::sandbox::snapshot::{
     OciDigest, OciReference, OciTag, Snapshot, SnapshotBlob, SnapshotMemory,
@@ -32,8 +32,6 @@ fn create_c_test_sandbox() -> Sandbox {
 /// Startup replies survive release in the source guest, restore, and OCI loading.
 #[test]
 fn retained_initial_data_survives_snapshots() {
-    use hyperlight_common::flatbuffer_wrappers::function_types::Bytes;
-
     let path = simple_guest_as_pathbuf().with_file_name("simpleguest-initial-data");
     let expected: Vec<u8> = (0..6 * 1024).map(|i| (i % 251) as u8).collect();
     let data = expected.clone();
@@ -76,14 +74,9 @@ fn retained_initial_data_survives_snapshots() {
 
 #[test]
 fn retained_h2g_bootstrap_survives_oci_round_trip() {
-    use hyperlight_common::flatbuffer_wrappers::function_types::Bytes;
-
     let mut sandbox = create_test_sandbox();
     sandbox
-        .call::<i32>(
-            "RetainGuestByteChunks",
-            vec![Bytes::from(vec![0x5a; 6 * 1024])],
-        )
+        .call::<i32>("RetainGuestByteChunks", &[0x5a; 6 * 1024])
         .unwrap();
 
     let snapshot = sandbox.snapshot().unwrap();
@@ -97,9 +90,7 @@ fn retained_h2g_bootstrap_survives_oci_round_trip() {
     let loaded = Arc::new(Snapshot::checked_load(dir.path(), tag).unwrap());
     let mut restored = SandboxBuilder::from_snapshot(loaded).build().unwrap();
 
-    let length: i32 = restored
-        .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 24 * 1024])])
-        .unwrap();
+    let length: i32 = restored.call("ByteChunksLen", &[0x3c; 24 * 1024]).unwrap();
 
     assert_eq!(length, 24 * 1024);
 
@@ -402,7 +393,7 @@ fn round_trip_save_load_call() {
     let mut sbox2 =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
 
-    let result: String = sbox2.call("Echo", "hello\n".to_string()).unwrap();
+    let result: String = sbox2.call("Echo", "hello\n").unwrap();
     assert_eq!(result, "hello\n");
 }
 
@@ -591,12 +582,7 @@ fn layered_snapshot_recapture_round_trip() {
     assert_eq!(loaded.snapshot_memory().layers().len(), data_layers);
     let mut sandbox =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    assert_eq!(
-        sandbox
-            .call::<String>("Echo", "layers".to_string())
-            .unwrap(),
-        "layers"
-    );
+    assert_eq!(sandbox.call::<String>("Echo", "layers").unwrap(), "layers");
     let initial = sandbox.call::<i32>("GetStatic", ()).unwrap();
     assert_eq!(
         sandbox.call::<i32>("AddToStatic", 42).unwrap(),
@@ -679,10 +665,7 @@ fn checked_save_repairs_same_length_wrong_content_snapshot_blob() {
     assert_eq!(snapshot.checked_save(dir.path(), &tag).unwrap(), digest);
     let loaded = Arc::new(Snapshot::checked_load(dir.path(), tag).unwrap());
     let mut sandbox = Sandbox::from_snapshot(loaded, HostFunctions::default(), None).unwrap();
-    assert_eq!(
-        sandbox.call::<String>("Echo", "hello".to_string()).unwrap(),
-        "hello"
-    );
+    assert_eq!(sandbox.call::<String>("Echo", "hello").unwrap(), "hello");
 }
 
 #[test]
@@ -749,10 +732,10 @@ fn snapshot_and_pt_size_round_trip() {
 #[test]
 fn snapshot_generation_round_trip() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "a".to_string()).unwrap();
+    sbox.call::<String>("Echo", "a").unwrap();
     let snap1 = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "b".to_string()).unwrap();
-    sbox.call::<String>("Echo", "c".to_string()).unwrap();
+    sbox.call::<String>("Echo", "b").unwrap();
+    sbox.call::<String>("Echo", "c").unwrap();
     let snap3 = sbox.snapshot().unwrap();
     let gen1 = snap1.snapshot_generation();
     let gen3 = snap3.snapshot_generation();
@@ -987,7 +970,10 @@ fn restore_missing_transport_preserves_target() {
     let args = (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, true);
     let expected = vec![0x5a; hyperlight_common::vmem::PAGE_SIZE];
     assert_eq!(
-        target.call::<Vec<u8>>("ReadMappedBuffer", args).unwrap(),
+        target
+            .call::<Vec<Bytes>>("ReadMappedBuffer", args)
+            .unwrap()
+            .concat(),
         expected
     );
 
@@ -1006,11 +992,12 @@ fn restore_missing_transport_preserves_target() {
     assert_eq!(target.mem_mgr.snapshot_count, generation);
     assert_eq!(
         target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, false),
             )
-            .unwrap(),
+            .unwrap()
+            .concat(),
         expected
     );
     assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 5);
@@ -1041,7 +1028,10 @@ fn load_invalid_transport_layout_preserves_target() {
     let args = (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, true);
     let expected = vec![0x5a; hyperlight_common::vmem::PAGE_SIZE];
     assert_eq!(
-        target.call::<Vec<u8>>("ReadMappedBuffer", args).unwrap(),
+        target
+            .call::<Vec<Bytes>>("ReadMappedBuffer", args)
+            .unwrap()
+            .concat(),
         expected
     );
     let cached = target.snapshot().unwrap();
@@ -1063,11 +1053,12 @@ fn load_invalid_transport_layout_preserves_target() {
 
     assert_eq!(
         target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, false),
             )
-            .unwrap(),
+            .unwrap()
+            .concat(),
         expected
     );
     assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 5);
@@ -1834,9 +1825,9 @@ fn save_appends_into_existing_layout_with_new_tag() {
 #[test]
 fn save_replaces_descriptor_for_same_tag() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "first".to_string()).unwrap();
+    sbox.call::<String>("Echo", "first").unwrap();
     let snap_first = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "second".to_string()).unwrap();
+    sbox.call::<String>("Echo", "second").unwrap();
     let snap_second = sbox.snapshot().unwrap();
     let gen_second = snap_second.snapshot_generation();
 
@@ -2015,11 +2006,11 @@ fn save_shares_blobs_across_tags_with_identical_content() {
 fn save_replace_in_middle_preserves_other_tags() {
     let mut sbox = create_test_sandbox();
     let snap_a = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "x".to_string()).unwrap();
+    sbox.call::<String>("Echo", "x").unwrap();
     let snap_b = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "y".to_string()).unwrap();
+    sbox.call::<String>("Echo", "y").unwrap();
     let snap_c = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "z".to_string()).unwrap();
+    sbox.call::<String>("Echo", "z").unwrap();
     let snap_b2 = sbox.snapshot().unwrap();
     let gen_b2 = snap_b2.snapshot_generation();
 
@@ -2297,7 +2288,7 @@ fn layered_oci_load_restores_data_page_tables_and_transport() {
     assert_eq!(loaded.snapshot_memory().layers().len(), data_layers + 1);
     let mut sandbox =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sandbox.call("Echo", "layered".to_string()).unwrap();
+    let result: String = sandbox.call("Echo", "layered").unwrap();
     assert_eq!(result, "layered");
 }
 
@@ -2878,7 +2869,7 @@ fn load_round_trips() {
     let loaded = Snapshot::load(&path, OciTag::new("latest").unwrap()).unwrap();
     let mut sbox2 =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sbox2.call("Echo", "hi\n".to_string()).unwrap();
+    let result: String = sbox2.call("Echo", "hi\n").unwrap();
     assert_eq!(result, "hi\n");
 }
 
@@ -3475,7 +3466,7 @@ fn save_replaces_symlink_snapshot_blob_with_regular_file() {
     let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
     let mut sbox =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sbox.call("Echo", "hello\n".to_string()).unwrap();
+    let result: String = sbox.call("Echo", "hello\n").unwrap();
     assert_eq!(result, "hello\n");
 }
 
@@ -3562,7 +3553,7 @@ fn persisted_non_default_layout_loads_and_runs() {
     assert_eq!(restored.call::<i32>("GetStatic", ()).unwrap(), 42);
     let large = "x".repeat(0x5000);
     assert_eq!(
-        restored.call::<String>("Echo", large.clone()).unwrap(),
+        restored.call::<String>("Echo", large.as_str()).unwrap(),
         large
     );
     assert_eq!(
@@ -3587,7 +3578,7 @@ fn round_trip_preserves_transport_layout() {
     // Span several buffers in both directions.
     let payload = "x".repeat(20 * 1024);
     assert_eq!(
-        sbox.call::<String>("Echo", payload.clone()).unwrap(),
+        sbox.call::<String>("Echo", payload.as_str()).unwrap(),
         payload
     );
 
@@ -3613,7 +3604,7 @@ fn round_trip_preserves_transport_layout() {
         .build()
         .unwrap();
     assert_eq!(
-        restored.call::<String>("Echo", payload.clone()).unwrap(),
+        restored.call::<String>("Echo", payload.as_str()).unwrap(),
         payload
     );
 }
@@ -3777,7 +3768,7 @@ fn oci_loaded_snapshot_supports_full_lifecycle() {
 #[test]
 fn save_returns_manifest_digest_that_loads() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "x".to_string()).unwrap();
+    sbox.call::<String>("Echo", "x").unwrap();
     let snap = sbox.snapshot().unwrap();
     let expected_gen = snap.snapshot_generation();
 
@@ -3834,10 +3825,10 @@ fn save_returns_digest_matching_index_manifest_descriptor() {
 #[test]
 fn checked_load_by_digest_selects_correct_manifest_among_tags() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "a".to_string()).unwrap();
+    sbox.call::<String>("Echo", "a").unwrap();
     let snap_a = sbox.snapshot().unwrap();
     let gen_a = snap_a.snapshot_generation();
-    sbox.call::<String>("Echo", "b".to_string()).unwrap();
+    sbox.call::<String>("Echo", "b").unwrap();
     let snap_b = sbox.snapshot().unwrap();
     let gen_b = snap_b.snapshot_generation();
 

@@ -15,7 +15,7 @@ fn main() -> hyperlight_host::Result<()> {
         .build()?;
 
     // Call guest function
-    let message = "Hello, World! I am executing inside of a VM :)\n".to_string();
+    let message = "Hello, World! I am executing inside of a VM :)\n";
     sandbox
         .call::<i32>(
             "PrintOutput", // function must be defined in the guest binary

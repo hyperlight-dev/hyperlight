@@ -774,7 +774,7 @@ impl Snapshot {
     /// let tag = OciTag::new("latest")?;
     /// let snapshot = Arc::new(Snapshot::load("./guest_snapshot", tag)?);
     /// let mut sandbox = SandboxBuilder::from_snapshot(snapshot).build()?;
-    /// let result: String = sandbox.call("Echo", "hello".to_string())?;
+    /// let result: String = sandbox.call("Echo", "hello")?;
     /// # Ok(())
     /// # }
     /// ```
