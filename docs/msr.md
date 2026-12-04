@@ -50,8 +50,8 @@ Snapshot state is untrusted. Every `MsrEntry` in a snapshot must name a
 declared guest MSR or a core MSR the destination resets. That set is
 backend-independent, so a snapshot a KVM destination rejects is rejected the
 same way on MSHV and WHP. A snapshot cannot carry an MSR the destination does
-not restore. A read, validation, or write failure aborts restore and poisons
-the sandbox.
+not restore. Restore rejects such a snapshot before it changes the sandbox. A
+read or write failure aborts restore and poisons the sandbox.
 
 The snapshot stores captured values only. It does not store the declared MSR
 set. Restore applies each captured value and scrubs the rest of the reset set to

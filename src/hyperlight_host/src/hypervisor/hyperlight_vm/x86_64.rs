@@ -328,15 +328,33 @@ impl HyperlightVm {
         Ok(())
     }
 
-    fn sregs_with_cr3(
-        cr3: u64,
+    /// Checks a snapshot's APIC base and MSRs against this VM.
+    pub(crate) fn validate_snapshot_vcpu(
+        &self,
         sregs: &CommonSpecialRegisters,
-    ) -> std::result::Result<CommonSpecialRegisters, RegisterError> {
+        snapshot_msrs: &[MsrEntry],
+    ) -> std::result::Result<(), RegisterError> {
+        Self::validate_apic_base(sregs)?;
+        self.msr_reset.validate_snapshot(snapshot_msrs)?;
+        Ok(())
+    }
+
+    fn validate_apic_base(
+        sregs: &CommonSpecialRegisters,
+    ) -> std::result::Result<(), RegisterError> {
         if sregs.apic_base & crate::hypervisor::regs::APIC_BASE_X2APIC_ENABLE != 0 {
             return Err(RegisterError::InvalidSnapshotApicBase {
                 value: sregs.apic_base,
             });
         }
+        Ok(())
+    }
+
+    fn sregs_with_cr3(
+        cr3: u64,
+        sregs: &CommonSpecialRegisters,
+    ) -> std::result::Result<CommonSpecialRegisters, RegisterError> {
+        Self::validate_apic_base(sregs)?;
 
         let mut sregs = *sregs;
         sregs.cr3 = cr3;
