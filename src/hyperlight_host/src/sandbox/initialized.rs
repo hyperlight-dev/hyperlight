@@ -709,9 +709,9 @@ impl Sandbox {
     /// [`SandboxBuilder::guest_msrs`](crate::SandboxBuilder::guest_msrs)
     /// selects which MSRs are saved and restored.
     ///
-    /// Restore writes the snapshot's saved MSRs. On KVM the destination must
-    /// declare every MSR the snapshot saved. An MSR restore failure leaves the
-    /// sandbox poisoned.
+    /// Restore writes the snapshot's saved MSRs. Each must be a declared guest
+    /// MSR or a core MSR the destination resets. Otherwise restore fails before
+    /// it changes the sandbox.
     ///
     /// ## Status after restore
     ///
@@ -839,6 +839,10 @@ impl Sandbox {
                 "running snapshot has no canonical transport state"
             ));
         }
+        #[cfg(target_arch = "x86_64")]
+        self.vm
+            .validate_snapshot_vcpu(sregs, msrs)
+            .map_err(|error| HyperlightVmError::Restore(error.into()))?;
 
         self.snapshot = None;
 
@@ -6009,8 +6013,8 @@ mod tests {
 
         /// A restore is rejected when the snapshot captured an MSR the
         /// destination neither declares nor covers as a core MSR. The contract
-        /// is the same on every backend: both restore paths fail and poison
-        /// the sandbox.
+        /// is the same on every backend. Both restore paths fail, and restore
+        /// leaves the sandbox usable.
         #[test]
         fn snapshot_rejects_non_superset_guest_msrs() {
             const SYSENTER_ESP: u32 = 0x175;
@@ -6044,11 +6048,11 @@ mod tests {
                     .restore(snapshot.clone())
                     .expect_err("restore must reject an unrestorable snapshot MSR");
                 assert_snapshot_msr_index_invalid(&err);
-                assert!(target.status().is_poisoned());
-                assert!(matches!(
-                    target.call::<String>("Echo", "hi".to_string()),
-                    Err(HyperlightError::PoisonedSandbox)
-                ));
+                assert!(target.status().is_ready());
+                assert_eq!(
+                    target.call::<String>("Echo", "hi".to_string()).unwrap(),
+                    "hi"
+                );
             }
         }
 

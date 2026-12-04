@@ -1586,7 +1586,30 @@ fn disk_snapshot_non_superset_guest_msrs_rejected() {
         format!("{err:?}").contains("InvalidSnapshotMsrIndex"),
         "expected an MSR reset-set mismatch, got: {err:?}"
     );
-    assert!(target.status().is_poisoned());
+    assert!(target.status().is_ready());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn restore_x2apic_snapshot_preserves_target() {
+    use crate::hypervisor::regs::APIC_BASE_X2APIC_ENABLE;
+
+    let mut snapshot = create_snapshot();
+    let state = Arc::get_mut(&mut Arc::get_mut(&mut snapshot).unwrap().state).unwrap();
+    state.sregs.as_mut().unwrap().apic_base |= APIC_BASE_X2APIC_ENABLE;
+
+    let mut target = create_test_sandbox();
+    target.call::<i32>("AddToStatic", 5i32).unwrap();
+    let cached = target.snapshot().unwrap();
+
+    let error = target.restore(snapshot).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("InvalidSnapshotApicBase"),
+        "expected an APIC base rejection, got: {error:?}"
+    );
+    assert!(target.status().is_ready());
+    assert!(Arc::ptr_eq(target.snapshot.as_ref().unwrap(), &cached));
+    assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 5);
 }
 
 #[test]
