@@ -134,8 +134,7 @@ fn block_on_reports_a_guest_stream_abort() {
     let data: Vec<u8> = (0..window + 1).map(|i| (i % 251) as u8).collect();
 
     with_rust_sandbox(|mut sandbox| {
-        let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (data.clone(), true)).unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamBytes", (&data, true)).unwrap();
         let mut received = Vec::new();
 
         let result = sandbox.block_on(async {
@@ -206,7 +205,7 @@ fn poisoning_wakes_stream_readers_and_writers() {
         assert!(read.as_mut().poll(&mut cx).is_pending());
         assert!(write.as_mut().poll(&mut cx).is_pending());
 
-        let result = sandbox.call::<()>("guest_panic", String::from("end this session"));
+        let result = sandbox.call::<()>("guest_panic", "end this session");
         assert_matches!(result, Err(HyperlightError::GuestAborted(..)));
         assert!(sandbox.status().is_poisoned());
         assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
@@ -276,7 +275,7 @@ fn block_on_returns_when_its_future_completes() {
     with_rust_sandbox_from(configure, |mut sandbox| {
         let data = vec![0x5a; 4096];
         let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (data.clone(), false)).unwrap();
+            sandbox.call("StreamBytes", (data.as_slice(), false)).unwrap();
         let mut received = Vec::new();
 
         assert!(!read_received(&mut reader, &mut received));
@@ -442,9 +441,7 @@ fn block_on_kill_between_turns_keeps_streams_usable() {
 fn guest_function_returns_a_written_stream() {
     with_rust_sandbox(|mut sandbox| {
         let greeting = b"Hello, world!".to_vec();
-        let mut reader: StreamReader<u8> = sandbox
-            .call("StreamBytes", (greeting.clone(), false))
-            .unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamBytes", (&greeting, false)).unwrap();
 
         assert_matches!(
             poll_once(reader.read_chunk()),
@@ -550,8 +547,7 @@ fn guest_producer_moves_one_window_per_call() {
 fn guest_abort_fails_the_host_reader_after_its_bytes() {
     with_rust_sandbox(|mut sandbox| {
         let bytes = b"partial".to_vec();
-        let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (bytes.clone(), true)).unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamBytes", (&bytes, true)).unwrap();
 
         assert_matches!(
             poll_once(reader.read_chunk()),
@@ -568,7 +564,7 @@ fn guest_abort_fails_the_host_reader_after_its_bytes() {
 #[test]
 fn host_reader_close_drops_the_guest_producer() {
     with_rust_sandbox(|mut sandbox| {
-        let mut reader: StreamReader<u8> = sandbox.call("StreamThenWait", b"abc".to_vec()).unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamThenWait", b"abc").unwrap();
         let mut received = Vec::new();
 
         assert!(!read_received(&mut reader, &mut received));
@@ -588,7 +584,7 @@ fn host_reader_close_drops_the_guest_producer() {
 #[test]
 fn host_function_reader_from_another_sandbox_fails_the_call() {
     with_rust_sandbox(|mut origin| {
-        let reader: StreamReader<u8> = origin.call("StreamThenWait", b"abc".to_vec()).unwrap();
+        let reader: StreamReader<u8> = origin.call("StreamThenWait", b"abc").unwrap();
         let mut reader = Some(reader);
         let configure = |builder: SandboxBuilder| {
             builder.host_function("HostStream", move || reader.take().unwrap())
@@ -615,10 +611,10 @@ fn host_function_reader_from_another_sandbox_fails_the_call() {
 fn reader_result_past_the_stream_limit_fails_the_call() {
     with_rust_sandbox(|mut sandbox| {
         let _readers: Vec<StreamReader<u8>> = (0..MAX_STREAMS)
-            .map(|_| sandbox.call("StreamThenWait", Vec::<u8>::new()).unwrap())
+            .map(|_| sandbox.call("StreamThenWait", b"").unwrap())
             .collect();
 
-        let result = sandbox.call::<StreamReader<u8>>("StreamThenWait", Vec::<u8>::new());
+        let result = sandbox.call::<StreamReader<u8>>("StreamThenWait", b"");
 
         assert_matches!(
             result,
@@ -648,8 +644,7 @@ fn full_g2h_queue_defers_stream_messages() {
     };
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (data.clone(), false)).unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamBytes", (&data, false)).unwrap();
         let mut received = Vec::new();
 
         assert!(!read_received(&mut reader, &mut received));
@@ -680,13 +675,10 @@ fn retained_host_replies_leave_lower_slots_for_streams() {
     };
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        let retained: i32 = sandbox
-            .call("RetainHostByteChunks", Vec::<Bytes>::new())
-            .unwrap();
+        let retained: i32 = sandbox.call("RetainHostByteChunks", b"").unwrap();
         assert_eq!(retained, 8);
 
-        let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (data.clone(), false)).unwrap();
+        let mut reader: StreamReader<u8> = sandbox.call("StreamBytes", (&data, false)).unwrap();
         let mut received = Vec::new();
 
         assert!(read_received(&mut reader, &mut received));
@@ -802,8 +794,8 @@ fn guest_result_without_stream_state_fills_g2h() {
             .call::<()>("AllocAndWritePattern", RESULT_LEN as u64)
             .unwrap();
 
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
-        assert_eq!(pattern.len(), RESULT_LEN);
+        let pattern: Vec<Bytes> = sandbox.call("ReadPattern", ()).unwrap();
+        assert_eq!(pattern.iter().map(Bytes::len).sum::<usize>(), RESULT_LEN);
     });
 }
 
@@ -822,8 +814,8 @@ fn guest_result_with_an_idle_task_fills_g2h() {
             .unwrap();
         sandbox.call::<()>("StartLocalTask", ()).unwrap();
 
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
-        assert_eq!(pattern.len(), len);
+        let pattern: Vec<Bytes> = sandbox.call("ReadPattern", ()).unwrap();
+        assert_eq!(pattern.iter().map(Bytes::len).sum::<usize>(), len);
     });
 }
 
@@ -846,12 +838,12 @@ fn guest_result_clears_activity_on_a_full_ring() {
             .call::<()>("AllocAndWritePattern", RESULT_LEN as u64)
             .unwrap();
 
-        let reader: StreamReader<u8> = sandbox.call("StreamThenWait", Vec::<u8>::new()).unwrap();
+        let reader: StreamReader<u8> = sandbox.call("StreamThenWait", b"").unwrap();
         drop(reader);
 
         // The call applies CLOSE_READER and drops the producer.
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
-        assert_eq!(pattern.len(), RESULT_LEN);
+        let pattern: Vec<Bytes> = sandbox.call("ReadPattern", ()).unwrap();
+        assert_eq!(pattern.iter().map(Bytes::len).sum::<usize>(), RESULT_LEN);
         sandbox.snapshot().unwrap();
     });
 }
