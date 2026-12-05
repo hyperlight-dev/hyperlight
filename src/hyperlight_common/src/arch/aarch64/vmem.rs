@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn test_map_single_page() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x1000, 0x1000, PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x8000, 0x1000, PAGE_SIZE as u64)) };
 
         assert_eq!(ops.table_count(), 4);
 
@@ -735,7 +735,7 @@ mod tests {
 
         let pte = ops.leaf_entry(0x1000);
         assert_ne!(pte & PAGE_PRESENT, 0);
-        assert_eq!(pte & PTE_ADDR_MASK, 0x1000);
+        assert_eq!(pte & PTE_ADDR_MASK, 0x8000);
         assert_eq!(pte & AP_READ_ONLY, 0, "page should be writable");
         assert_ne!(pte & XN_EL0_BIT, 0, "page should not be executable");
         assert_ne!(pte & (1 << 10), 0, "AF should be set");
@@ -745,7 +745,7 @@ mod tests {
     fn test_map_executable_read_only_page() {
         let ops = MockTableOps::new();
         let mapping = Mapping {
-            phys_base: 0x2000,
+            phys_base: 0x8000,
             virt_base: 0x2000,
             len: PAGE_SIZE as u64,
             kind: MappingKind::Basic(BasicMapping {
@@ -757,7 +757,7 @@ mod tests {
         unsafe { map(&ops, mapping) };
 
         let pte = ops.leaf_entry(0x2000);
-        assert_eq!(pte & PTE_ADDR_MASK, 0x2000);
+        assert_eq!(pte & PTE_ADDR_MASK, 0x8000);
         assert_ne!(pte & AP_READ_ONLY, 0, "page should be read-only");
         assert_eq!(pte & XN_EL0_BIT, 0, "page should be executable");
     }
@@ -765,32 +765,51 @@ mod tests {
     #[test]
     fn test_map_multiple_pages() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x10000, 0x10000, 4 * PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x80000, 0x10000, 4 * PAGE_SIZE as u64)) };
 
         for i in 0..4 {
             let virt = 0x10000 + i * PAGE_SIZE as u64;
+            let phys = 0x80000 + i * PAGE_SIZE as u64;
             let pte = ops.leaf_entry(virt);
             assert_ne!(pte & PAGE_PRESENT, 0, "page {i} should be present");
-            assert_eq!(pte & PTE_ADDR_MASK, virt, "page {i} phys address");
+            assert_eq!(pte & PTE_ADDR_MASK, phys, "page {i} phys address");
         }
+    }
+
+    #[test]
+    fn test_map_spans_multiple_page_tables() {
+        let ops = MockTableOps::new();
+        unsafe {
+            map(&ops, basic_mapping(0x8000, 0x1000, PAGE_SIZE as u64));
+            map(&ops, basic_mapping(0x9000, 0x20_0000, PAGE_SIZE as u64));
+        }
+
+        assert_eq!(ops.table_count(), 5, "a second level-3 table is allocated");
+
+        let first = unsafe { virt_to_phys(&ops, 0x1000, 1).next() }.unwrap();
+        let second = unsafe { virt_to_phys(&ops, 0x20_0000, 1).next() }.unwrap();
+        assert_eq!((first.virt_base, first.phys_base), (0x1000, 0x8000));
+        assert_eq!((second.virt_base, second.phys_base), (0x20_0000, 0x9000));
     }
 
     #[test]
     fn test_map_reuses_existing_tables() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x1000, 0x1000, PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x8000, 0x1000, PAGE_SIZE as u64)) };
         let tables_after_first = ops.table_count();
 
-        unsafe { map(&ops, basic_mapping(0x5000, 0x5000, PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x9000, 0x5000, PAGE_SIZE as u64)) };
 
         assert_eq!(ops.table_count(), tables_after_first);
+        assert_eq!(ops.leaf_entry(0x1000) & PTE_ADDR_MASK, 0x8000);
+        assert_eq!(ops.leaf_entry(0x5000) & PTE_ADDR_MASK, 0x9000);
     }
 
     #[test]
     fn test_map_cow_page() {
         let ops = MockTableOps::new();
         let mapping = Mapping {
-            phys_base: 0x3000,
+            phys_base: 0x8000,
             virt_base: 0x3000,
             len: PAGE_SIZE as u64,
             kind: MappingKind::Cow(CowMapping {
@@ -840,10 +859,10 @@ mod tests {
     #[test]
     fn test_virt_to_phys_mapped_address() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x1000, 0x1000, PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x8000, 0x1000, PAGE_SIZE as u64)) };
 
         let mapping = unsafe { virt_to_phys(&ops, 0x1000, 1).next() }.unwrap();
-        assert_eq!(mapping.phys_base, 0x1000);
+        assert_eq!(mapping.phys_base, 0x8000);
         assert_eq!(mapping.virt_base, 0x1000);
         assert_eq!(mapping.len, PAGE_SIZE as u64);
     }
@@ -851,26 +870,26 @@ mod tests {
     #[test]
     fn test_virt_to_phys_unaligned_address() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x1000, 0x1000, PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x8000, 0x1000, PAGE_SIZE as u64)) };
 
         let mapping = unsafe { virt_to_phys(&ops, 0x1234, 1).next() }.unwrap();
-        assert_eq!(mapping.phys_base, 0x1000);
+        assert_eq!(mapping.phys_base, 0x8000);
     }
 
     #[test]
     fn test_virt_to_phys_spanning_pages() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x1000, 0x1000, 3 * PAGE_SIZE as u64)) };
+        unsafe { map(&ops, basic_mapping(0x8000, 0x1000, 3 * PAGE_SIZE as u64)) };
 
         let mappings = unsafe { virt_to_phys(&ops, 0x1F00, 0x300).collect::<Vec<_>>() };
         assert_eq!(mappings.len(), 2);
-        assert_eq!(mappings[0].phys_base, 0x1000);
-        assert_eq!(mappings[1].phys_base, 0x2000);
+        assert_eq!(mappings[0].phys_base, 0x8000);
+        assert_eq!(mappings[1].phys_base, 0x9000);
 
         let mappings =
             unsafe { virt_to_phys(&ops, 0x1234, 2 * PAGE_SIZE as u64 + 0x10).collect::<Vec<_>>() };
         assert_eq!(mappings.len(), 3);
-        assert_eq!(mappings[2].phys_base, 0x3000);
+        assert_eq!(mappings[2].phys_base, 0xA000);
     }
 
     #[test]
@@ -927,11 +946,22 @@ mod tests {
     #[test]
     fn test_virt_to_phys_partially_mapped() {
         let ops = MockTableOps::new();
-        unsafe { map(&ops, basic_mapping(0x1000, 0x1000, PAGE_SIZE as u64)) };
+        unsafe {
+            map(&ops, basic_mapping(0x8000, 0x1000, PAGE_SIZE as u64));
+            map(&ops, basic_mapping(0xA000, 0x3000, PAGE_SIZE as u64));
+        }
 
         let mappings =
-            unsafe { virt_to_phys(&ops, 0x1000, 2 * PAGE_SIZE as u64).collect::<Vec<_>>() };
-        assert_eq!(mappings.len(), 1);
+            unsafe { virt_to_phys(&ops, 0x1000, 4 * PAGE_SIZE as u64).collect::<Vec<_>>() };
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(
+            (mappings[0].virt_base, mappings[0].phys_base),
+            (0x1000, 0x8000)
+        );
+        assert_eq!(
+            (mappings[1].virt_base, mappings[1].phys_base),
+            (0x3000, 0xA000)
+        );
     }
 
     #[test]
