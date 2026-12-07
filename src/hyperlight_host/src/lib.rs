@@ -21,10 +21,27 @@
 //! [`hyperlight_guest`]: https://docs.rs/hyperlight_guest
 //! [`hyperlight_guest_bin`]: https://docs.rs/hyperlight_guest_bin
 //!
+//! ## Deprecated features
+//!
+//! We plan to remove the deprecated `hw-interrupts` feature.
+//! If you need it, please let us know at
+//! <https://github.com/hyperlight-dev/hyperlight/issues/2144>.
+//! Building with it requires `acknowledge-hw-interrupts-removal`.
+//! The acknowledgement feature alone enables no functionality.
 
 #![cfg_attr(not(any(test, debug_assertions)), warn(clippy::panic))]
 #![cfg_attr(not(any(test, debug_assertions)), warn(clippy::expect_used))]
 #![cfg_attr(not(any(test, debug_assertions)), warn(clippy::unwrap_used))]
+
+#[cfg(all(
+    feature = "hw-interrupts",
+    not(feature = "acknowledge-hw-interrupts-removal")
+))]
+compile_error!(concat!(
+    "The `hw-interrupts` feature is deprecated and we plan to remove it. ",
+    "If you need it, please let us know at https://github.com/hyperlight-dev/hyperlight/issues/2144. ",
+    "To keep using it for now, also enable `acknowledge-hw-interrupts-removal`."
+));
 
 #[cfg(feature = "build-metadata")]
 use std::sync::Once;
@@ -65,6 +82,10 @@ pub mod sandbox;
 /// Signal handling for Linux
 #[cfg(target_os = "linux")]
 pub(crate) mod signal_handlers;
+/// Byte streams. Transferring a reader to the guest requires the `streams` feature.
+pub mod stream {
+    pub use hyperlight_common::stream::{StreamError, StreamReader, StreamWriter, new};
+}
 /// Utilities for testing including interacting with `simpleguest` testing guest binary
 #[cfg(test)]
 pub(crate) mod testing;
@@ -73,15 +94,20 @@ pub(crate) mod testing;
 pub use error::HyperlightError;
 /// The re-export for the `is_hypervisor_present` type
 pub use hypervisor::virtual_machine::is_hypervisor_present;
+/// How writable guest memory is cleared during snapshot restore.
+pub use sandbox::MemoryResetStrategy;
 /// Deprecated name for [`Sandbox`].
 #[allow(deprecated)]
 pub use sandbox::MultiUseSandbox;
+/// Settings for one guest transport queue.
+pub use sandbox::QueueConfig;
 /// A sandbox that can call be used to make multiple calls to guest functions,
 /// and otherwise reused multiple times
 pub use sandbox::Sandbox;
 /// The lifecycle state of a [`Sandbox`].
 pub use sandbox::SandboxStatus;
-/// The re-export for the `UninitializedSandbox` type
+/// The re-export for the deprecated `UninitializedSandbox` type.
+#[allow(deprecated)]
 pub use sandbox::UninitializedSandbox;
 /// The re-export for the `SandboxBuilder` type
 pub use sandbox::builder::SandboxBuilder;
@@ -96,6 +122,20 @@ pub use sandbox::uninitialized::GuestBinary;
 /// change or disappear without notice. Do not depend on it.
 #[doc(hidden)]
 pub mod __private {
+    /// Whether sandbox creation selects MSHV on this host.
+    pub fn is_mshv() -> bool {
+        #[cfg(mshv3)]
+        {
+            use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+            matches!(get_available_hypervisor(), Some(HypervisorType::Mshv))
+        }
+        #[cfg(not(mshv3))]
+        {
+            false
+        }
+    }
+
     /// Short golden-tag token for the host CPU vendor, or `None` if the
     /// goldens do not cover it. See the snapshot golden tests.
     pub fn host_cpu_vendor_golden_tag() -> Option<&'static str> {
@@ -136,17 +176,6 @@ macro_rules! log_then_return {
     };
 }
 
-/// Same as tracing::debug!, but will additionally print to stdout if the print_debug feature is enabled
-#[macro_export]
-macro_rules! debug {
-    ($($arg:tt)+) =>
-    {
-        #[cfg(print_debug)]
-        println!($($arg)+);
-        tracing::debug!($($arg)+);
-    }
-}
-
 // LOG_ONCE is used to log information about the crate version once
 #[cfg(feature = "build-metadata")]
 static LOG_ONCE: Once = Once::new();
@@ -167,35 +196,6 @@ pub(crate) fn log_build_details() {
         match built_info::CI_PLATFORM.unwrap_or("") {
             "" => info!("Not built on  a CI platform"),
             other => info!("Built on : {}", other),
-        }
-        match built_info::GIT_COMMIT_HASH.unwrap_or("") {
-            "" => info!("No git commit hash found"),
-            other => info!("Git commit hash: {}", other),
-        }
-
-        let git = match built_info::GIT_HEAD_REF.unwrap_or("") {
-            "" => {
-                info!("No git head ref found");
-                false
-            }
-            other => {
-                info!("Git head ref: {}", other);
-                true
-            }
-        };
-        match built_info::GIT_VERSION.unwrap_or("") {
-            "" => info!("No git version found"),
-            other => info!("Git version: {}", other),
-        }
-        match built_info::GIT_DIRTY.unwrap_or(false) {
-            true => info!("Repo had uncommitted changes"),
-            false => {
-                if git {
-                    info!("Repo had no uncommitted changes")
-                } else {
-                    info!("No git repo found")
-                }
-            }
         }
     });
 }

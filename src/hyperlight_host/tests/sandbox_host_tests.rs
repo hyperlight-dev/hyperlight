@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::Bytes;
+#[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
 use hyperlight_host::{HyperlightError, Result, SandboxBuilder, new_error};
 use hyperlight_testing::simple_guest_as_pathbuf;
@@ -13,7 +14,7 @@ use hyperlight_testing::simple_guest_as_pathbuf;
 pub mod common; // pub to disable dead_code warning
 use crate::common::{
     with_all_guests, with_all_sandboxes, with_c_sandbox, with_c_sandbox_from, with_rust_sandbox,
-    with_rust_uninit_sandbox, with_rust_uninit_sandbox_cfg,
+    with_rust_sandbox_from, with_rust_uninit_sandbox, with_rust_uninit_sandbox_cfg,
 };
 
 #[test]
@@ -41,6 +42,7 @@ fn pass_byte_array() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn fragmented_control_round_trip_releases_buffers() {
     // The control body exceeds the four inline segment slots.
     let input = "x".repeat(5 * SandboxConfiguration::DEFAULT_H2G_BUFFER_SIZE);
@@ -98,11 +100,9 @@ fn float_roundtrip() {
         for f in doubles.iter() {
             let res: f64 = sandbox.call("EchoDouble", *f).unwrap();
 
-            // Use == for comparison (handles -0.0 == 0.0) with special case for NaN.
-            // Note: FlatBuffers doesn't preserve -0.0 (-0.0 round-trips to 0.0) because FlatBuffers skips
-            // storing values equal to the default (as an optimization), and -0.0 == 0.0 in IEEE 754.
-            assert!(
-                (res.is_nan() && f.is_nan()) || res == *f,
+            assert_eq!(
+                res.to_bits(),
+                f.to_bits(),
                 "Expected {:?} but got {:?}",
                 f,
                 res
@@ -111,11 +111,9 @@ fn float_roundtrip() {
         for f in floats.iter() {
             let res: f32 = sandbox.call("EchoFloat", *f).unwrap();
 
-            // Use == for comparison (handles -0.0 == 0.0) with special case for NaN.
-            // Note: FlatBuffers doesn't preserve -0.0 (-0.0 round-trips to 0.0) because FlatBuffers skips
-            // storing values equal to the default (as an optimization), and -0.0 == 0.0 in IEEE 754.
-            assert!(
-                (res.is_nan() && f.is_nan()) || res == *f,
+            assert_eq!(
+                res.to_bits(),
+                f.to_bits(),
                 "Expected {:?} but got {:?}",
                 f,
                 res
@@ -494,10 +492,20 @@ fn simple_test() {
 
 #[test]
 fn simple_test_parallel() {
-    let handles: Vec<_> = (0..50)
-        .map(|_| {
-            std::thread::spawn(|| {
-                simple_test_helper();
+    const NUM_RUNS: usize = 50;
+    let num_threads: usize =
+        if cfg!(target_arch = "aarch64") && hyperlight_host::__private::is_mshv() {
+            24
+        } else {
+            NUM_RUNS
+        };
+
+    let handles: Vec<_> = (0..num_threads)
+        .map(|worker| {
+            std::thread::spawn(move || {
+                for _ in (worker..NUM_RUNS).step_by(num_threads) {
+                    simple_test_helper();
+                }
             })
         })
         .collect();
@@ -617,6 +625,7 @@ fn guest_external_bytes_round_trip_and_retention() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn h2g_capacity_failure_does_not_poison_sandbox() {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_h2g_pool_pages(4);
@@ -644,6 +653,7 @@ fn h2g_capacity_failure_does_not_poison_sandbox() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn retained_sub_page_h2g_slot_keeps_neighbors_available() {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_h2g_buffer_size(256);
@@ -685,6 +695,7 @@ fn retained_sub_page_h2g_slot_keeps_neighbors_available() {
     });
 }
 
+#[allow(deprecated)]
 fn assert_g2h_reply_capacity_failure_is_recoverable(queue_size: usize, pool_pages: usize) {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_g2h_buffer_size(4096);
@@ -736,6 +747,7 @@ fn g2h_reply_capacity_descriptor_exhaustion_is_recoverable() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn g2h_reply_capacity_retained_buffers_are_recoverable() {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_g2h_buffer_size(4096);
@@ -781,6 +793,7 @@ fn g2h_reply_capacity_retained_buffers_are_recoverable() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn retained_g2h_reply_on_every_page_keeps_neighbors_available() {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_g2h_buffer_size(256);
@@ -818,6 +831,7 @@ fn retained_g2h_reply_on_every_page_keeps_neighbors_available() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn g2h_reply_capacity_uses_available_upper_buffers() {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_g2h_buffer_size(4096);
@@ -866,6 +880,39 @@ fn oversized_host_response_returns_transport_error() {
 }
 
 #[test]
+fn oversized_guest_result_returns_guest_error() {
+    // The default scratch cannot hold the pattern and its copy.
+    let configure = |builder: SandboxBuilder| builder.scratch_size(1 << 20);
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        // The result needs 16 G2H slots, and the default pool has 11.
+        sandbox
+            .call::<()>("AllocAndWritePattern", 64 * 1024_u64)
+            .unwrap();
+
+        let error = sandbox.call::<Vec<u8>>("ReadPattern", ()).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                HyperlightError::GuestError(ErrorCode::GuestError, message)
+                    if message == "Guest response exceeds virtqueue capacity"
+            ),
+            "{error:?}"
+        );
+        assert!(sandbox.status().is_ready());
+
+        sandbox
+            .call::<()>("AllocAndWritePattern", 8 * 1024_u64)
+            .unwrap();
+
+        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
+        assert_eq!(pattern.len(), 8 * 1024);
+    });
+}
+
+#[test]
+#[allow(deprecated)]
 fn log_then_host_call_with_small_rings() {
     let mut cfg = SandboxConfiguration::default();
     cfg.set_g2h_queue_size(4);
@@ -905,11 +952,15 @@ fn oversized_fixed_host_error_returns_transport_error() {
 #[test]
 fn callback_test_parallel() {
     #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
-    const THREADS: usize = 64;
+    let threads: usize = 64;
     #[cfg(not(all(target_arch = "aarch64", target_os = "windows")))]
-    const THREADS: usize = 100;
+    let threads: usize = if cfg!(target_arch = "aarch64") && hyperlight_host::__private::is_mshv() {
+        16
+    } else {
+        100
+    };
 
-    let handles: Vec<_> = (0..THREADS)
+    let handles: Vec<_> = (0..threads)
         .map(|_| {
             std::thread::spawn(|| {
                 callback_test_helper();

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using Hyperlight.Component;
@@ -19,6 +18,12 @@ sealed class SandboxException(string message) : Exception(message);
 sealed unsafe class TestSandbox : IGuestCaller, IHostFunctionRegistry, IDisposable
 {
     private const string Lib = "hyperlight_csharp_test_native";
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void HostCallback(nint context, Bytes* args, nuint count, nint result);
+
+    // Native registrations can outlive the call that creates them.
+    private static readonly HostCallback Callback = Invoke;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Bytes
@@ -42,7 +47,7 @@ sealed unsafe class TestSandbox : IGuestCaller, IHostFunctionRegistry, IDisposab
 
     [DllImport(Lib)]
     private static extern OwnedBytes hltest_register(
-        SandboxHandle sandbox, Bytes name, nuint count, delegate* unmanaged<nint, Bytes*, nuint, nint, void> function, nint context);
+        SandboxHandle sandbox, Bytes name, nuint count, HostCallback function, nint context);
 
     [DllImport(Lib)]
     private static extern void hltest_host_result(nint result, Bytes bytes, byte ok);
@@ -57,9 +62,7 @@ sealed unsafe class TestSandbox : IGuestCaller, IHostFunctionRegistry, IDisposab
     private static extern void hltest_bytes_free(OwnedBytes bytes);
 
     /// <summary>Path of the witguest binary for this build profile.</summary>
-    public static string WitGuest => typeof(TestSandbox).Assembly
-        .GetCustomAttributes<AssemblyMetadataAttribute>()
-        .Single(a => a.Key == "WitGuest").Value!;
+    public static string WitGuest => Path.Combine(AppContext.BaseDirectory, "witguest");
 
     /// <summary>
     /// The native sandbox. P/Invoke keeps it alive for the duration of
@@ -104,7 +107,7 @@ sealed unsafe class TestSandbox : IGuestCaller, IHostFunctionRegistry, IDisposab
         var name = Encoding.UTF8.GetBytes(function);
         fixed (byte* p = name)
         {
-            Check(hltest_register(_sandbox, new Bytes { Ptr = p, Len = (nuint)name.Length }, (nuint)parameterCount, &Invoke, GCHandle.ToIntPtr(handle)));
+            Check(hltest_register(_sandbox, new Bytes { Ptr = p, Len = (nuint)name.Length }, (nuint)parameterCount, Callback, GCHandle.ToIntPtr(handle)));
         }
     }
 
@@ -164,7 +167,6 @@ sealed unsafe class TestSandbox : IGuestCaller, IHostFunctionRegistry, IDisposab
     }
 
     // Exceptions must not cross into native code, so they become error results.
-    [UnmanagedCallersOnly]
     private static void Invoke(nint context, Bytes* args, nuint count, nint result)
     {
         byte[] bytes;

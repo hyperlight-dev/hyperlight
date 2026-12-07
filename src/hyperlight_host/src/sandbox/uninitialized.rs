@@ -18,6 +18,7 @@ use crate::func::{ParameterTuple, SupportedReturnType};
 use crate::log_build_details;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::ExclusiveSharedMemory;
+#[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, Sandbox, new_error};
 
@@ -32,6 +33,8 @@ use crate::{Result, Sandbox, new_error};
 ///
 /// The virtual machine is not created until you call [`evolve`](Self::evolve) to transform
 /// this into an initialized [`Sandbox`].
+#[deprecated(since = "0.18.0", note = "use SandboxBuilder to create sandboxes")]
+#[allow(deprecated)]
 pub struct UninitializedSandbox {
     /// Registered host functions
     pub(crate) host_funcs: Arc<Mutex<FunctionRegistry>>,
@@ -47,6 +50,7 @@ pub struct UninitializedSandbox {
     pub(crate) pending_file_mappings: Vec<super::file_mapping::PreparedFileMapping>,
 }
 
+#[allow(deprecated)]
 impl Debug for UninitializedSandbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UninitializedSandbox")
@@ -79,11 +83,12 @@ impl GuestBinary {
     }
 }
 
+#[allow(deprecated)]
 impl UninitializedSandbox {
     // Creates a new uninitialized sandbox from a pre-built snapshot.
     // Note that since memory configuration is part of the snapshot the only configuration
-    // that can be changed (from the original snapshot) is the configuration defines the behaviour of
-    // `InterruptHandler` on Linux.
+    // that can be changed (from the original snapshot) is the memory reset strategy and the
+    // configuration that defines the behaviour of `InterruptHandler` on Linux.
     //
     // This is ok for now as this is not a public function
     fn from_snapshot(snapshot: Arc<Snapshot>, cfg: Option<SandboxConfiguration>) -> Result<Self> {
@@ -110,7 +115,7 @@ impl UninitializedSandbox {
             pending_file_mappings: Vec::new(),
         };
 
-        crate::debug!("Sandbox created:  {:#?}", sandbox);
+        tracing::debug!("Sandbox created:  {:#?}", sandbox);
 
         Ok(sandbox)
     }
@@ -276,6 +281,7 @@ fn check_windows_version() -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::sync::Arc;
     use std::sync::mpsc::channel;

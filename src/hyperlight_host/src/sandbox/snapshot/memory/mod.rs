@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use hyperlight_common::vmem::PAGE_SIZE;
 
+use super::file::digest::BlobHash;
 use crate::mem::layout::SandboxMemoryLayout;
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemory};
 use crate::{Result, new_error};
@@ -38,6 +39,11 @@ pub(crate) const MAX_SNAPSHOT_LAYERS: usize = 30;
 /// Layer ranges never overlap.
 #[derive(Debug)]
 pub(crate) struct SnapshotMemory {
+    /// Identity of the whole snapshot, not any individual blob. Metadata-only
+    /// copies share this object and retain the same identity.
+    pub(super) id: uuid::Uuid,
+    /// Trusted whole-snapshot ancestor IDs, independent of retained layers.
+    pub(super) bases: Vec<uuid::Uuid>,
     /// Blobs with guest data, sorted by start GPA, which lookups binary
     /// search.
     layers: Box<[Arc<SnapshotBlob>]>,
@@ -56,6 +62,7 @@ pub(crate) struct SnapshotBlob {
     memory: ReadonlySharedMemory,
     gpa_start: u64,
     page_table_len: usize,
+    pub(super) hash: BlobHash,
 }
 
 impl SnapshotBlob {
@@ -96,6 +103,7 @@ impl SnapshotBlob {
             memory,
             gpa_start,
             page_table_len,
+            hash: BlobHash::default(),
         })
     }
 
@@ -128,8 +136,18 @@ impl SnapshotBlob {
 
 impl SnapshotMemory {
     pub(crate) fn new(
+        layers: Box<[Arc<SnapshotBlob>]>,
+        page_tables: Arc<SnapshotBlob>,
+    ) -> Result<Self> {
+        Self::new_with_provenance(layers, page_tables, uuid::Uuid::new_v4(), Vec::new())
+    }
+
+    /// Assembles memory with the snapshot's validated persisted provenance.
+    pub(super) fn new_with_provenance(
         mut layers: Box<[Arc<SnapshotBlob>]>,
         page_tables: Arc<SnapshotBlob>,
+        id: uuid::Uuid,
+        bases: Vec<uuid::Uuid>,
     ) -> Result<Self> {
         if layers.is_empty() {
             return Err(new_error!("snapshot has no layers"));
@@ -164,9 +182,17 @@ impl SnapshotMemory {
         }
 
         Ok(Self {
+            id,
+            bases,
             layers,
             page_tables,
         })
+    }
+
+    pub(super) fn inherit_base(&mut self, base: &Self) {
+        // Validated bases are unique and exclude the base's own ID.
+        self.bases.clone_from(&base.bases);
+        self.bases.push(base.id);
     }
 
     /// Builds a one-layer snapshot from `memory`, which holds guest data

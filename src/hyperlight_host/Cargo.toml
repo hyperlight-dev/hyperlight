@@ -2,7 +2,7 @@
 name = "hyperlight-host"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.95"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -27,7 +27,6 @@ goblin = { version = "0.10", default-features = false, features = ["std", "elf32
 rand = { version = "0.10" }
 cfg-if = { version = "1.0.4" }
 libc = { version = "0.2.186" }
-flatbuffers = "25.12.19"
 framehop = { version = "0.16.0", optional = true }
 fallible-iterator = { version = "0.3.0", optional = true }
 blake3 = "1.8.5"
@@ -44,13 +43,13 @@ hyperlight-common = { workspace = true, default-features = true, features = [ "s
 hyperlight-guest-tracing = { workspace = true, default-features = true, optional = true }
 crossbeam-channel = "0.5.15"
 thiserror = "2.0.18"
-chrono = { version = "0.4", optional = true }
+jiff = { version = "1.0", optional = true }
 anyhow = "1.0"
 metrics = "0.24.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 elfcore = { version = "2.0", optional = true }
-uuid = { version = "1.23.3", features = ["v4"] }
+uuid = { version = "1.23.3", features = ["v4", "serde"] }
 oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 sha2 = "0.11"
 hex = "0.4"
@@ -75,7 +74,7 @@ windows = { version = "0.62", features = [
 windows-sys = { version = "0.61", features = ["Win32"] }
 windows-result = "0.4"
 rust-embed = { version = "8.11.0", features = ["debug-embed", "include-exclude", "interpolate-folder-path"] }
-windows-version = "0.1"
+windows-version = "0.100"
 lazy_static = "1.4.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -94,7 +93,7 @@ tracing-serde = "0.2.0"
 serial_test = "4.0.1"
 hyperlight-testing = { workspace = true }
 env_logger = "0.11.10"
-tracing-forest = { version = "0.3.1", features = ["uuid", "chrono", "smallvec", "serde", "env-filter"] }
+tracing-forest = { version = "0.3.1", features = ["uuid", "smallvec", "serde", "env-filter"] }
 tracing = "0.1.44"
 tracing-subscriber = {version = "0.3.23", features = ["std", "env-filter"]}
 tracing-opentelemetry = "0.34.0"
@@ -122,24 +121,25 @@ proc-maps = "0.5.0"
 [build-dependencies]
 anyhow = { version = "1.0.102" }
 cfg_aliases = "0.2.1"
-built = { version = "0.8.1", optional = true, features = ["chrono", "git2"] }
+built = { version = "0.9", optional = true, features = ["jiff"] }
 bindgen = { version = "0.73", features = ["prettyplease"] }
 cc = "1.2"
 
 [features]
 default = ["kvm", "mshv3", "hvf", "build-metadata"]
+streams = ["hyperlight-common/streams"]
 function_call_metrics = []
-executable_heap = []
-# This feature enables printing of debug information to stdout in debug builds
-print_debug = []
 # Dumps the VM state to a file on unexpected errors or crashes. The path of the file will be printed on stdout and logged.
-crashdump = ["dep:chrono", "dep:elfcore"]
+crashdump = ["dep:jiff", "dep:elfcore"]
 trace_guest = ["dep:opentelemetry", "dep:tracing-opentelemetry", "dep:hyperlight-guest-tracing", "hyperlight-common/trace_guest"]
 mem_profile = [ "trace_guest", "dep:framehop", "dep:fallible-iterator", "hyperlight-common/mem_profile" ]
 kvm = ["dep:kvm-bindings", "dep:kvm-ioctls"]
 mshv3 = ["dep:mshv-bindings", "dep:mshv-ioctls"]
 hvf = []
+# Deprecated. Requires acknowledge-hw-interrupts-removal.
 hw-interrupts = []
+# Acknowledges the planned removal. Enables no functionality on its own.
+acknowledge-hw-interrupts-removal = []
 # This enables easy debug in the guest
 gdb = ["dep:gdbstub", "dep:gdbstub_arch"]
 fuzzing = ["hyperlight-common/fuzzing"]

@@ -5,23 +5,105 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
-* Add `Sandbox::recreate()`, which rebuilds a sandbox's VM and memory from a snapshot. It recovers unrecoverable sandboxes and keeps configuration, host functions, and interrupt handles by @ludfjig in https://github.com/hyperlight-dev/hyperlight/pull/1751
+* `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
+  and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
+  reports normalized settings for each direction.
+* `SandboxBuilder` exposes interrupt retry delay settings on macOS with HVF.
+* `SandboxBuilder::shared_mem_size`, the size of the region that guest
+  addresses passed to `mapped_file_cow` must avoid.
+* Cross-boundary byte streams require the `streams` Cargo feature on `hyperlight-host` and `hyperlight-guest-bin`. It is off by default. Poisoning the sandbox wakes stream waiters, closes host writes, and aborts unfinished reads after their buffered bytes.
+* Add `hyperlight_guest::stream::produce`, which returns a stream reader and fills the stream in a guest task. The task lends the writer to an async closure. `Ok` closes the stream, `Err` aborts it, and closing the reader drops the closure's future. A guest function call polls ready tasks after the function returns. `hyperlight_guest::stream` re-exports the stream endpoints.
+* Add `Sandbox::block_on`, which runs a future on the calling thread and drives stream traffic and ready guest tasks until it completes. The future returns `Result<T, E>`, and sandbox failures convert into `E`. `InterruptHandle::kill()` ends the drive, and poisons the sandbox only when it interrupts the guest. `hyperlight_host::stream` re-exports the stream endpoints.
+* Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
+* Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 
 ### Changed
+* **Breaking:** `SandboxBuilder` queue methods and constants use
+  `host_to_guest` and `guest_to_host` direction names.
+* `SandboxBuilder` exposes sandbox configuration defaults.
+  `SandboxConfiguration`, `UninitializedSandbox` and
+  `MultiUseSandbox::from_snapshot` are deprecated.
+* **Breaking:** Function calls, results and their values are not `Clone`, since a value can hold a stream reader. `SupportedParameterType`, `SupportedReturnType` and `ParameterTuple` do not require `Clone`. `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue` have `StreamReader` variants.
+* **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
+* `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
+* A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
+* **Breaking:** Snapshots use ABI 13 and config v7. Regenerate earlier snapshots.
+* `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
+  by reusing matching memory layers from the supplied snapshot.
+* `Snapshot::compact` accepts only a declared ancestor as its base.
+  Compacting without a base clears ancestry.
+* Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
+  declared digests. Checked saves reject content mismatches without repair.
+
+## [v0.20.0] - 2026-12-09
+
+### Added
+* Add .NET Framework 4.7.2 support to generated C# component bindings.
+* ARM64 guests support CPUs without LSE atomics when built with `-C target-feature=-lse`.
+* Add `SandboxBuilder::memory_reset_strategy` and sandbox configuration support for tuning snapshot restore and subsequent guest call performance.
+* Add `HYPERLIGHT_SURROGATE_EXTRACT_DIR` to configure the surrogate extraction directory on Windows.
+* Add `Sandbox::recreate()`, which rebuilds a sandbox's VM and memory from a snapshot. It recovers unrecoverable sandboxes and keeps configuration, host functions, and interrupt handles by @ludfjig in https://github.com/hyperlight-dev/hyperlight/pull/1751
+* Add ARM64 Linux MSHV support by @cshung in https://github.com/hyperlight-dev/hyperlight/pull/1626
+* Add `Snapshot::compact`, which packs a snapshot's live pages into a single memory layer. Pass a base snapshot to keep the layers the two share and pack the rest into at most one new layer.
+
+### Changed
+* Map WIT `char` to `Hyperlight.Component.UnicodeScalar` in generated C# bindings.
+* Use `jiff` for crash-dump and build timestamps.
+* `hyperlight-host` requires Rust 1.95.
+* `Snapshot::save` caches memory-layer hashes and trusts existing same-length
+  regular blobs by their content-addressed filenames without verifying their
+  contents. Callers must keep blobs immutable. Use the new
+  `Snapshot::checked_save` to recompute hashes, verify existing blobs, and
+  atomically repair mismatched contents.
+* **Breaking:** Snapshots use ABI 12. Guests must be rebuilt and existing
+  snapshots regenerated. Capture and restore provide full H2G bootstrap
+  capacity before guest entry, independent of retained buffers. Snapshot
+  capture runs on the host while the guest is stopped.
+  On-disk snapshots store transport geometry. Loading rebuilds the ring images.
+  The checkpoint request, `prepare_snapshot`, `VirtqProducer::reclaim_slots`,
+  and queue reset APIs are removed.
+* `Snapshot::save` no longer synchronously flushes files to stable storage.
+  Callers requiring power-loss durability must sync the snapshot files and
+  directory hierarchy themselves after saving.
+* **Breaking:** In the guest libc bindings, `timeval.tv_usec` is now
+  `suseconds_t` (`i32`) instead of `c_long`. Use `suseconds_t` for values assigned
+  to the field, or convert existing `c_long` values with
+  `suseconds_t::try_from(value)`.
 * **Breaking:** Snapshots use ABI 10 and config schema v6. Guests must be rebuilt
   and existing snapshots regenerated. Guest entry takes the random seed, host
   page size, and log level.
+* **Breaking:** Encode function calls with serde/postcard instead of FlatBuffers.
+* Stop resetting guest FPU state between guest calls to improve performance.
+* Align scratch memory of 2 MiB or more with its guest address on Linux so
+  KVM and MSHV can map it with 2 MiB pages when transparent huge pages are set
+  to `always`. First heap use is up to 10× faster on KVM.
+
+### Deprecated
+* The `hw-interrupts` feature is deprecated and we plan to remove it.
+  If you need it, please let us know at
+  https://github.com/hyperlight-dev/hyperlight/issues/2144.
+  Building with it requires `acknowledge-hw-interrupts-removal`.
 
 ### Fixed
+* Fix surrogate process creation for Windows paths containing Unicode or spaces.
 * Fix restore on WHP not rewinding the guest TSC on hosts with `TSC_ADJUST` support.
 * HVF sandbox initialization accepts seeds that match Apple hypercall identifiers.
 * Host-written snapshot memory has instruction-cache coherence before guest execution.
+* Fix slow scratch zeroing on restore under KVM in default builds.
+* Fix C# component bindings keeping an entry for every resource handle passed to or from the guest.
 
 ### Removed
 * **Breaking:** `SandboxBuilder::init_data`, `GuestEnvironment`, `GuestBlob`,
   `GuestHandle`, `HyperlightPEB`, and `read_n_bytes_from_user_memory`.
   Pass startup data through a host function and retain its `ByteChunks` reply.
   `UninitializedSandbox::new` takes a `GuestBinary`.
+* Remove Git details from build logs. These were not shipped on crates.io.
+* Remove the `print_debug` feature and `hyperlight_host::debug!`. Use `tracing::debug!` instead.
+* Breaking: Remove the `executable_heap` feature. To run code from the guest
+  heap, write it, then map its pages executable with
+  `hyperlight_guest_bin::paging::modify_mapping`. Flush them with
+  `paging::barrier::downgrade_in_place`. On aarch64, also sync the instruction
+  cache before running the code.
 
 ## [v0.19.0] - 2026-11-04
 
@@ -31,6 +113,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `hyperlight-component-csharp` crate for generating C# host bindings from WIT worlds by @ludfjig in https://github.com/hyperlight-dev/hyperlight/pull/1946
 
 ### Changed
+
 * Core dumps no longer record the guest binary path. The process name and command line are always `<unknown>`, as they already were for sandboxes created from snapshots by @ludfjig in https://github.com/hyperlight-dev/hyperlight/pull/1975
 
 * **Breaking:** Generated libc bindings use `usize` for `size_t` arguments and return values, including `strlen` and `memcpy`. Rust callers that use `u64` or `c_ulong` need explicit conversions. The C ABI is unchanged.
@@ -480,7 +563,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The Initial Hyperlight Release 🎉 
 
 
-[Prerelease]: <https://github.com/hyperlight-dev/hyperlight/compare/v0.19.0...HEAD>
+[Prerelease]: <https://github.com/hyperlight-dev/hyperlight/compare/v0.20.0...HEAD>
+[v0.20.0]: <https://github.com/hyperlight-dev/hyperlight/compare/v0.19.0...v0.20.0>
 [v0.19.0]: <https://github.com/hyperlight-dev/hyperlight/compare/v0.18.0...v0.19.0>
 [v0.18.0]: <https://github.com/hyperlight-dev/hyperlight/compare/v0.17.0...v0.18.0>
 [v0.17.0]: <https://github.com/hyperlight-dev/hyperlight/compare/v0.16.0...v0.17.0>

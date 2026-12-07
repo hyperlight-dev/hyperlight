@@ -7,7 +7,7 @@ existing snapshots loadable, or while rejecting them with a clear error.
 
 ## What is versioned
 
-A snapshot carries four independently evolvable version markers:
+A snapshot carries three independently evolvable version markers:
 
 * **Memory blob ABI**, `SNAPSHOT_ABI_VERSION` (a `u32` inside the
   config blob, defined in
@@ -23,22 +23,17 @@ A snapshot carries four independently evolvable version markers:
   `MT_SNAPSHOT_CURRENT`. This is the on-wire format of the snapshot
   blob: framing, section ordering, alignment, dirty/zero-page elision,
   anything about how the bytes are packed inside the OCI layer.
-* **Transport blob encoding**, `MT_TRANSPORT_V1`
-  (`application/vnd.hyperlight.snapshot.transport.v1`), aliased as
-  `MT_TRANSPORT_CURRENT`. This is the binary encoding of canonical
-  virtqueue state stored outside the memory layer.
-* **Config schema**, `MT_CONFIG_V6`
-  (`application/vnd.hyperlight.snapshot.config.v6+json`), aliased as
+* **Config schema**, `MT_CONFIG_V7`
+  (`application/vnd.hyperlight.snapshot.config.v7+json`), aliased as
   `MT_CONFIG_CURRENT`. This is the JSON shape of the config blob:
   field names, types, required vs optional, the descriptors the loader
   needs in order to reconstruct the sandbox (memory sizes, buffer
   sizes, `abi_version`, `hyperlight_version`, etc.). Renaming a field,
   changing its type, or adding a required field is a schema change and
   bumps this constant. Version 4 describes snapshot blobs, the blob with
-  the page tables, and transport geometry, and requires a transport
-  layer. Version 5 drops the heap size. Version 6 contains code and scratch
-  geometry without init-data fields. Config v1 to v5 are incompatible
-  with the current ABI.
+  the page tables, and transport geometry. Version 5 drops the heap size.
+  Version 6 contains code and scratch geometry without init-data fields.
+  Version 7 adds a required snapshot ID and optional inherited base IDs.
 
 ABI 6 requires checkpoint readiness after guest initialization and permits
 H2G prefill to omit retained slots. Earlier snapshots must be regenerated.
@@ -56,6 +51,19 @@ be regenerated.
 ABI 10 contains no PEB or init-data region. Guest entry takes the random seed,
 host page size, and log level. Earlier snapshots must be regenerated.
 
+ABI 11 encodes control data with postcard and carries its length in a 16-byte
+message header. Earlier snapshots must be regenerated.
+
+ABI 12 generates deterministic queue bootstrap images from the saved transport
+layout. Capture and restore install empty G2H and fully prefilled H2G rings.
+Guest entry reconstructs ownership without changing host-written data.
+The mailbox reports initialization readiness.
+Snapshot capture runs on the host while the guest is stopped. Earlier snapshots
+must be regenerated.
+
+ABI 13 requires config v7. Regenerate earlier snapshots. The guest ABI and
+memory-layer encoding are unchanged.
+
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
 
@@ -71,14 +79,9 @@ records it for diagnostics and does not gate loading on it.
 The optional `metadata` field stores application-owned values by namespace.
 Writers omit an empty map, and readers treat a missing field as empty.
 
-## Compatibility cleanup
-
-Record compatibility paths here when a future hard snapshot break can remove
-them.
-
 ## Enforcement
 
-The format is large and easy to change by accident. Two mechanisms
+The format is large and easy to change by accident. Three mechanisms
 catch a change to it so reviewers do not have to spot every break by
 eye, and so a developer who breaks the format unintentionally finds
 out at build time rather than in production.
@@ -87,9 +90,18 @@ Compile-time tripwires in
 [src/hyperlight_host/src/sandbox/snapshot/tripwires.rs](../src/hyperlight_host/src/sandbox/snapshot/tripwires.rs)
 hold a copy of every value that defines the format:
 `SNAPSHOT_ABI_VERSION`, the snapshot and config media-type strings, the
-OCI layout version, every `OutBAction` and
-`VmAction` discriminant, and `BASE_ADDRESS`. If the source value
-drifts from the copy in `tripwires.rs`, the crate fails to compile.
+OCI layout version, every `OutBAction`, `VmAction` and `MsgKind`
+discriminant, `BASE_ADDRESS`, the STATUS flags, `MAX_STREAMS` and
+`MAX_TRANSFERS`. If the source value drifts from the copy in
+`tripwires.rs`, the crate fails to compile.
+A fixed-layout test in the same module pins the bootstrap ring bytes with
+architecture-specific SHA-256 hashes.
+
+Wire format tests in
+[src/hyperlight_common/src/flatbuffer_wrappers/abi_tests.rs](../src/hyperlight_common/src/flatbuffer_wrappers/abi_tests.rs)
+pin the encoded bytes of every host-guest message: the message header,
+function calls and results, guest logs and trace events. Snapshots
+contain guest code built against these encodings.
 
 The snapshot golden verify test
 (`cargo test -p hyperlight-host --test snapshot_goldens`) loads

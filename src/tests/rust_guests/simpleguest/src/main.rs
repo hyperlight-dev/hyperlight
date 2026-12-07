@@ -20,8 +20,8 @@ use core::alloc::Layout;
 use core::ffi::c_char;
 use core::hint::black_box;
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicBool, AtomicU32};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
@@ -33,6 +33,7 @@ use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::vmem::{BasicMapping, MappingKind, PAGE_SIZE};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::exit::{abort_with_code, abort_with_code_and_message};
+use hyperlight_guest::stream::{self, StreamError, StreamReader};
 #[cfg(target_arch = "x86_64")]
 use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
@@ -503,6 +504,130 @@ fn release_host_byte_chunks() -> i32 {
     }
 }
 
+/// Return a reader of `data`. The producer closes the stream, or aborts it when `abort` is set.
+#[guest_function("StreamBytes")]
+fn stream_bytes(data: Vec<u8>, abort: bool) -> StreamReader<u8> {
+    stream::produce(async move |writer| {
+        writer.write_all(&data).await?;
+
+        if abort {
+            Err(StreamError::Aborted)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Return a reader of the bytes read from `input`.
+#[guest_function("EchoStream")]
+fn echo_stream(mut input: StreamReader<u8>) -> StreamReader<u8> {
+    stream::produce(async move |output| {
+        while let Some(chunk) = input.read_chunk().await? {
+            output.write_chunk(chunk).await?;
+        }
+
+        Ok::<_, StreamError>(())
+    })
+}
+
+/// Fill a window, then panic after the host returns credit.
+#[guest_function("StreamPanic")]
+fn stream_panic() -> StreamReader<u8> {
+    let len = hyperlight_common::stream::DEFAULT_WINDOW.get() as usize + 1;
+    let data = vec![0; len];
+
+    stream::produce::<_, StreamError>(async move |writer| {
+        writer.write_all(&data).await?;
+        panic!("stream task panic");
+    })
+}
+
+/// Return a reader of `len` bytes. Byte `i` is `i % 251`, so windows do not repeat the pattern.
+/// The producer builds a chunk at a time, so guest memory stays bounded for any `len`.
+#[guest_function("StreamPattern")]
+fn stream_pattern(len: u32) -> StreamReader<u8> {
+    const CHUNK_LEN: u32 = 4096;
+
+    stream::produce(async move |writer| {
+        let mut start = 0;
+
+        while start < len {
+            let end = len.min(start.saturating_add(CHUNK_LEN));
+            let chunk: Vec<u8> = (start..end).map(|i| (i % 251) as u8).collect();
+            writer.write_chunk(chunk.into()).await?;
+            start = end;
+        }
+
+        Ok::<_, StreamError>(())
+    })
+}
+
+/// The `StreamThenWait` producers that have not dropped.
+static LIVE_PRODUCERS: AtomicU32 = AtomicU32::new(0);
+
+/// Counts in [`LIVE_PRODUCERS`] until dropped.
+struct LiveProducer;
+
+impl LiveProducer {
+    fn new() -> Self {
+        LIVE_PRODUCERS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for LiveProducer {
+    fn drop(&mut self) {
+        LIVE_PRODUCERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Return a reader of `data`. The producer then waits until the reader closes.
+#[guest_function("StreamThenWait")]
+fn stream_then_wait(data: Vec<u8>) -> StreamReader<u8> {
+    let live = LiveProducer::new();
+
+    stream::produce(async move |writer| {
+        let _live = live;
+        writer.write_all(&data).await?;
+        core::future::pending::<core::result::Result<(), StreamError>>().await
+    })
+}
+
+#[guest_function("LiveProducers")]
+fn live_producers() -> u32 {
+    LIVE_PRODUCERS.load(Ordering::Relaxed)
+}
+
+/// The reader of the `StartLocalTask` producer.
+static mut LOCAL_READER: Option<StreamReader<u8>> = None;
+
+/// Start a producer that never finishes, and keep its reader in the guest.
+#[guest_function("StartLocalTask")]
+fn start_local_task() {
+    let reader = stream::produce(async |_writer| {
+        core::future::pending::<core::result::Result<(), StreamError>>().await
+    });
+
+    // SAFETY: the guest is single threaded, so the static has no concurrent access.
+    unsafe { LOCAL_READER = Some(reader) };
+}
+
+/// Drop the `StartLocalTask` reader, which ends its producer in this call's turn.
+#[guest_function("StopLocalTask")]
+fn stop_local_task() {
+    // SAFETY: the guest is single threaded, so the static has no concurrent access.
+    unsafe { LOCAL_READER = None };
+}
+
+#[host_function("HostStream")]
+fn host_stream() -> Result<StreamReader<u8>>;
+
+/// Return the reader that the host function `HostStream` returns.
+#[guest_function("ForwardHostStream")]
+fn forward_host_stream() -> Result<StreamReader<u8>> {
+    host_stream()
+}
+
 #[guest_function("EchoI32")]
 fn echo_i32(v: i32) -> i32 {
     v
@@ -675,6 +800,31 @@ fn read_pattern() -> Vec<u8> {
     }
 }
 
+/// Buffer and generator state for [`heap_random_access`].
+static mut RANDOM_ACCESS: Option<(Vec<u64>, u64)> = None;
+
+/// Does `reads` dependent random reads from a `len`-byte heap buffer that the
+/// first call allocates. Each call continues the address sequence, so calls
+/// do not reuse cached lines. `len` must be a power of two of at least 8.
+#[guest_function("HeapRandomAccess")]
+fn heap_random_access(len: u64, reads: u64) -> u64 {
+    // SAFETY: the guest is single threaded, so the static has no concurrent access.
+    #[allow(static_mut_refs)]
+    let (buf, state) = unsafe {
+        RANDOM_ACCESS.get_or_insert_with(|| (vec![1u64; len as usize / 8], 0x9e37_79b9_7f4a_7c15))
+    };
+    let mask = buf.len() as u64 - 1;
+    let mut idx = 0u64;
+    for _ in 0..reads {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        // Each index depends on the previous load, so the loads cannot overlap.
+        idx = (buf[idx as usize] ^ *state) & mask;
+    }
+    idx
+}
+
 #[expect(
     clippy::empty_loop,
     reason = "This function is used to keep the CPU busy"
@@ -749,6 +899,46 @@ fn execute_on_heap() -> String {
         black_box(heap_fn); // avoid optimization when running in release mode
     }
     // will only reach this point if heap is executable
+    String::from("Executed on heap successfully")
+}
+
+/// Writes code to the heap, maps its pages executable, then runs it.
+#[guest_function("ExecuteOnHeapAfterMapping")]
+fn execute_on_heap_after_mapping() -> String {
+    // NO-OP followed by RET
+    let mut heap_memory = Box::new(
+        #[cfg(target_arch = "x86_64")]
+        [0x90u8, 0xC3],
+        #[cfg(target_arch = "aarch64")]
+        [0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6],
+    );
+    let code = heap_memory.as_mut_ptr();
+    let start = code as u64 & !(PAGE_SIZE as u64 - 1);
+    let end = (code as u64 + heap_memory.len() as u64).next_multiple_of(PAGE_SIZE as u64);
+    // SAFETY: the guest is single threaded, and the range covers only
+    // pages of this live allocation.
+    unsafe {
+        hyperlight_guest_bin::paging::modify_mapping(
+            start as *mut u8,
+            end - start,
+            |_, mapping| match mapping.kind {
+                MappingKind::Basic(bm) => MappingKind::Basic(BasicMapping {
+                    executable: true,
+                    ..bm
+                }),
+                kind => kind,
+            },
+        );
+    }
+    // Drop cached non-executable translations.
+    hyperlight_guest_bin::paging::barrier::downgrade_in_place(start..end);
+    dicachesync(code, heap_memory.len());
+    // SAFETY: the bytes are a NOP/RET sequence in executable memory.
+    unsafe {
+        let heap_fn: fn() = core::mem::transmute(code);
+        heap_fn();
+        black_box(heap_fn);
+    }
     String::from("Executed on heap successfully")
 }
 
@@ -1802,11 +1992,11 @@ fn dispatch(function_call: FunctionCall) -> Result<ReturnValue> {
 
     let result = call_host_function::<i32>(
         "HostPrint",
-        Some(Vec::from(&[ParameterValue::String(message.to_string())])),
+        Some(vec![ParameterValue::String(message.to_string())]),
         ReturnType::Int,
     )?;
     let function_name = function_call.function_name.clone();
-    let param_len = function_call.parameters.clone().unwrap_or_default().len();
+    let param_len = function_call.parameters.as_ref().map_or(0, Vec::len);
     let call_type = function_call.function_call_type().clone();
 
     if function_name != "ThisIsNotARealFunctionButTheNameIsImportant"

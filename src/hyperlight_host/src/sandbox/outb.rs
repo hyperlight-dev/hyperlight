@@ -9,14 +9,13 @@ use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError}
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
 use hyperlight_common::outb::{Exception, OutBAction};
-use hyperlight_common::transport::MsgKind;
-use hyperlight_common::virtq::ReplyChain;
+use hyperlight_common::transport::{MsgKind, PendingMessage};
 use tracing::{Span, instrument};
 
 use super::host_funcs::FunctionRegistry;
 #[cfg(feature = "mem_profile")]
 use crate::hypervisor::regs::CommonRegisters;
-use crate::mem::mgr::{ExecutionMode, SandboxMemoryManager};
+use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::HostSharedMemory;
 use crate::mem::virtq;
 #[cfg(feature = "mem_profile")]
@@ -36,8 +35,6 @@ pub enum HandleOutbError {
     InvalidPort(String),
     #[error("Failed to read host function call: {0}")]
     ReadHostFunctionCall(String),
-    #[error("Guest called a host function during a snapshot checkpoint")]
-    HostCallDuringCheckpoint,
     #[error("Failed to acquire lock at {0}:{1} - {2}")]
     LockFailed(&'static str, u32, String),
     #[error("Failed to write host function response: {0}")]
@@ -214,7 +211,6 @@ fn outb_virtq_call(
     host_funcs: &Arc<Mutex<FunctionRegistry>>,
 ) -> Result<(), HandleOutbError> {
     let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
-    let mode = mem_mgr.execution_mode;
 
     let Some(consumer) = mem_mgr.g2h_consumer.as_mut() else {
         return Err(HandleOutbError::ReadHostFunctionCall(
@@ -222,59 +218,30 @@ fn outb_virtq_call(
         ));
     };
 
-    // Drain entries, processing logs, until we find one call.
-    let (mut request, reply, header) = loop {
+    // Drain entries, processing logs and stream messages, until we find one call.
+    let (mut message, reply) = loop {
         let maybe_next = consumer.poll(max_recv_len).map_err(|error| {
             HandleOutbError::ReadHostFunctionCall(format!("G2H poll failed: {error}"))
         })?;
 
-        let Some((mut request, reply)) = maybe_next else {
+        let Some((request, reply)) = maybe_next else {
             // No entry can be a backpressure or prefill notification.
             return Ok(());
         };
 
-        let header = virtq::read_message_header(&mut request)
+        let message = virtq::RecvMessage::new(request)
             .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
-        if mode == ExecutionMode::Restricted && header.kind == MsgKind::Request {
-            return Err(HandleOutbError::HostCallDuringCheckpoint);
+        if message.kind() == MsgKind::Request {
+            break (message, reply);
         }
 
-        match header.kind {
-            MsgKind::Request => break (request, reply, header),
-            MsgKind::Log => {
-                if header.cid != 0 {
-                    return Err(HandleOutbError::ReadHostFunctionCall(
-                        "G2H log has a nonzero correlation ID".into(),
-                    ));
-                }
-
-                if !matches!(reply, ReplyChain::Ack(_)) {
-                    return Err(HandleOutbError::ReadHostFunctionCall(
-                        "G2H log has writable response buffers".into(),
-                    ));
-                }
-
-                let log = virtq::read_guest_log_data(&mut request)
-                    .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
-
-                emit_guest_log(&log);
-
-                consumer.complete(request, reply).map_err(|error| {
-                    HandleOutbError::ReadHostFunctionCall(format!(
-                        "G2H log completion failed: {error}"
-                    ))
-                })?;
-            }
-            kind => {
-                return Err(HandleOutbError::ReadHostFunctionCall(format!(
-                    "Expected G2H request, got {kind:?}"
-                )));
-            }
-        }
+        virtq::recv_one_way(consumer, &mut mem_mgr.mux, message, reply)
+            .map_err(|error| HandleOutbError::ReadHostFunctionCall(format!("{error:#}")))?;
     };
 
-    if header.cid == 0 {
+    let cid = message.cid();
+    if cid == 0 {
         return Err(HandleOutbError::ReadHostFunctionCall(
             "G2H request has correlation ID zero".into(),
         ));
@@ -286,7 +253,8 @@ fn outb_virtq_call(
         )
     })?;
 
-    let call = virtq::get_host_function_call(&mut request)
+    let call = message
+        .decode_call(&mut mem_mgr.mux)
         .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
     if call.function_call_type() != FunctionCallType::Host {
@@ -307,19 +275,48 @@ fn outb_virtq_call(
     let result = FunctionCallResult::new(result);
     let resp_capacity = resp.capacity();
 
+    // A reader that cannot transfer fails the call like a host function error. Dropping the
+    // result closes the reader. Only a failed Mux fails the error result too.
+    let mut pending = match PendingMessage::new_result(result, cid, &mut mem_mgr.mux) {
+        Ok(pending) => pending,
+        Err(err) => {
+            let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
+            let error = FunctionCallResult::new(Err(inner));
+
+            PendingMessage::new_result(error, cid, &mut mem_mgr.mux)
+                .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
+        }
+    };
+
     // Capacity is checked before writing, so an oversized result leaves the
     // chain untouched and can be replaced with a bounded transport error.
-    if !virtq::try_write_response(&mut resp, header.cid, &result)
-        .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
-    {
+    let published = {
+        let encoded = pending
+            .encode(&mut mem_mgr.encode_buffer)
+            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
+
+        virtq::try_write_response(&mut resp, &encoded)
+            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
+    };
+
+    if !published {
+        drop(pending);
+
         let fallback = FunctionCallResult::new(Err(GuestError::new(
             ErrorCode::HostFunctionError,
             "Host response exceeds virtqueue capacity".into(),
         )));
 
+        pending = PendingMessage::new_result(fallback, cid, &mut mem_mgr.mux)
+            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
+
+        let encoded = pending
+            .encode(&mut mem_mgr.encode_buffer)
+            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
+
         // The guest must receive a response for this correlation id. Failure
         // to fit even this small error makes the transport unusable.
-        if !virtq::try_write_response(&mut resp, header.cid, &fallback)
+        if !virtq::try_write_response(&mut resp, &encoded)
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
         {
             return Err(HandleOutbError::WriteHostFunctionResponse(format!(
@@ -328,8 +325,8 @@ fn outb_virtq_call(
         }
     }
 
-    consumer
-        .complete(request, resp)
+    pending
+        .settle(consumer.complete(message.into_chain(), resp))
         .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
 
     Ok(())

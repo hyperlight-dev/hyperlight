@@ -23,7 +23,7 @@ use crate::hypervisor::gdb::{
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{DebugError, DebugMemoryAccessError};
 use crate::hypervisor::regs::{
-    CommonDebugRegs, CommonFpu, CommonRegisters, CommonSpecialRegisters, MsrEntry, MsrResetState,
+    CommonDebugRegs, CommonRegisters, CommonSpecialRegisters, MsrEntry, MsrResetState,
 };
 #[cfg(kvm)]
 use crate::hypervisor::virtual_machine::kvm::KvmVm;
@@ -38,6 +38,7 @@ use crate::hypervisor::virtual_machine::{
 use crate::mem::memory_region::MemoryRegion;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory};
+#[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
@@ -52,7 +53,7 @@ type BoxedVm = Box<dyn VirtualMachine>;
 impl HyperlightVm {
     /// Create a new HyperlightVm instance (will not run vm until calling `initialise`)
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, deprecated)]
     pub(crate) fn new(
         snapshot_mem: SnapshotMemoryBacking<GuestSharedMemory>,
         scratch_mem: GuestSharedMemory,
@@ -280,20 +281,10 @@ impl HyperlightVm {
             .set_regs(&regs)
             .map_err(DispatchGuestCallError::SetupRegs)?;
 
-        // reset fpu
-        self.vm
-            .set_fpu(&CommonFpu::default())
-            .map_err(DispatchGuestCallError::SetupRegs)?;
-
-        let result = self
-            .run(mem_mgr, host_funcs)
-            .map_err(DispatchGuestCallError::Run);
-
-        // Clear the TLB flush flag only after run() returns. The guest
-        // may have been cancelled before it executed the flush.
+        self.run(mem_mgr, host_funcs)?;
         self.pending_tlb_flush = false;
 
-        result
+        Ok(())
     }
 
     /// Resets the following vCPU state:
@@ -846,7 +837,7 @@ pub(super) mod debug {
 }
 
 #[cfg(test)]
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, deprecated)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
@@ -856,7 +847,9 @@ mod tests {
     use super::*;
     #[cfg(kvm)]
     use crate::hypervisor::regs::FP_CONTROL_WORD_DEFAULT;
-    use crate::hypervisor::regs::{CommonSegmentRegister, CommonTableRegister, MXCSR_DEFAULT};
+    use crate::hypervisor::regs::{
+        CommonFpu, CommonSegmentRegister, CommonTableRegister, MXCSR_DEFAULT,
+    };
     use crate::hypervisor::virtual_machine::VirtualMachine;
     use crate::mem::layout::SandboxMemoryLayout;
     use crate::mem::memory_region::MemoryRegionFlags;

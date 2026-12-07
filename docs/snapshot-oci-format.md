@@ -8,6 +8,27 @@ Only a snapshot taken after the guest has run can be persisted. Such a
 snapshot carries the captured vCPU registers needed to resume a call.
 `Snapshot::save` rejects a pre-init snapshot.
 
+`Snapshot::compact(None)` packs live memory pages into a single layer.
+`Snapshot::compact(Some(&base))` retains referenced immutable layers identical
+to the base and packs other live pages into at most one new layer. Base matching
+uses the layer's address, geometry, and complete blob contents, so a separately
+loaded base works too. The base must be a declared ancestor with the same
+memory layout. The result keeps only that base and its ancestors in `bases`.
+Compacting without a base clears `bases`.
+
+Compaction leaves its inputs unchanged and preserves execution state, metadata,
+transport state, page-table topology, and cached hashes of retained layers.
+Repacked memory gets a fresh hash on its first ordinary save.
+Packed layers are placed to preserve the loader's guest-code GPA-span bound
+without keeping unused code bytes. If retained base layers alone fall short
+and all live pages are already retained, one zero-filled host page supplies
+the required span.
+It does not change the file format:
+save and restore the result normally. Saving includes every required blob,
+including preserved base blobs; omitting or sharing those blobs during transport
+is the caller's responsibility. Compaction copies live non-base pages and is
+explicit rather than automatically performed on every snapshot.
+
 [OCI Image Layout]: https://github.com/opencontainers/image-spec/blob/main/image-layout.md
 
 ## Directory layout
@@ -24,38 +45,48 @@ path/
     <config-digest>                   Hyperlight config JSON
     <data-digest>                     one raw blob per snapshot blob:
                                       guest data, then page tables
-    <transport-digest>                canonical virtqueue rings
 ```
 
-Four blob kinds per tag:
+Three blob kinds per tag:
 
 * **manifest** (`application/vnd.oci.image.manifest.v1+json`). Tiny JSON
-  pointer record selected via `index.json`. References one config,
-  the snapshot blobs, and one transport layer by digest.
-* **config** (`application/vnd.hyperlight.snapshot.config.v6+json`). The
+  pointer record selected via `index.json`. References one config and the
+  snapshot blobs by digest.
+* **config** (`application/vnd.hyperlight.snapshot.config.v7+json`). The
   snapshot descriptor: arch, hypervisor, CPU vendor, ABI version,
   resume address and captured registers, memory and transport layout,
   registered host functions, the start address, data length, and page-table
   length of each blob, the blob with the page tables for a restore, snapshot
-  generation counter, and namespaced application metadata.
-  Loaded eagerly and fully parsed.
+  generation counter, and namespaced application metadata. `snapshot_id` is
+  the snapshot's UUID. `bases` lists its ancestors. Snapshots written with
+  an earlier config version must be regenerated. The loader parses the
+  config eagerly.
 * **layers / data** (`application/vnd.hyperlight.snapshot.memory.v2`).
   One raw, host-page-aligned blob per snapshot blob, in config order. Each
   blob holds guest data followed by the page-table tree of the snapshot that
   created it. Each blob is mmap'd on restore, and the guest maps only its
   data.
-* **layer / transport**
-  (`application/vnd.hyperlight.snapshot.transport.v1`). A bounded
-  binary image of the canonical G2H and H2G rings. Loading checks ring
-  sizes and canonical state against the config.
 
-The runtime queue protocol and canonical checkpoint are described in
+The runtime queue protocol and snapshot bootstrap state are described in
 [Virtqueue host and guest communication](./virtio-host-guest-communication.md).
 
-Manifest layers are ordered data, then transport.
+Manifest layers follow the config's snapshot blob order.
 
 Blob filenames are the sha256 of the blob bytes, so identical blobs
 across tags are stored once.
+
+### Immutable blob reuse
+
+`Snapshot::save` caches each memory layer's SHA-256. For layers from an
+ordinary load, it keeps the declared digest without hashing the bytes.
+It reuses existing regular files by digest name and length. Keep loaded
+and published blobs immutable and outside writable guest mounts.
+
+`Snapshot::checked_save` hashes every memory layer and each existing memory
+blob before reuse. A mismatch fails the save without replacing the blob or
+updating the index. A layer whose bytes disagree with its cached digest
+cannot be reused. Both save modes publish missing blobs atomically and
+reject symlinks, other nonregular files, and files of the wrong length.
 
 ## Application metadata
 
@@ -69,25 +100,14 @@ keys. Snapshots without metadata omit the field. The loader treats a missing
 field as an empty map, so snapshots written before metadata support remain
 loadable. Metadata counts toward the config blob size limit.
 
-## Transport framing
+## Transport initialization
 
-The transport layer is at most 2 MiB. Integers are unsigned and little-endian.
-Sizes and lengths are in bytes. The fixed header is 40 bytes:
+The config stores queue sizes, buffer sizes, pool sizes, and scratch geometry.
+Loading validates this layout and generates empty G2H and fully prefilled H2G
+bootstrap images. The snapshot ABI defines their initialization rules.
 
-| Offset | Bytes | Field |
-|---:|---:|---|
-| 0 | 8 | Magic `HLVQSNAP` |
-| 8 | 4 | Version, `1` |
-| 12 | 4 | Reserved, `0` |
-| 16 | 8 | Scratch size |
-| 24 | 8 | G2H ring image length |
-| 32 | 8 | H2G ring image length |
-
-The G2H image follows the header. The H2G image follows the G2H image.
-The blob length must equal the header size plus both image lengths.
-
-The codec validates framing. Snapshot loading validates the ring contents
-against the finalized memory layout before admitting the snapshot.
+Ring images stay cached in memory for bulk-copy restore. Retained payloads
+are stored in ordinary memory layers through their guest aliases.
 
 ## What is one snapshot
 
@@ -101,8 +121,7 @@ A single saved `Snapshot` consists of exactly:
   config blob for tooling visibility,
 * one **manifest** blob (referenced by that index entry),
 * one **config** blob (referenced by the manifest's `config` field),
-* one or more data **layer** blobs,
-* one transport **layer** blob.
+* one or more data **layer** blobs.
 
 Saving two snapshots under different tags into the same `path`
 produces two index entries and two manifests. Configs and layers are
@@ -130,9 +149,14 @@ to `tag` is replaced.
 
 `index.json` is rewritten via a tmp file plus `rename`, the commit
 point for the whole operation. Concurrent readers observe either the
-prior layout or the new one, never a partial write. Power-loss
-durability is the caller's responsibility: add `fsync` on the file
-and parent directory if a crash must not lose a committed tag.
+prior layout or the new one, never a partial write. Saving does not
+call `fsync` on files or directories. Power-loss durability is the
+caller's responsibility: sync all referenced blob files and layout
+metadata, then sync the directory hierarchy bottom-up: `blobs/sha256`,
+`blobs`, the layout root, and the layout's existing parent directory.
+This also persists the directory entries that make a newly created layout
+reachable. If the caller created additional ancestor directories, continue
+upward through their first previously durable ancestor.
 
 Replaced tags leave orphan blobs behind. To compact, remove the
 directory and re-save. Concurrent writers to the same `path` are
@@ -144,7 +168,7 @@ podman), `go-containerregistry` (crane), and `regclient`.
 ## Read semantics
 
 `Snapshot::load(path, reference)` reads a snapshot. It does not check
-the manifest, config, data, or transport blobs against their sha256 digests.
+the manifest, config, or data blobs against their sha256 digests.
 `reference` is an
 [`OciReference`], either a tag that matches the
 `org.opencontainers.image.ref.name` annotation or the manifest
@@ -156,6 +180,18 @@ entrypoint bounds). The caller is responsible for trusting the source.
 
 A reference that matches no manifest, or a tag that matches more than
 one manifest in `index.json`, is rejected.
+
+`snapshot.load_in_lineage(path, reference)` loads an ancestor or descendant.
+One snapshot must list the other's ID in `bases`. A capture after restore
+inherits the restored snapshot's ID and ancestors. Metadata-only copies keep
+the same ID. These declarations do not authenticate ancestry. Supply only
+snapshots authorized to share memory.
+
+Layers with matching digest, size, guest physical address, and data and
+page-table lengths can be shared from `snapshot`. Their files need not be
+present in `path`. `checked_load_in_lineage` reuses only verified digests
+and verifies the remaining blobs. It does not check on-disk copies of
+shared layers.
 
 [`OciReference`]: https://docs.rs/hyperlight-host/latest/hyperlight_host/sandbox/snapshot/enum.OciReference.html
 

@@ -59,13 +59,22 @@ Mechanics.
 * No semicolons. Use periods.
 * Prefer `*` over `-` for bullets.
 
-Say what IS, not what changed or what it isn't.
+Code comments, docstrings, and docs say what IS, not what changed.
 * Write what the thing IS and WHY. The reader has no knowledge of the diff
   that introduced it. Git history is where to learn what changed.
 * Avoid contrastive language ("no longer", "previously", "instead of",
   "used to", "now", "just").
 * Avoid diff narration ("moved from", "extracted from", "X drops here").
 * No PR or review references unless permanently relevant.
+
+Commit messages, PR descriptions, issues, and changelog entries describe a
+change.
+* Say what changes, its effect, and why. Contrastive language is correct here.
+* A breaking change names the old behavior and its replacement, if one
+  exists: "Calls no longer accept owned `String` arguments. Pass
+  `s.as_str()` instead."
+* Follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Group
+  entries under Added, Changed, Deprecated, Removed, Fixed, or Security.
 
 Comment only when needed.
 * Skip comments the code or a descriptive name already makes clear.
@@ -119,7 +128,6 @@ When reviewing a diff (your own or a PR), weight these for Hyperlight:
 * `src/hyperlight_guest_capi/`: guest C library.
 * `src/hyperlight_host/`: hyperlight-host library.
 * `src/hyperlight_testing/`: shared test code.
-* `schema/`: flatbuffer schemas.
 * `tests/`: test guest code in C and Rust.
 * `dev/`: development scripts and tools.
 * `fuzz/`: fuzzing tests.

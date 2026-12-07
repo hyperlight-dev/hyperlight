@@ -4,7 +4,7 @@
 //! Guest transport context and memory access.
 //!
 //! Global context is installed once via [`set_global_context`].
-//! Dispatch starts with [`maybe_refresh`]. Checkpointing uses [`prepare_snapshot`].
+//! Dispatch starts with [`maybe_refresh`].
 
 mod backing;
 mod codec;
@@ -25,7 +25,8 @@ const INITIALIZED: u8 = 1;
 static INIT_STATE: AtomicU8 = AtomicU8::new(UNINITIALIZED);
 static GLOBAL_CONTEXT: SyncWrap<RefCell<Option<GuestContext>>> = SyncWrap(RefCell::new(None));
 
-struct SyncWrap<T>(T);
+/// A static's value, shared without synchronization.
+pub(crate) struct SyncWrap<T>(pub(crate) T);
 
 // SAFETY: Hyperlight guests have one vCPU and serialize guest entry.
 unsafe impl<T> Sync for SyncWrap<T> {}
@@ -66,21 +67,16 @@ pub fn set_global_context(context: GuestContext) {
     *GLOBAL_CONTEXT.0.borrow_mut() = Some(context);
 }
 
-/// Prepare pool aliases before dispatch, logging, or tracing.
+/// Reconstruct generation ownership before dispatch, logging, or tracing.
 #[inline]
 pub fn maybe_refresh() {
     with_ctx(GuestContext::maybe_refresh);
 }
 
-/// Reset stopped queues and publish snapshot readiness.
+/// Publish successful guest initialization at the startup halt.
 ///
-/// # Safety
-///
-/// The caller must satisfy [`GuestContext::prepare_snapshot`]'s requirements.
+/// Fails while guest tasks or streams are live.
 #[inline]
-pub unsafe fn prepare_snapshot() -> Result<()> {
-    with_ctx(|ctx| {
-        // SAFETY: The caller upholds the checkpoint preconditions.
-        unsafe { ctx.prepare_snapshot() }
-    })
+pub fn complete_initialization() -> Result<()> {
+    with_ctx(GuestContext::complete_initialization)
 }

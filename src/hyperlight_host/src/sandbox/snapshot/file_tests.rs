@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use super::file::digest::HashState;
 use crate::func::Registerable;
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemory as _};
 use crate::sandbox::snapshot::{
@@ -27,6 +28,25 @@ fn create_test_sandbox() -> Sandbox {
 fn create_c_test_sandbox() -> Sandbox {
     let path = c_simple_guest_as_pathbuf();
     SandboxBuilder::from_file(path).build().unwrap()
+}
+
+fn snapshot_with_shared_blobs(snapshot: &Snapshot, base: Option<&Snapshot>) -> Snapshot {
+    let source = snapshot.snapshot_memory();
+    let mut memory = SnapshotMemory::new(
+        source.layers().to_vec().into_boxed_slice(),
+        source.page_table_blob().clone(),
+    )
+    .unwrap();
+    if let Some(base) = base {
+        memory.inherit_base(base.snapshot_memory());
+    }
+    Snapshot {
+        state: Arc::new(super::SnapshotState {
+            memory: Arc::new(memory),
+            ..(*snapshot.state).clone()
+        }),
+        metadata: snapshot.metadata.clone(),
+    }
 }
 
 /// Startup replies survive release in the source guest, restore, and OCI loading.
@@ -74,6 +94,42 @@ fn retained_initial_data_survives_snapshots() {
     assert_eq!(actual.concat(), expected);
 }
 
+#[test]
+fn retained_h2g_bootstrap_survives_oci_round_trip() {
+    use hyperlight_common::flatbuffer_wrappers::function_types::Bytes;
+
+    let mut sandbox = create_test_sandbox();
+    sandbox
+        .call::<i32>(
+            "RetainGuestByteChunks",
+            vec![Bytes::from(vec![0x5a; 6 * 1024])],
+        )
+        .unwrap();
+
+    let snapshot = sandbox.snapshot().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+
+    snapshot.save(dir.path(), &tag).unwrap();
+    drop(sandbox);
+    drop(snapshot);
+
+    let loaded = Arc::new(Snapshot::checked_load(dir.path(), tag).unwrap());
+    let mut restored = SandboxBuilder::from_snapshot(loaded).build().unwrap();
+
+    let length: i32 = restored
+        .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 24 * 1024])])
+        .unwrap();
+
+    assert_eq!(length, 24 * 1024);
+
+    let retained: Vec<Bytes> = restored.call("ReadRetainedGuestByteChunks", ()).unwrap();
+    assert_eq!(retained.concat(), vec![0x5a; 6 * 1024]);
+
+    let res = restored.call::<i32>("ReleaseGuestByteChunks", ()).unwrap();
+    assert_eq!(res, 6 * 1024);
+}
+
 fn random_sequence(sandbox: &mut Sandbox) -> [i32; 4] {
     std::array::from_fn(|_| sandbox.call("NextRandom", ()).unwrap())
 }
@@ -96,6 +152,200 @@ fn libc_rng_reseed_request(sandbox: &Sandbox) -> u64 {
 fn create_snapshot() -> Arc<Snapshot> {
     let mut sbox = create_test_sandbox();
     sbox.snapshot().unwrap()
+}
+
+#[test]
+fn compact_sparse_memory_round_trips_with_both_loaders() {
+    let original = create_snapshot();
+    let memory = original.snapshot_memory();
+    let mut page_tables = memory.page_table_bytes().to_vec();
+    let mut live_gpa = None;
+    for bytes in page_tables.as_chunks_mut::<{ super::PTE_SIZE }>().0 {
+        let entry = super::vmem::PageTableEntry::from_le_bytes(*bytes);
+        let gpa = entry & super::vmem::PTE_ADDR_MASK;
+        if entry & super::vmem::PAGE_PRESENT != 0
+            && memory.resolve(gpa, super::PAGE_SIZE).is_some()
+            && *live_gpa.get_or_insert(gpa) != gpa
+        {
+            *bytes = (entry & !super::vmem::PAGE_PRESENT).to_le_bytes();
+        }
+    }
+    let live_gpa = live_gpa.unwrap();
+    let (layer, offset) = memory.resolve(live_gpa, super::PAGE_SIZE).unwrap();
+    let expected = &memory.layers()[layer].memory().as_slice()[offset..offset + super::PAGE_SIZE];
+    let sparse = Snapshot {
+        state: Arc::new(super::SnapshotState {
+            memory: Arc::new(
+                SnapshotMemory::new(
+                    memory.layers().to_vec().into_boxed_slice(),
+                    super::memory::tests::page_tables_from_bytes(&page_tables),
+                )
+                .unwrap(),
+            ),
+            ..(*original.state).clone()
+        }),
+        metadata: original.metadata.clone(),
+    };
+    let compacted = sparse.compact(None).unwrap();
+    let layer = &compacted.snapshot_memory().layers()[0];
+    assert_eq!(layer.data_len(), super::memory::host_page_size());
+    assert!(layer.data_len() < sparse.state.layout.get_memory_size().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("sparse").unwrap();
+    compacted.save(directory.path(), &tag).unwrap();
+    for checked in [false, true] {
+        let loaded = if checked {
+            Snapshot::checked_load(directory.path(), tag.clone())
+        } else {
+            Snapshot::load(directory.path(), tag.clone())
+        }
+        .unwrap();
+        assert_eq!(loaded.snapshot_memory().layers().len(), 1);
+        assert_eq!(
+            &loaded.snapshot_memory().layers()[0].memory().as_slice()[..super::PAGE_SIZE],
+            expected
+        );
+    }
+}
+
+#[test]
+fn compaction_resets_ancestry_and_can_recover_config_save_capacity() {
+    let root = create_snapshot();
+    let selected = snapshot_with_shared_blobs(&root, Some(&root));
+    let mut bloated = snapshot_with_shared_blobs(&root, None);
+    Arc::get_mut(&mut Arc::get_mut(&mut bloated.state).unwrap().memory)
+        .unwrap()
+        .bases = (1..=30_000)
+        .map(uuid::Uuid::from_u128)
+        .chain(std::iter::once(selected.snapshot_memory().id))
+        .collect();
+    let directory = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+
+    // Ancestry can exceed the config size limit even without adding memory layers.
+    for checked in [false, true] {
+        let error = if checked {
+            bloated.checked_save(directory.path(), &tag)
+        } else {
+            bloated.save(directory.path(), &tag)
+        }
+        .unwrap_err();
+        assert!(error.to_string().contains("config blob"), "{error}");
+        assert!(
+            error.to_string().contains("1048576 byte maximum"),
+            "{error}"
+        );
+    }
+
+    // Standalone compaction recovers save capacity but invalidates prior bases.
+    let cleared = bloated.compact(None).unwrap();
+    assert!(cleared.snapshot_memory().bases.is_empty());
+    cleared.save(directory.path(), &tag).unwrap();
+    cleared.checked_save(directory.path(), &tag).unwrap();
+    assert!(root.load_in_lineage(directory.path(), tag.clone()).is_err());
+
+    // Base-relative compaction retains only the chosen base's ancestry and ID.
+    let anchored = bloated.compact(Some(&selected)).unwrap();
+    let mut expected = selected.snapshot_memory().bases.clone();
+    expected.push(selected.snapshot_memory().id);
+    assert_eq!(anchored.snapshot_memory().bases, expected);
+    anchored.save(directory.path(), &tag).unwrap();
+    root.load_in_lineage(directory.path(), tag.clone()).unwrap();
+    selected
+        .checked_load_in_lineage(directory.path(), tag.clone())
+        .unwrap();
+    assert!(bloated.load_in_lineage(directory.path(), tag).is_err());
+}
+
+#[test]
+fn compact_round_trip_preserves_base_blobs_and_execution_state() {
+    let mut sandbox = create_test_sandbox();
+    let base = sandbox.snapshot().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("base").unwrap();
+    base.save(directory.path(), &tag).unwrap();
+    let loaded_base = Snapshot::checked_load(directory.path(), tag).unwrap();
+
+    for preserve in [false, true] {
+        sandbox.restore(base.clone()).unwrap();
+        let mut last = base.clone();
+        for value in 1..=35 {
+            assert_eq!(sandbox.call::<i32>("AddToStatic", 1i32).unwrap(), value);
+            let captured = sandbox
+                .snapshot()
+                .unwrap()
+                .with_metadata("compact-test", &value)
+                .unwrap();
+            let compacted = captured.compact(preserve.then_some(&loaded_base)).unwrap();
+            let mut expected_bases = Vec::new();
+            if preserve {
+                expected_bases.clone_from(&loaded_base.snapshot_memory().bases);
+                expected_bases.push(loaded_base.snapshot_memory().id);
+            }
+            assert_eq!(compacted.snapshot_memory().bases, expected_bases);
+            let limit = if preserve {
+                base.snapshot_memory().layers().len() + 1
+            } else {
+                1
+            };
+            assert!(compacted.snapshot_memory().layers().len() <= limit);
+            assert_eq!(
+                compacted.snapshot_generation(),
+                captured.snapshot_generation()
+            );
+            assert_eq!(compacted.virtq(), captured.virtq());
+            assert_eq!(
+                serde_json::to_value(compacted.sregs()).unwrap(),
+                serde_json::to_value(captured.sregs()).unwrap()
+            );
+            assert_eq!(
+                compacted.metadata::<i32>("compact-test").unwrap(),
+                Some(value)
+            );
+            // Debug gdb builds copy all pages, so an identical base blob need not survive.
+            #[cfg(not(unshared_snapshot_mem))]
+            if preserve && value == 1 {
+                let blobs: Vec<_> = compacted.snapshot_memory().blobs().collect();
+                assert!(
+                    blobs
+                        .iter()
+                        .any(|blob| matches!(blob.hash.get().unwrap(), HashState::Verified(_)))
+                );
+                let uncached_bytes: usize = blobs
+                    .iter()
+                    .filter(|blob| !matches!(blob.hash.get().unwrap(), HashState::Verified(_)))
+                    .map(|blob| blob.memory().as_slice().len())
+                    .sum();
+                let before = super::file::test_hashed_bytes();
+                compacted
+                    .save(directory.path(), &OciTag::new("compacted-cache").unwrap())
+                    .unwrap();
+                let hashed_bytes = super::file::test_hashed_bytes() - before;
+                assert!(hashed_bytes >= uncached_bytes);
+                assert!(hashed_bytes < uncached_bytes + 64 * 1024);
+            }
+            sandbox.restore(compacted.clone()).unwrap();
+            last = compacted;
+        }
+        #[cfg(not(unshared_snapshot_mem))]
+        if preserve {
+            assert!(last.snapshot_memory().layers().iter().any(|layer| {
+                loaded_base.snapshot_memory().layers().iter().any(|base| {
+                    Arc::ptr_eq(layer, base)
+                        || (layer.gpa_start() == base.gpa_start()
+                            && layer.memory().as_slice() == base.memory().as_slice())
+                })
+            }));
+        }
+        let output = tempfile::tempdir().unwrap();
+        let tag = OciTag::new("compacted").unwrap();
+        last.save(output.path(), &tag).unwrap();
+        let loaded = Arc::new(Snapshot::checked_load(output.path(), tag).unwrap());
+        assert_eq!(loaded.snapshot_generation(), last.snapshot_generation());
+        let mut restored = SandboxBuilder::from_snapshot(loaded).build().unwrap();
+        assert_eq!(restored.call::<i32>("GetStatic", ()).unwrap(), 35);
+        assert_eq!(restored.call::<i32>("AddToStatic", 1i32).unwrap(), 36);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,25 +401,6 @@ fn find_snapshot_blob(oci_dir: &std::path::Path) -> std::path::PathBuf {
         .strip_prefix("sha256:")
         .unwrap();
     oci_dir.join("blobs").join("sha256").join(snap_digest)
-}
-
-/// Locate the transport (last layer) blob inside `oci_dir`.
-fn find_transport_blob(oci_dir: &std::path::Path) -> std::path::PathBuf {
-    let index: Value =
-        serde_json::from_slice(&std::fs::read(oci_dir.join("index.json")).unwrap()).unwrap();
-    let manifest_digest = index["manifests"][0]["digest"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("sha256:")
-        .unwrap();
-    let manifest_path = oci_dir.join("blobs").join("sha256").join(manifest_digest);
-    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    let transport_digest = manifest["layers"].as_array().unwrap().last().unwrap()["digest"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("sha256:")
-        .unwrap();
-    oci_dir.join("blobs").join("sha256").join(transport_digest)
 }
 
 // In-memory `from_snapshot` round-trips.
@@ -418,18 +649,19 @@ fn layered_writer_preserves_blobs_and_transport_geometry() {
     let layers = manifest["layers"].as_array().unwrap();
     assert_eq!(
         manifest["config"]["mediaType"],
-        "application/vnd.hyperlight.snapshot.config.v6+json"
+        "application/vnd.hyperlight.snapshot.config.v7+json"
     );
     // `artifactType` mirrors `config.mediaType` so registries that surface
     // the distribution-spec referrers API report a useful type, and tooling
     // that falls back to `config.mediaType` sees the same value.
     assert_eq!(
         manifest["artifactType"],
-        "application/vnd.hyperlight.snapshot.config.v6+json"
+        "application/vnd.hyperlight.snapshot.config.v7+json"
     );
-    assert_eq!(config["abi_version"], 10);
+    assert_eq!(config["abi_version"], 13);
     let blobs = snapshot.snapshot_memory().blobs().collect::<Vec<_>>();
-    assert_eq!(layers.len(), blobs.len() + 1);
+    assert_eq!(layers.len(), blobs.len());
+
     for (index, blob) in blobs.iter().enumerate() {
         assert_eq!(
             layers[index]["mediaType"],
@@ -448,11 +680,6 @@ fn layered_writer_preserves_blobs_and_transport_geometry() {
         blobs[page_table_layer],
         snapshot.snapshot_memory().page_table_blob()
     ));
-    assert_eq!(
-        layers[blobs.len()]["mediaType"],
-        super::file::MT_TRANSPORT_V1
-    );
-
     let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
     assert_eq!(
         loaded.snapshot_memory().layers().len(),
@@ -523,15 +750,13 @@ fn layered_snapshot_recapture_round_trip() {
         serde_json::from_slice(&std::fs::read(manifest_path(&path)).unwrap()).unwrap();
     let layers = manifest["layers"].as_array().unwrap();
     let data_layers = snapshot.state.memory.layers().len();
-    // The data layers, then a blob with only page tables, then transport.
-    assert_eq!(layers.len(), data_layers + 2);
-    for layer in &layers[..data_layers + 1] {
+    // The data layers, then a blob with only page tables.
+    assert_eq!(layers.len(), data_layers + 1);
+
+    for layer in layers {
         assert_eq!(layer["mediaType"], super::file::MT_SNAPSHOT_V2);
     }
-    assert_eq!(
-        layers[data_layers + 1]["mediaType"],
-        super::file::MT_TRANSPORT_V1
-    );
+
     let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
     assert_eq!(loaded.snapshot_memory().layers().len(), data_layers);
     let mut sandbox =
@@ -563,11 +788,8 @@ fn layered_snapshot_recapture_round_trip() {
     );
 }
 
-/// A pre-existing snapshot blob with the right length but wrong
-/// bytes (corruption, partial copy, foreign tool) must be detected
-/// and replaced by `save`, not silently trusted.
 #[test]
-fn save_self_heals_same_length_wrong_content_snapshot_blob() {
+fn save_trusts_existing_blob_name_without_verifying_contents() {
     let snapshot = create_snapshot();
 
     let dir = tempfile::tempdir().unwrap();
@@ -582,19 +804,686 @@ fn save_self_heals_same_length_wrong_content_snapshot_blob() {
     let len = std::fs::metadata(&snap_path).unwrap().len() as usize;
     std::fs::write(&snap_path, vec![0xAAu8; len]).unwrap();
 
-    // Re-save. `put_blob_if_absent` must notice the digest mismatch
-    // and rewrite the blob.
+    let before = super::file::test_hashed_bytes();
     snapshot
         .save(&oci, &OciTag::new("latest").unwrap())
         .unwrap();
+    assert!(super::file::test_hashed_bytes() - before < len);
+    assert_eq!(std::fs::read(&snap_path).unwrap(), vec![0xAAu8; len]);
+    let error = unwrap_err_snapshot(Snapshot::checked_load(&oci, OciTag::new("latest").unwrap()));
+    assert!(error.to_string().contains("digest mismatch"));
+}
 
-    // A checked load succeeds: the rewritten blob matches the
-    // descriptor digest.
-    let loaded = Snapshot::checked_load(&oci, OciTag::new("latest").unwrap()).unwrap();
-    let mut sbox2 =
-        Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sbox2.call("Echo", "hello\n".to_string()).unwrap();
-    assert_eq!(result, "hello\n");
+#[test]
+fn checked_save_rehashes_memory_and_existing_blobs() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    let digest = snapshot.save(dir.path(), &tag).unwrap();
+    let memory_bytes: usize = snapshot
+        .state
+        .memory
+        .blobs()
+        .map(|blob| blob.memory().as_slice().len())
+        .sum();
+
+    for _ in 0..2 {
+        let before = super::file::test_hashed_bytes();
+        let checked_digest = snapshot.checked_save(dir.path(), &tag).unwrap();
+        assert!(super::file::test_hashed_bytes() - before >= 2 * memory_bytes);
+        assert_eq!(checked_digest, digest);
+    }
+    Snapshot::checked_load(dir.path(), tag).unwrap();
+}
+
+#[test]
+fn computed_blob_hash_mismatch_blocks_all_later_access() {
+    let hash = super::file::digest::BlobHash::verified(hex::encode(Sha256::digest(
+        b"original immutable bytes",
+    )));
+    let error = hash.verify_bytes(b"different bytes").unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+    assert!(hash.get().is_err());
+    assert!(hash.verify_bytes(b"original immutable bytes").is_err());
+}
+
+#[test]
+fn blob_hash_verifies_open_file_once_and_rejects_later_corruption() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::file::digest::BlobHash;
+
+    let bytes = b"immutable file bytes";
+    let digest = hex::encode(Sha256::digest(bytes));
+    let hash = BlobHash::declared(digest.clone());
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(bytes).unwrap();
+    let before = super::file::test_hashed_bytes();
+    assert_eq!(
+        hash.verify_file(&mut file).unwrap(),
+        HashState::Verified(digest.as_str())
+    );
+    assert_eq!(super::file::test_hashed_bytes() - before, bytes.len());
+    assert_eq!(file.stream_position().unwrap(), 0);
+
+    file.write_all(b"corrupted file bytes").unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let error = hash.verify_file(&mut file).unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+    assert!(hash.get().is_err());
+    assert_eq!(file.stream_position().unwrap(), 0);
+}
+
+#[test]
+fn concurrent_blob_hash_verification_cannot_revive_invalid_hash() {
+    use super::file::digest::BlobHash;
+
+    let expected = hex::encode(Sha256::digest(b"immutable bytes"));
+    for declared in [false, true] {
+        let hash = if declared {
+            BlobHash::declared(expected.clone())
+        } else {
+            BlobHash::unknown()
+        };
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let hash = &hash;
+                let barrier = &barrier;
+                let bytes: &[u8] = if index % 2 == 0 {
+                    b"immutable bytes"
+                } else {
+                    b"corrupted bytes"
+                };
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        let _ = hash.verify_bytes(bytes);
+                    }
+                });
+            }
+        });
+        assert!(hash.get().is_err());
+        assert!(hash.verify_bytes(b"immutable bytes").is_err());
+    }
+}
+
+#[test]
+fn checked_save_rejects_corrupt_destination_without_changing_files_or_index() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.checked_save(dir.path(), &tag).unwrap();
+    let index = std::fs::read(dir.path().join("index.json")).unwrap();
+    let path = find_snapshot_blob(dir.path());
+    let len = std::fs::metadata(&path).unwrap().len() as usize;
+    let new_tag = OciTag::new("must-not-publish").unwrap();
+    for size in [len, len - 1] {
+        let corrupt = vec![0xAAu8; size];
+        std::fs::write(&path, &corrupt).unwrap();
+        let error = snapshot.checked_save(dir.path(), &new_tag).unwrap_err();
+        assert!(error.to_string().contains("mismatch"), "{error}");
+        if size != len {
+            assert!(snapshot.save(dir.path(), &new_tag).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        assert_eq!(std::fs::read(dir.path().join("index.json")).unwrap(), index);
+    }
+}
+
+#[test]
+fn save_reuses_hashes_across_saves_and_checked_loads() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.save(dir.path(), &tag).unwrap();
+    let blob_len = std::fs::metadata(find_snapshot_blob(dir.path()))
+        .unwrap()
+        .len() as usize;
+
+    let before = super::file::test_hashed_bytes();
+    snapshot.save(dir.path(), &tag).unwrap();
+    assert!(super::file::test_hashed_bytes() - before < blob_len);
+
+    let loaded = Snapshot::checked_load(dir.path(), tag.clone()).unwrap();
+    let before = super::file::test_hashed_bytes();
+    loaded.save(dir.path(), &tag).unwrap();
+    assert!(super::file::test_hashed_bytes() - before < blob_len);
+    let loaded = Arc::new(Snapshot::checked_load(dir.path(), tag).unwrap());
+    let mut sandbox = Sandbox::from_snapshot(loaded, HostFunctions::default(), None).unwrap();
+    assert_eq!(sandbox.call::<i32>("GetStatic", ()).unwrap(), 0);
+}
+
+#[test]
+fn lineage_requires_whole_base_provenance_without_retaining_unused_layers() {
+    let base = create_snapshot();
+    let unrelated = snapshot_with_shared_blobs(&base, None);
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    unrelated.save(dir.path(), &tag).unwrap();
+
+    // Identical shared blobs do not establish lineage.
+    for checked in [false, true] {
+        let result = if checked {
+            base.checked_load_in_lineage(dir.path(), tag.clone())
+        } else {
+            base.load_in_lineage(dir.path(), tag.clone())
+        };
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("ancestor relationship")
+        );
+    }
+
+    // Clearing ancestry prevents compaction from reintroducing an unrelated base.
+    let packed = unrelated.compact(None).unwrap();
+    assert!(packed.compact(Some(&base)).is_err());
+
+    // A declared base remains eligible even when none of its blobs are retained.
+    let descendant = snapshot_with_shared_blobs(&packed, Some(&base));
+    let compacted = descendant.compact(Some(&base)).unwrap();
+    assert!(compacted.snapshot_memory().blobs().all(|blob| {
+        !base
+            .snapshot_memory()
+            .blobs()
+            .any(|base| Arc::ptr_eq(blob, base))
+    }));
+    compacted.save(dir.path(), &tag).unwrap();
+    base.load_in_lineage(dir.path(), tag.clone()).unwrap();
+    base.checked_load_in_lineage(dir.path(), tag.clone())
+        .unwrap();
+
+    // Removing provenance must revoke eligibility despite compatible memory.
+    rewrite_config(dir.path(), |config| {
+        config.as_object_mut().unwrap().remove("bases");
+    });
+    assert!(base.load_in_lineage(dir.path(), tag.clone()).is_err());
+    assert!(base.checked_load_in_lineage(dir.path(), tag).is_err());
+}
+
+#[test]
+fn lineage_preserves_saved_base_identity_through_uncompacted_captures() {
+    let mut sandbox = create_test_sandbox();
+    let base = sandbox.snapshot().unwrap();
+    let base_dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    base.save(base_dir.path(), &tag).unwrap();
+    let loaded_base = Snapshot::checked_load(base_dir.path(), tag.clone()).unwrap();
+    let mut restored = SandboxBuilder::from_snapshot(base.clone()).build().unwrap();
+    let mut directories = Vec::new();
+
+    // Restore/capture descendants remain eligible against a separately loaded base.
+    for value in 1..=3 {
+        assert_eq!(restored.call::<i32>("AddToStatic", 1i32).unwrap(), value);
+        let captured = restored.snapshot().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        captured.save(dir.path(), &tag).unwrap();
+        let ordinary = loaded_base
+            .load_in_lineage(dir.path(), tag.clone())
+            .unwrap();
+        let checked = loaded_base
+            .checked_load_in_lineage(dir.path(), tag.clone())
+            .unwrap();
+        assert_eq!(ordinary.snapshot_memory().id, captured.snapshot_memory().id);
+        assert_eq!(checked.snapshot_memory().id, captured.snapshot_memory().id);
+        restored.restore(Arc::new(checked)).unwrap();
+        directories.push(dir);
+    }
+    assert_eq!(restored.call::<i32>("GetStatic", ()).unwrap(), 3);
+    drop(restored);
+    drop(directories);
+
+    // Repeated live-source captures also inherit ancestry without an explicit restore.
+    let mut previous = base;
+    for value in 1..=3 {
+        assert_eq!(sandbox.call::<i32>("AddToStatic", 1i32).unwrap(), value);
+        let captured = sandbox.snapshot().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        captured.save(dir.path(), &tag).unwrap();
+        loaded_base
+            .load_in_lineage(dir.path(), tag.clone())
+            .unwrap();
+        previous
+            .checked_load_in_lineage(dir.path(), tag.clone())
+            .unwrap();
+        previous = captured;
+    }
+}
+
+#[test]
+fn lineage_loads_ancestors_with_missing_blobs_and_preserves_target_state() {
+    let ancestor = create_snapshot().with_metadata("state", &1_u32).unwrap();
+    let child = snapshot_with_shared_blobs(&ancestor, Some(&ancestor));
+    let descendant = snapshot_with_shared_blobs(&child, Some(&child))
+        .with_metadata("state", &2_u32)
+        .unwrap();
+    let descendant_dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    descendant.save(descendant_dir.path(), &tag).unwrap();
+
+    for checked in [false, true] {
+        let source = if checked {
+            Snapshot::checked_load(descendant_dir.path(), tag.clone())
+        } else {
+            Snapshot::load(descendant_dir.path(), tag.clone())
+        }
+        .unwrap();
+        let ancestor_dir = tempfile::tempdir().unwrap();
+        ancestor.save(ancestor_dir.path(), &tag).unwrap();
+        let mut memory_bytes = 0;
+        for blob in source.snapshot_memory().blobs() {
+            let digest = blob.hash.get().unwrap().as_digest().unwrap();
+            std::fs::remove_file(ancestor_dir.path().join("blobs/sha256").join(digest)).unwrap();
+            memory_bytes += blob.memory().as_slice().len();
+        }
+        assert!(Snapshot::load(ancestor_dir.path(), tag.clone()).is_err());
+        let before = super::file::test_hashed_bytes();
+        let loaded = if checked {
+            source.checked_load_in_lineage(ancestor_dir.path(), tag.clone())
+        } else {
+            source.load_in_lineage(ancestor_dir.path(), tag.clone())
+        }
+        .unwrap();
+        assert!(super::file::test_hashed_bytes() - before < memory_bytes);
+        assert_eq!(loaded.snapshot_memory().id, ancestor.snapshot_memory().id);
+        assert_eq!(
+            loaded.snapshot_memory().bases,
+            ancestor.snapshot_memory().bases
+        );
+        assert_eq!(loaded.metadata::<u32>("state").unwrap(), Some(1));
+        for (loaded, source) in loaded
+            .snapshot_memory()
+            .blobs()
+            .zip(source.snapshot_memory().blobs())
+        {
+            assert!(Arc::ptr_eq(loaded, source));
+        }
+    }
+}
+
+#[test]
+fn lineage_rejects_siblings_with_shared_ancestry_and_memory() {
+    let ancestor = create_snapshot();
+    let first = snapshot_with_shared_blobs(&ancestor, Some(&ancestor));
+    let second = snapshot_with_shared_blobs(&ancestor, Some(&ancestor));
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    second.save(dir.path(), &tag).unwrap();
+
+    for checked in [false, true] {
+        let error = if checked {
+            first.checked_load_in_lineage(dir.path(), tag.clone())
+        } else {
+            first.load_in_lineage(dir.path(), tag.clone())
+        }
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("ancestor relationship"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn lineage_restores_ancestor_execution_state() {
+    let mut sandbox = create_test_sandbox();
+    let ancestor = sandbox.snapshot().unwrap();
+    assert_eq!(sandbox.call::<i32>("AddToStatic", 1_i32).unwrap(), 1);
+    let descendant = sandbox.snapshot().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    ancestor.save(dir.path(), &tag).unwrap();
+
+    for checked in [false, true] {
+        let loaded = if checked {
+            descendant.checked_load_in_lineage(dir.path(), tag.clone())
+        } else {
+            descendant.load_in_lineage(dir.path(), tag.clone())
+        }
+        .unwrap();
+        let mut restored = SandboxBuilder::from_snapshot(Arc::new(loaded))
+            .build()
+            .unwrap();
+        assert_eq!(restored.call::<i32>("GetStatic", ()).unwrap(), 0);
+    }
+}
+
+#[test]
+fn malformed_snapshot_provenance_is_rejected() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    for (id, bases) in [
+        (serde_json::json!("not-an-id"), serde_json::json!([])),
+        (
+            serde_json::json!(snapshot.snapshot_memory().id.to_string()),
+            serde_json::json!(["not-an-id"]),
+        ),
+        (
+            serde_json::json!(uuid::Uuid::nil().to_string()),
+            serde_json::json!([]),
+        ),
+        (
+            serde_json::json!(snapshot.snapshot_memory().id.to_string()),
+            serde_json::json!([snapshot.snapshot_memory().id.to_string()]),
+        ),
+        (
+            serde_json::Value::Null,
+            serde_json::json!([snapshot.snapshot_memory().id.to_string()]),
+        ),
+        (serde_json::Value::Null, serde_json::json!([])),
+    ] {
+        snapshot.save(dir.path(), &tag).unwrap();
+        rewrite_config(dir.path(), |config| {
+            config["snapshot_id"] = id;
+            config["bases"] = bases;
+        });
+        assert!(Snapshot::load(dir.path(), tag.clone()).is_err());
+        assert!(Snapshot::checked_load(dir.path(), tag.clone()).is_err());
+    }
+    snapshot.save(dir.path(), &tag).unwrap();
+    rewrite_config(dir.path(), |config| {
+        config.as_object_mut().unwrap().remove("snapshot_id");
+        config.as_object_mut().unwrap().remove("bases");
+    });
+    assert!(Snapshot::load(dir.path(), tag.clone()).is_err());
+    assert!(Snapshot::checked_load(dir.path(), tag).is_err());
+}
+
+#[test]
+fn load_reuses_declared_digests_without_promoting_them_to_verified() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.save(dir.path(), &tag).unwrap();
+    let memory_bytes: usize = snapshot
+        .snapshot_memory()
+        .blobs()
+        .map(|blob| blob.memory().as_slice().len())
+        .sum();
+    let before = super::file::test_hashed_bytes();
+    let base = Snapshot::load(dir.path(), tag.clone()).unwrap();
+
+    // Ordinary loading retains declared digests without hashing memory or verifying them.
+    assert!(super::file::test_hashed_bytes() - before < memory_bytes);
+    assert!(
+        base.snapshot_memory()
+            .blobs()
+            .all(|blob| { matches!(blob.hash.get().unwrap(), HashState::Declared(_)) })
+    );
+
+    // Omit the base files: ordinary lineage loading can reuse declarations,
+    // whereas checked loading requires verified digests.
+    let other = tempfile::tempdir().unwrap();
+    let before = super::file::test_hashed_bytes();
+    let derived = snapshot_with_shared_blobs(&base, Some(&base));
+    derived.save(other.path(), &tag).unwrap();
+    assert!(super::file::test_hashed_bytes() - before < memory_bytes);
+    for blob in base.snapshot_memory().blobs() {
+        let HashState::Declared(digest) = blob.hash.get().unwrap() else {
+            panic!("ordinary load must retain a declared hash");
+        };
+        std::fs::remove_file(other.path().join("blobs/sha256").join(digest)).unwrap();
+    }
+    assert!(
+        base.checked_load_in_lineage(other.path(), tag.clone())
+            .is_err()
+    );
+    let loaded = base.load_in_lineage(other.path(), tag.clone()).unwrap();
+    for (layer, base) in loaded
+        .snapshot_memory()
+        .blobs()
+        .zip(base.snapshot_memory().blobs())
+    {
+        assert!(Arc::ptr_eq(layer, base));
+    }
+    // Checked saving must hash the shared memory rather than trust its declarations.
+    let checked_dir = tempfile::tempdir().unwrap();
+    let before = super::file::test_hashed_bytes();
+    loaded.checked_save(checked_dir.path(), &tag).unwrap();
+    assert!(super::file::test_hashed_bytes() - before >= memory_bytes);
+    assert!(
+        base.snapshot_memory()
+            .blobs()
+            .all(|blob| matches!(blob.hash.get().unwrap(), HashState::Verified(_)))
+    );
+    Snapshot::checked_load(checked_dir.path(), tag).unwrap();
+}
+
+#[test]
+fn load_accepts_wrong_content_digest_but_rejects_wrong_size() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.save(dir.path(), &tag).unwrap();
+    let path = find_snapshot_blob(dir.path());
+
+    // Corrupt content without changing its size or declared digest.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(Snapshot::checked_load(dir.path(), tag.clone()).is_err());
+    let trusted = Snapshot::load(dir.path(), tag.clone()).unwrap();
+    let derived = snapshot_with_shared_blobs(&trusted, Some(&trusted));
+    let derived_dir = tempfile::tempdir().unwrap();
+    derived.save(derived_dir.path(), &tag).unwrap();
+    assert!(
+        trusted
+            .checked_load_in_lineage(derived_dir.path(), tag.clone())
+            .is_err()
+    );
+    // Ordinary save preserves the declaration; checked save rejects the mismatch.
+    let output = tempfile::tempdir().unwrap();
+    trusted.save(output.path(), &tag).unwrap();
+    assert!(Snapshot::checked_load(output.path(), tag.clone()).is_err());
+    let index = std::fs::read(output.path().join("index.json")).unwrap();
+    let error = trusted.checked_save(output.path(), &tag).unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+    assert_eq!(
+        std::fs::read(output.path().join("index.json")).unwrap(),
+        index
+    );
+
+    // Release all shared mappings before truncation (required on Windows).
+    // Unlike a content mismatch, a size mismatch must fail even ordinary loading.
+    drop(derived);
+    drop(trusted);
+    bytes.pop();
+    std::fs::write(path, bytes).unwrap();
+    assert!(Snapshot::load(dir.path(), tag).is_err());
+}
+
+#[test]
+fn checked_save_rejects_bad_declaration_and_blocks_shared_reuse() {
+    let snapshot = create_snapshot();
+    let base_dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.save(base_dir.path(), &tag).unwrap();
+
+    // Load bytes whose actual digest differs from the unchanged declaration.
+    let path = find_snapshot_blob(base_dir.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let base = Snapshot::load(base_dir.path(), tag.clone()).unwrap();
+    let derived = snapshot_with_shared_blobs(&base, Some(&base));
+    let declared_dir = tempfile::tempdir().unwrap();
+    derived.save(declared_dir.path(), &tag).unwrap();
+    for blob in base.snapshot_memory().blobs() {
+        let HashState::Declared(digest) = blob.hash.get().unwrap() else {
+            panic!("ordinary load must retain a declared hash");
+        };
+        std::fs::remove_file(declared_dir.path().join("blobs/sha256").join(digest)).unwrap();
+    }
+
+    // Verification must fail without publishing a corrected snapshot.
+    let output = tempfile::tempdir().unwrap();
+    let error = base.checked_save(output.path(), &tag).unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+    assert!(!output.path().join("index.json").exists());
+
+    // Shared references must not fall back to trusting the rejected declaration.
+    let error = derived.save(output.path(), &tag).unwrap_err();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+    assert!(
+        base.load_in_lineage(declared_dir.path(), tag.clone())
+            .is_err()
+    );
+    assert!(
+        base.checked_load_in_lineage(declared_dir.path(), tag.clone())
+            .is_err()
+    );
+
+    assert!(!output.path().join("index.json").exists());
+}
+
+#[test]
+fn checked_lineage_resolves_missing_blobs_without_rehashing() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.save(dir.path(), &tag).unwrap();
+    let base = Snapshot::checked_load(dir.path(), tag.clone()).unwrap();
+    let uncached = Snapshot::load(dir.path(), tag.clone()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let derived = snapshot_with_shared_blobs(&snapshot, Some(&snapshot));
+    derived.save(other.path(), &tag).unwrap();
+
+    // Remove base blobs from the descendant so only a verified base can supply them.
+    let memory_bytes: usize = base
+        .snapshot_memory()
+        .blobs()
+        .map(|blob| {
+            let HashState::Verified(digest) = blob.hash.get().unwrap() else {
+                panic!("checked load must verify the blob hash");
+            };
+            std::fs::remove_file(other.path().join("blobs/sha256").join(digest)).unwrap();
+            blob.memory().as_slice().len()
+        })
+        .sum();
+
+    assert!(Snapshot::checked_load(other.path(), tag.clone()).is_err());
+    assert!(
+        uncached
+            .checked_load_in_lineage(other.path(), tag.clone())
+            .is_err()
+    );
+
+    // Reuse the verified base without rehashing, then restore the complete target state.
+    let before = super::file::test_hashed_bytes();
+    let loaded = base
+        .checked_load_in_lineage(other.path(), tag.clone())
+        .unwrap();
+    assert!(super::file::test_hashed_bytes() - before < memory_bytes);
+    for (loaded, base) in loaded
+        .snapshot_memory()
+        .blobs()
+        .zip(base.snapshot_memory().blobs())
+    {
+        assert!(Arc::ptr_eq(loaded, base));
+    }
+    let before = super::file::test_hashed_bytes();
+    loaded.save(other.path(), &tag).unwrap();
+    assert!(super::file::test_hashed_bytes() - before < memory_bytes);
+    let mut sandbox = SandboxBuilder::from_snapshot(Arc::new(loaded))
+        .build()
+        .unwrap();
+    assert_eq!(sandbox.call::<i32>("AddToStatic", 1i32).unwrap(), 1);
+}
+
+#[test]
+#[cfg(not(unshared_snapshot_mem))]
+fn checked_lineage_retains_shared_layers_and_verifies_new_memory() {
+    let mut sandbox = create_test_sandbox();
+    let base = sandbox.snapshot().unwrap();
+    let base_dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    base.save(base_dir.path(), &tag).unwrap();
+    let base = Arc::new(Snapshot::checked_load(base_dir.path(), tag.clone()).unwrap());
+    sandbox.restore(base.clone()).unwrap();
+
+    // Each checkpoint shares the verified base while preserving newly changed state.
+    let mut last_dir = None;
+    for value in 1..=3 {
+        assert_eq!(sandbox.call::<i32>("AddToStatic", 1i32).unwrap(), value);
+        let captured = sandbox.snapshot().unwrap();
+        assert!(captured.snapshot_memory().layers().iter().any(|layer| {
+            base.snapshot_memory()
+                .layers()
+                .iter()
+                .any(|base| Arc::ptr_eq(layer, base))
+        }));
+        let compacted = captured.compact(Some(&base)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        compacted.save(dir.path(), &tag).unwrap();
+        let loaded = Arc::new(
+            base.checked_load_in_lineage(dir.path(), tag.clone())
+                .unwrap(),
+        );
+        assert!(loaded.snapshot_memory().layers().iter().any(|layer| {
+            base.snapshot_memory()
+                .layers()
+                .iter()
+                .any(|base| Arc::ptr_eq(layer, base))
+        }));
+        assert!(
+            loaded.snapshot_memory().layers().len() <= base.snapshot_memory().layers().len() + 1
+        );
+        sandbox.restore(loaded).unwrap();
+        last_dir = Some(dir);
+    }
+    assert_eq!(sandbox.call::<i32>("GetStatic", ()).unwrap(), 3);
+    drop(sandbox);
+
+    // New layers are not covered by the base's verification and must be checked.
+    let dir = last_dir.unwrap();
+    let loaded = base
+        .checked_load_in_lineage(dir.path(), tag.clone())
+        .unwrap();
+    let new_blob = loaded
+        .snapshot_memory()
+        .blobs()
+        .find(|blob| {
+            !base
+                .snapshot_memory()
+                .blobs()
+                .any(|base| Arc::ptr_eq(blob, base))
+        })
+        .unwrap();
+    let HashState::Verified(digest) = new_blob.hash.get().unwrap() else {
+        panic!("checked lineage loading must verify the new blob hash");
+    };
+    let path = dir.path().join("blobs/sha256").join(digest);
+    drop(loaded);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let error = base.checked_load_in_lineage(dir.path(), tag).err().unwrap();
+    assert!(error.to_string().contains("digest mismatch"), "{error}");
+}
+
+#[test]
+fn save_trusts_replaced_files_and_writes_new_destinations() {
+    let snapshot = create_snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    let tag = OciTag::new("latest").unwrap();
+    snapshot.save(dir.path(), &tag).unwrap();
+    let blob = find_snapshot_blob(dir.path());
+    let replacement = dir.path().join("replacement");
+    std::fs::copy(&blob, &replacement).unwrap();
+    std::fs::rename(replacement, &blob).unwrap();
+    let blob_len = std::fs::metadata(&blob).unwrap().len() as usize;
+    let before = super::file::test_hashed_bytes();
+    snapshot.save(dir.path(), &tag).unwrap();
+    assert!(super::file::test_hashed_bytes() - before < blob_len);
+
+    let other = tempfile::tempdir().unwrap();
+    snapshot.save(other.path(), &tag).unwrap();
+    Snapshot::checked_load(other.path(), tag).unwrap();
 }
 
 #[test]
@@ -886,18 +1775,16 @@ fn restore_missing_transport_preserves_target() {
 }
 
 #[test]
-fn load_noncanonical_transport_preserves_target() {
-    // Give an empty G2H ring a nonzero descriptor.
+fn load_invalid_transport_layout_preserves_target() {
     let snapshot = create_snapshot();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snap");
     let tag = OciTag::new("latest").unwrap();
     snapshot.save(&path, &tag).unwrap();
 
-    let transport_path = find_transport_blob(&path);
-    let mut bytes = std::fs::read(&transport_path).unwrap();
-    bytes[40] = 1;
-    std::fs::write(&transport_path, bytes).unwrap();
+    rewrite_config(&path, |cfg| {
+        cfg["layout"]["h2g_queue_size"] = Value::from(3);
+    });
 
     // Seed guest state and read the mapped file before caching the snapshot.
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -923,7 +1810,9 @@ fn load_noncanonical_transport_preserves_target() {
         .unwrap_err();
 
     assert!(
-        error.to_string().contains("invalid canonical G2H image"),
+        error
+            .to_string()
+            .contains("h2g_queue_size (3) is not a valid transport value"),
         "{error}"
     );
     assert!(target.status().is_ready());
@@ -1143,6 +2032,25 @@ fn abi_version_mismatch_rejected() {
         "expected ABI version mismatch, got: {}",
         msg
     );
+}
+
+#[test]
+fn abi_mismatch_precedes_layer_validation() {
+    let (_dir, path) = save_for_mutation();
+    rewrite_config(&path, |cfg| {
+        cfg["abi_version"] = Value::from(11);
+    });
+    rewrite_manifest(&path, |manifest| {
+        let mut transport = manifest["layers"][0].clone();
+        transport["mediaType"] = Value::from("application/vnd.hyperlight.snapshot.transport.v1");
+        manifest["layers"].as_array_mut().unwrap().push(transport);
+    });
+
+    let error = unwrap_err_snapshot(Snapshot::checked_load(
+        &path,
+        OciTag::new("latest").unwrap(),
+    ));
+    assert_err_contains(error, "snapshot ABI version mismatch");
 }
 
 #[test]
@@ -1870,7 +2778,7 @@ fn save_shares_blobs_across_tags_with_identical_content() {
         .collect();
     assert_eq!(
         blobs.len(),
-        snap.snapshot_memory().blobs().count() + 3,
+        snap.snapshot_memory().blobs().count() + 2,
         "expected deduped blobs, got {:?}",
         blobs
     );
@@ -2033,46 +2941,6 @@ fn checked_load_rejects_snapshot_blob_byte_mutation() {
     );
 }
 
-#[test]
-fn checked_load_rejects_transport_blob_byte_mutation() {
-    let snapshot = create_snapshot();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("snap");
-    snapshot
-        .save(&path, &OciTag::new("latest").unwrap())
-        .unwrap();
-
-    let transport_path = find_transport_blob(&path);
-    let mut bytes = std::fs::read(&transport_path).unwrap();
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 0xFF;
-    std::fs::write(&transport_path, bytes).unwrap();
-
-    let err = unwrap_err_snapshot(Snapshot::checked_load(
-        &path,
-        OciTag::new("latest").unwrap(),
-    ));
-    assert_err_contains(err, "digest");
-}
-
-#[test]
-fn unchecked_load_rejects_noncanonical_transport() {
-    let snapshot = create_snapshot();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("snap");
-    snapshot
-        .save(&path, &OciTag::new("latest").unwrap())
-        .unwrap();
-
-    let transport_path = find_transport_blob(&path);
-    let mut bytes = std::fs::read(&transport_path).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&transport_path, bytes).unwrap();
-
-    let error = unwrap_err_snapshot(Snapshot::load(&path, OciTag::new("latest").unwrap()));
-    assert_err_contains(error, "invalid canonical H2G image");
-}
-
 /// Config-blob byte mutation must be caught by digest verification
 /// before any structural validator runs.
 #[test]
@@ -2219,37 +3087,27 @@ fn layered_oci_rejects_missing_descriptor() {
         &path,
         OciTag::new("latest").unwrap(),
     ));
-    assert_err_contains(err, "snapshot layers and one transport layer");
+    assert_err_contains(err, "snapshot layers, found");
 }
 
 #[test]
 fn layered_oci_rejects_wrong_descriptor_media() {
-    for (media_type, expected_error) in [
-        (
-            super::file::MT_SNAPSHOT_V2,
-            "unexpected snapshot layer media type",
-        ),
-        (
-            super::file::MT_TRANSPORT_V1,
-            "unexpected transport layer media type",
-        ),
-    ] {
-        let (_dir, path) = save_for_mutation();
-        rewrite_manifest(&path, |manifest| {
-            let descriptor = manifest["layers"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|descriptor| descriptor["mediaType"] == media_type)
-                .unwrap();
-            descriptor["mediaType"] = Value::from("application/vnd.example.other");
-        });
-        let err = unwrap_err_snapshot(Snapshot::checked_load(
-            &path,
-            OciTag::new("latest").unwrap(),
-        ));
-        assert_err_contains(err, expected_error);
-    }
+    let (_dir, path) = save_for_mutation();
+    make_layered_layout(&path, true);
+    rewrite_manifest(&path, |manifest| {
+        let descriptor = manifest["layers"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        descriptor["mediaType"] = Value::from("application/vnd.example.other");
+    });
+
+    let err = unwrap_err_snapshot(Snapshot::checked_load(
+        &path,
+        OciTag::new("latest").unwrap(),
+    ));
+    assert_err_contains(err, "unexpected snapshot layer media type");
 }
 
 #[test]
@@ -2543,16 +3401,22 @@ fn legacy_config_versions_rejected() {
         "application/vnd.hyperlight.snapshot.config.v3+json",
         "application/vnd.hyperlight.snapshot.config.v4+json",
         "application/vnd.hyperlight.snapshot.config.v5+json",
+        "application/vnd.hyperlight.snapshot.config.v6+json",
     ] {
         let (_dir, path) = save_for_mutation();
         rewrite_manifest(&path, |m| {
             m["config"]["mediaType"] = Value::from(media_type);
+            m["artifactType"] = Value::from(media_type);
         });
-        let err = unwrap_err_snapshot(Snapshot::checked_load(
-            &path,
-            OciTag::new("latest").unwrap(),
-        ));
-        assert_err_contains(err, "incompatible with snapshot ABI 10");
+        for checked in [false, true] {
+            let tag = OciTag::new("latest").unwrap();
+            let err = unwrap_err_snapshot(if checked {
+                Snapshot::checked_load(&path, tag)
+            } else {
+                Snapshot::load(&path, tag)
+            });
+            assert_err_contains(err, "incompatible with current config schema");
+        }
     }
 }
 
@@ -2594,20 +3458,6 @@ fn unknown_snapshot_layer_media_type_rejected() {
         OciTag::new("latest").unwrap(),
     ));
     assert_err_contains(err, "snapshot layer media type");
-}
-
-#[test]
-fn unknown_transport_layer_media_type_rejected() {
-    let (_dir, path) = save_for_mutation();
-    rewrite_manifest(&path, |m| {
-        let descriptor = m["layers"].as_array_mut().unwrap().last_mut().unwrap();
-        descriptor["mediaType"] = Value::from("application/vnd.example.unknown.v1");
-    });
-    let err = unwrap_err_snapshot(Snapshot::checked_load(
-        &path,
-        OciTag::new("latest").unwrap(),
-    ));
-    assert_err_contains(err, "transport layer media type");
 }
 
 /// Annotations injected by third-party tools (cosign, ORAS, build
@@ -2674,23 +3524,6 @@ fn config_blob_size_descriptor_mismatch_rejected() {
         OciTag::new("latest").unwrap(),
     ));
     assert_err_contains(err, "config blob size mismatch");
-}
-
-#[test]
-fn transport_blob_size_descriptor_mismatch_rejected() {
-    let (_dir, path) = save_for_mutation();
-    rewrite_manifest(&path, |manifest| {
-        let descriptor = manifest["layers"]
-            .as_array_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap();
-        let size = descriptor["size"].as_u64().unwrap();
-        descriptor["size"] = Value::from(size + 1);
-    });
-
-    let error = unwrap_err_snapshot(Snapshot::load(&path, OciTag::new("latest").unwrap()));
-    assert_err_contains(error, "transport blob size mismatch");
 }
 
 /// `load` reaches the config JSON parser. The digest path
@@ -3208,44 +4041,6 @@ fn config_blob_too_large_rejected() {
 }
 
 #[test]
-fn transport_blob_at_size_limit_reaches_decoder() {
-    let (_dir, path) = save_for_mutation();
-    let transport_path = find_transport_blob(&path);
-    let bytes = vec![0; 2 * 1024 * 1024];
-    std::fs::write(transport_path, &bytes).unwrap();
-    rewrite_manifest(&path, |manifest| {
-        let descriptor = manifest["layers"]
-            .as_array_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap();
-        descriptor["size"] = Value::from(bytes.len() as u64);
-    });
-
-    let error = unwrap_err_snapshot(Snapshot::load(&path, OciTag::new("latest").unwrap()));
-    assert_err_contains(error, "snapshot transport magic is invalid");
-}
-
-#[test]
-fn transport_blob_too_large_rejected() {
-    let (_dir, path) = save_for_mutation();
-    let transport_path = find_transport_blob(&path);
-    let bytes = vec![0; 2 * 1024 * 1024 + 1];
-    std::fs::write(transport_path, &bytes).unwrap();
-    rewrite_manifest(&path, |manifest| {
-        let descriptor = manifest["layers"]
-            .as_array_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap();
-        descriptor["size"] = Value::from(bytes.len() as u64);
-    });
-
-    let error = unwrap_err_snapshot(Snapshot::load(&path, OciTag::new("latest").unwrap()));
-    assert_err_contains(error, "exceeds maximum allowed 2097152 bytes");
-}
-
-#[test]
 fn oci_layout_too_large_rejected() {
     let (_dir, path) = save_for_mutation();
     let huge = vec![b'a'; 1024 * 1024 + 16];
@@ -3429,7 +4224,7 @@ fn symlink_config_blob_rejected() {
 
 #[test]
 #[cfg(unix)]
-fn save_replaces_symlink_snapshot_blob_with_regular_file() {
+fn save_rejects_symlink_snapshot_blob_without_replacing_it() {
     let snapshot = create_snapshot();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snap");
@@ -3445,23 +4240,19 @@ fn save_replaces_symlink_snapshot_blob_with_regular_file() {
     std::fs::rename(&blob, &real).unwrap();
     std::os::unix::fs::symlink(&real, &blob).unwrap();
 
-    // Re-save. `put_blob_if_absent` sees the path is a symlink, not a
-    // regular file, and rewrites it via an atomic rename.
-    snapshot
-        .save(&path, &OciTag::new("latest").unwrap())
-        .unwrap();
-
-    let meta = std::fs::symlink_metadata(&blob).unwrap();
-    assert!(
-        meta.file_type().is_file() && !meta.file_type().is_symlink(),
-        "expected the snapshot blob to be a regular file after re-save"
-    );
-
-    let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
-    let mut sbox =
-        Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sbox.call("Echo", "hello\n".to_string()).unwrap();
-    assert_eq!(result, "hello\n");
+    let index = std::fs::read(path.join("index.json")).unwrap();
+    let bytes = std::fs::read(&real).unwrap();
+    let tag = OciTag::new("must-not-publish").unwrap();
+    for result in [
+        snapshot.save(&path, &tag),
+        snapshot.checked_save(&path, &tag),
+    ] {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+    assert_eq!(std::fs::read_link(&blob).unwrap(), real);
+    assert_eq!(std::fs::read(&real).unwrap(), bytes);
+    assert_eq!(std::fs::read(path.join("index.json")).unwrap(), index);
 }
 
 /// A blob file whose size differs from its descriptor is rejected before
@@ -3560,12 +4351,12 @@ fn persisted_non_default_layout_loads_and_runs() {
 fn round_trip_preserves_transport_layout() {
     let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
         .scratch_size(512 * 1024)
-        .g2h_queue_size(128)
-        .h2g_queue_size(16)
-        .g2h_buffer_size(8192)
-        .h2g_buffer_size(2048)
-        .g2h_pool_pages(16)
-        .h2g_pool_pages(6)
+        .guest_to_host_queue_size(128)
+        .host_to_guest_queue_size(16)
+        .guest_to_host_buffer_size(8192)
+        .host_to_guest_buffer_size(2048)
+        .guest_to_host_pool_pages(16)
+        .host_to_guest_pool_pages(6)
         .build()
         .unwrap();
 
@@ -3593,6 +4384,14 @@ fn round_trip_preserves_transport_layout() {
     assert_eq!(loaded.layout().get_g2h_pool_pages(), 16);
     assert_eq!(loaded.layout().get_h2g_pool_pages(), 6);
     assert_eq!(loaded.layout().get_transport_arena(), expected);
+
+    let mut restored = SandboxBuilder::from_snapshot(Arc::new(loaded))
+        .build()
+        .unwrap();
+    assert_eq!(
+        restored.call::<String>("Echo", payload.clone()).unwrap(),
+        payload
+    );
 }
 
 #[test]
@@ -3984,12 +4783,12 @@ fn from_snapshot_silently_ignores_layout_overrides() {
 
     let mut sbox2 = SandboxBuilder::from_snapshot(snapshot.clone())
         .scratch_size(original.get_scratch_size() * 2)
-        .g2h_queue_size(128)
-        .h2g_queue_size(16)
-        .g2h_buffer_size(8192)
-        .h2g_buffer_size(2048)
-        .g2h_pool_pages(16)
-        .h2g_pool_pages(6)
+        .guest_to_host_queue_size(128)
+        .host_to_guest_queue_size(16)
+        .guest_to_host_buffer_size(8192)
+        .host_to_guest_buffer_size(2048)
+        .guest_to_host_pool_pages(16)
+        .host_to_guest_pool_pages(6)
         .build()
         .unwrap();
 

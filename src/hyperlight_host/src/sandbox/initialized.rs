@@ -5,12 +5,21 @@ use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(crashdump)]
 use std::path::PathBuf;
+#[cfg(feature = "streams")]
+use std::pin::pin;
+#[cfg(feature = "streams")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "streams")]
+use std::task::{Context, Poll, Wake, Waker};
+#[cfg(feature = "streams")]
+use std::thread::{self, Thread};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     ParameterValue, ReturnType, ReturnValue,
 };
+use hyperlight_common::stream::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
@@ -19,10 +28,15 @@ use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{Snapshot, SnapshotOptions};
 use crate::func::{ParameterTuple, SupportedReturnType};
+#[cfg(feature = "streams")]
+use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
+#[cfg(feature = "streams")]
+use crate::hypervisor::hyperlight_vm::{DispatchGuestCallError, RunVmError};
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
+use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
-use crate::mem::mgr::{ExecutionMode, SandboxMemoryManager};
+use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
 use crate::metrics::{
     METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, maybe_time_and_emit_guest_call,
@@ -83,20 +97,22 @@ impl SandboxStatus {
 /// ready again.
 pub struct Sandbox {
     status: SandboxStatus,
+    /// A prepared progress turn must run before the next request is posted.
+    #[cfg(feature = "streams")]
+    progress_pending: bool,
     pub(crate) host_funcs: Arc<Mutex<FunctionRegistry>>,
     pub(crate) mem_mgr: SandboxMemoryManager<HostSharedMemory>,
     vm: HyperlightVm,
     /// If the current state of the sandbox has been captured in a snapshot,
     /// that snapshot is stored here.
     pub(crate) snapshot: Option<Arc<Snapshot>>,
-    /// Whether the transport needs a checkpoint before snapshot capture.
-    transport_dirty: bool,
     /// Optional callback to discover page table roots from guest memory.
     /// Given (snapshot_mem, scratch_mem, cr3), returns a list of root GPAs.
     /// If not set, only CR3 is used as the single root.
     pt_root_finder: Option<PtRootFinder>,
     /// Configuration for [`recreate()`](Self::recreate). [`log_level()`](Self::log_level)
     /// updates its guest log level.
+    #[allow(deprecated)]
     config: crate::sandbox::SandboxConfiguration,
 }
 
@@ -129,6 +145,47 @@ impl SnapshotMemoryReader<'_> {
 pub type PtRootFinder =
     Box<dyn Fn(&SnapshotMemoryReader<'_>, &[u8], u64) -> Result<Vec<u64>> + Send>;
 
+/// What the host prepared for this guest entry.
+enum DispatchKind {
+    Call,
+    #[cfg(feature = "streams")]
+    Progress,
+}
+
+/// The same public cancellation error can leave the sandbox ready or poisoned.
+struct GuestExecutionError {
+    error: HyperlightError,
+    poison: bool,
+}
+
+impl From<HyperlightError> for GuestExecutionError {
+    fn from(error: HyperlightError) -> Self {
+        let poison = error.is_poison_error();
+        Self { error, poison }
+    }
+}
+
+/// Wakes the thread that runs a [`Sandbox::block_on`] drive.
+#[cfg(feature = "streams")]
+struct BlockOnWaker {
+    /// The thread that parks while the drive waits.
+    thread: Thread,
+    /// Set by each wake, so a future that consumes the thread's park token cannot lose a wake.
+    notified: AtomicBool,
+}
+
+#[cfg(feature = "streams")]
+impl Wake for BlockOnWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notified.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
 fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
     let mut seen = BTreeSet::from([active_root]);
     let mut normalized = vec![active_root];
@@ -148,6 +205,7 @@ impl Sandbox {
     fn poison(&mut self) {
         if self.status.is_ready() {
             self.status = SandboxStatus::Poisoned;
+            self.mem_mgr.mux.fail();
         }
     }
 
@@ -156,6 +214,7 @@ impl Sandbox {
     /// This function is not equivalent to doing an `evolve` from uninitialized
     /// to initialized, and is purposely not exposed publicly outside the crate
     /// (as a `From` implementation would be)
+    #[allow(deprecated)]
     #[instrument(skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn from_uninit(
         host_funcs: Arc<Mutex<FunctionRegistry>>,
@@ -163,16 +222,14 @@ impl Sandbox {
         vm: HyperlightVm,
         config: crate::sandbox::SandboxConfiguration,
     ) -> Sandbox {
-        // Initialization can log or call the host before the first guest call.
-        let transport_dirty = matches!(mgr.next_action, super::snapshot::NextAction::Initialise(_));
-
         Self {
             status: SandboxStatus::Ready,
+            #[cfg(feature = "streams")]
+            progress_pending: false,
             host_funcs,
             mem_mgr: mgr,
             vm,
             snapshot: None,
-            transport_dirty,
             pt_root_finder: None,
             config,
         }
@@ -232,8 +289,7 @@ impl Sandbox {
     /// From a snapshot taken on another sandbox:
     ///
     /// ```no_run
-    /// # use std::sync::Arc;
-    /// # use hyperlight_host::{HostFunctions, Sandbox, SandboxBuilder};
+    /// # use hyperlight_host::SandboxBuilder;
     /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// // Create and initialize a sandbox the normal way
     /// let mut sandbox = SandboxBuilder::from_file("guest.bin").build()?;
@@ -242,7 +298,7 @@ impl Sandbox {
     /// let snapshot = sandbox.snapshot()?;
     ///
     /// // Create a new sandbox directly from the snapshot
-    /// let mut sandbox2 = Sandbox::from_snapshot(snapshot, HostFunctions::default(), None)?;
+    /// let mut sandbox2 = SandboxBuilder::from_snapshot(snapshot).build()?;
     /// let result: i32 = sandbox2.call("GetValue", ())?;
     /// # Ok(())
     /// # }
@@ -252,16 +308,21 @@ impl Sandbox {
     ///
     /// ```no_run
     /// # use std::sync::Arc;
-    /// # use hyperlight_host::{HostFunctions, Sandbox};
+    /// # use hyperlight_host::SandboxBuilder;
     /// # use hyperlight_host::sandbox::snapshot::{OciTag, Snapshot};
     /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let tag = OciTag::new("latest")?;
     /// let snapshot = Arc::new(Snapshot::load("./guest_snapshot", tag)?);
-    /// let mut sandbox = Sandbox::from_snapshot(snapshot, HostFunctions::default(), None)?;
+    /// let mut sandbox = SandboxBuilder::from_snapshot(snapshot).build()?;
     /// let result: String = sandbox.call("Echo", "hello".to_string())?;
     /// # Ok(())
     /// # }
     /// ```
+    #[deprecated(
+        since = "0.18.0",
+        note = "use SandboxBuilder::from_snapshot to create and configure sandboxes"
+    )]
+    #[allow(deprecated)]
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     pub fn from_snapshot(
         snapshot: Arc<Snapshot>,
@@ -284,6 +345,7 @@ impl Sandbox {
         )
     }
 
+    #[allow(deprecated)]
     fn build_from_snapshot(
         snapshot: Arc<Snapshot>,
         host_funcs: Arc<Mutex<FunctionRegistry>>,
@@ -339,7 +401,7 @@ impl Sandbox {
             snapshot.next_action(),
             super::snapshot::NextAction::Initialise(_)
         ) {
-            hshm.finish_snapshot_checkpoint()?;
+            hshm.require_initialization_complete()?;
         }
 
         if matches!(snapshot.next_action(), super::snapshot::NextAction::Call(_)) {
@@ -402,6 +464,10 @@ impl Sandbox {
     /// conceptual tree of states. Calling this method again without changing the
     /// sandbox returns the same snapshot.
     ///
+    /// Capture fails with [`crate::HyperlightError::StreamsActive`] while cross-boundary streams
+    /// or guest tasks are live, including pending reader closes. This leaves the sandbox and
+    /// streams unchanged.
+    ///
     /// A snapshot holds at most 30 memory layers. A capture that changes memory adds
     /// one layer. A layer drops out once later changes replace all of its pages.
     /// Creating a snapshot fails when it would exceed this limit or finds no room
@@ -458,8 +524,8 @@ impl Sandbox {
     /// Like [`Self::snapshot`], with [`SnapshotOptions`] for how the
     /// snapshot restores. Default options take the same snapshot as
     /// [`Self::snapshot`]. The sandbox continues from the captured snapshot,
-    /// with its scratch size. It returns the same sandbox status errors as
-    /// [`Self::snapshot`].
+    /// with its scratch size. It has the same capture restrictions and status
+    /// errors as [`Self::snapshot`].
     ///
     /// # Examples
     ///
@@ -479,6 +545,19 @@ impl Sandbox {
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn snapshot_with_options(&mut self, options: &SnapshotOptions) -> Result<Arc<Snapshot>> {
         self.check_ready()?;
+
+        // The guest runs nothing between turns, so its last STATUS is current.
+        let streams = &self.mem_mgr.mux;
+
+        #[cfg(feature = "streams")]
+        if self.progress_pending {
+            return Err(HyperlightError::StreamsActive);
+        }
+
+        if streams.has_live_streams() || streams.status().contains(StatusFlags::ACTIVE) {
+            return Err(HyperlightError::StreamsActive);
+        }
+
         // Unpacked in full so that a new option has to decide whether the
         // cached plain snapshot still answers it.
         let SnapshotOptions { scratch_size } = options;
@@ -492,7 +571,6 @@ impl Sandbox {
             return self.capture_snapshot(scratch_size);
         }
 
-        // Reject a bad size before the capture enters the guest.
         self.mem_mgr.layout.with_scratch_size(scratch_size)?;
         self.capture_snapshot(scratch_size)
     }
@@ -500,9 +578,7 @@ impl Sandbox {
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
-        if self.transport_dirty {
-            self.checkpoint_transport_for_snapshot()?;
-        }
+        self.mem_mgr.abort_buffer.clear();
 
         let mapped_regions_iter = self.vm.get_mapped_regions();
         let mapped_regions_vec: Vec<MemoryRegion> = mapped_regions_iter.cloned().collect();
@@ -589,18 +665,6 @@ impl Sandbox {
         Ok(snapshot)
     }
 
-    fn checkpoint_transport_for_snapshot(&mut self) -> Result<()> {
-        self.with_guest_execution(|sbox| {
-            sbox.mem_mgr.begin_snapshot_checkpoint()?;
-            sbox.dispatch_guest_call_restricted()?;
-
-            sbox.mem_mgr.finish_snapshot_checkpoint()?;
-
-            sbox.transport_dirty = false;
-            Ok(())
-        })
-    }
-
     fn remove_dynamic_mappings(&mut self) -> Result<()> {
         let regions = self.vm.get_mapped_regions().cloned().collect::<Vec<_>>();
         for region in &regions {
@@ -612,7 +676,10 @@ impl Sandbox {
     }
 
     fn restore_memory_and_mappings(&mut self, snapshot: &Snapshot) -> Result<()> {
-        let (snapshot_mem, scratch_mem) = self.mem_mgr.restore_snapshot(snapshot)?;
+        let hypervisor = get_available_hypervisor().ok_or(HyperlightError::NoHypervisorFound())?;
+        let reset =
+            hypervisor.resolve_memory_reset_strategy(self.config.get_memory_reset_strategy())?;
+        let (snapshot_mem, scratch_mem) = self.mem_mgr.restore_snapshot(snapshot, reset)?;
         self.vm
             .update_snapshot_mapping(snapshot_mem)
             .map_err(HyperlightVmError::UpdateRegion)?;
@@ -625,6 +692,10 @@ impl Sandbox {
     }
 
     /// Restores the sandbox's memory to a previously captured snapshot state.
+    ///
+    /// Restore ends live cross-boundary streams. Writes to guest readers fail
+    /// with [`ReaderClosed`](hyperlight_common::stream::StreamError::ReaderClosed).
+    /// Readers from the guest reach EOF after their buffered bytes.
     ///
     /// The sandbox's registered host functions must be a superset of
     /// those required by the snapshot (matched by name and
@@ -769,11 +840,19 @@ impl Sandbox {
             ));
         }
 
-        // Errors below leave the sandbox poisoned unless base mapping updates make it unrecoverable.
-        self.status = SandboxStatus::Poisoned;
         self.snapshot = None;
 
-        self.remove_dynamic_mappings()?;
+        if let Err(error) = self.remove_dynamic_mappings() {
+            self.poison();
+            return Err(error);
+        }
+
+        // Restoring memory replaces the stream session.
+        self.status = SandboxStatus::Poisoned;
+        #[cfg(feature = "streams")]
+        {
+            self.progress_pending = false;
+        }
 
         if let Err(error) = self.restore_memory_and_mappings(&snapshot) {
             self.status = SandboxStatus::Unrecoverable;
@@ -801,7 +880,6 @@ impl Sandbox {
 
         // The restored snapshot is now our most current snapshot
         self.snapshot = Some(snapshot.clone());
-        self.transport_dirty = false;
 
         // Clear poison state when successfully restoring from snapshot.
         //
@@ -1010,6 +1088,81 @@ impl Sandbox {
         })
     }
 
+    /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
+    ///
+    /// The drive enters the guest when host stream records are pending or the guest reports
+    /// ready tasks. Otherwise it parks the thread until `work` or a stream wakes it. It returns
+    /// once `work` completes, so other pending stream work waits for a later drive or call.
+    ///
+    /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
+    /// streams and buffers, and need not be `Send`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use hyperlight_host::Sandbox;
+    /// # use hyperlight_host::stream::StreamReader;
+    /// # fn example(sandbox: &mut Sandbox, mut reader: StreamReader<u8>) -> anyhow::Result<()> {
+    /// let mut buffer = [0; 4096];
+    /// let len = sandbox.block_on(async {
+    ///     Ok::<_, anyhow::Error>(reader.read(&mut buffer).await?)
+    /// })?;
+    /// # let _ = len;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "streams")]
+    pub fn block_on<T, E, F>(&mut self, work: F) -> std::result::Result<T, E>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: From<HyperlightError>,
+    {
+        self.drive(work)?
+    }
+
+    /// Poll `work` to completion, running progress turns while it waits.
+    #[cfg(feature = "streams")]
+    #[instrument(err(Debug), skip_all, parent = Span::current())]
+    fn drive<F: Future>(&mut self, work: F) -> Result<F::Output> {
+        self.check_ready()?;
+
+        let wake = Arc::new(BlockOnWaker {
+            thread: thread::current(),
+            notified: AtomicBool::new(false),
+        });
+
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let mut work = pin!(work);
+
+        let cancel = CancelScope::start(self.vm.interrupt_handle(), &waker);
+
+        loop {
+            wake.notified.swap(false, Ordering::Acquire);
+
+            if let Poll::Ready(output) = work.as_mut().poll(&mut cx) {
+                return Ok(output);
+            }
+
+            // The guest is not running, so the sandbox stays ready.
+            if cancel.is_requested() {
+                return Err(HyperlightError::ExecutionCanceledByHost());
+            }
+
+            let streams = &self.mem_mgr.mux;
+            let host_rdy = streams.poll_pending(&mut cx).is_ready();
+            let guest_rdy = streams.status().contains(StatusFlags::READY);
+
+            if host_rdy || guest_rdy || self.progress_pending {
+                self.run_progress_turn()?;
+            } else {
+                while !wake.notified.swap(false, Ordering::Acquire) {
+                    thread::park();
+                }
+            }
+        }
+    }
+
     /// Maps a region of host memory into the sandbox address space.
     ///
     /// The base address and length must meet platform alignment requirements
@@ -1140,9 +1293,19 @@ impl Sandbox {
         args: Vec<ParameterValue>,
     ) -> Result<ReturnValue> {
         self.check_ready()?;
-        self.with_guest_execution(|sbox| {
-            sbox.transport_dirty = true;
 
+        // ===== KILL() TIMING POINT 1 =====
+        // Cancellation set before this reset is ignored for this call.
+        // Cancellation during request preparation must reach the VM.
+        self.vm.clear_cancel();
+
+        // The guest must consume a staged stream batch before a new request can lead the queue.
+        #[cfg(feature = "streams")]
+        if self.progress_pending {
+            self.run_progress_turn()?;
+        }
+
+        let result = self.with_guest_execution(|sbox| {
             let fc = FunctionCall::new(
                 function_name.to_string(),
                 Some(args),
@@ -1150,63 +1313,77 @@ impl Sandbox {
                 return_type,
             );
 
-            let cid = sbox.mem_mgr.write_guest_function_call(&fc)?;
-            sbox.dispatch_guest_call()?;
+            let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
+            sbox.dispatch_turn(DispatchKind::Call)?;
+            sbox.mem_mgr
+                .read_h2g_result_from_g2h(cid)
+                .map_err(Into::into)
+        })?;
 
-            let guest_result = sbox.mem_mgr.read_h2g_result_from_g2h(cid)?.into_inner();
+        result.into_inner().map_err(|guest_error| {
+            metrics::counter!(
+                METRIC_GUEST_ERROR,
+                METRIC_GUEST_ERROR_LABEL_CODE => (guest_error.code as u64).to_string()
+            )
+            .increment(1);
 
-            match guest_result {
-                Ok(val) => Ok(val),
-                Err(guest_error) => {
-                    metrics::counter!(
-                        METRIC_GUEST_ERROR,
-                        METRIC_GUEST_ERROR_LABEL_CODE => (guest_error.code as u64).to_string()
-                    )
-                    .increment(1);
-
-                    Err(HyperlightError::GuestError(
-                        guest_error.code,
-                        guest_error.message,
-                    ))
-                }
-            }
+            HyperlightError::GuestError(guest_error.code, guest_error.message)
         })
     }
 
-    fn with_guest_execution<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        // ===== KILL() TIMING POINT 1 =====
-        // Cancellation set before this reset is ignored for this operation.
-        // Cancellation during request preparation must reach the VM.
-        self.vm.clear_cancel();
+    /// Run one progress turn: flush host stream records, enter the guest to poll its ready tasks,
+    /// and apply the records and STATUS it sends.
+    #[cfg(feature = "streams")]
+    fn run_progress_turn(&mut self) -> Result<()> {
+        self.check_ready()?;
+        self.snapshot = None;
+
+        self.with_guest_execution(|sbox| {
+            sbox.mem_mgr.flush_h2g_streams()?;
+            sbox.progress_pending = true;
+            sbox.dispatch_turn(DispatchKind::Progress)?;
+            sbox.progress_pending = false;
+            sbox.mem_mgr.read_progress_from_g2h().map_err(Into::into)
+        })
+    }
+
+    /// Run `op`, which enters the guest. Then clear partial abort bytes, and poison the sandbox
+    /// on a poisoning error. Callers clear cancellation, so a drive's turns share one scope.
+    fn with_guest_execution<T>(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> std::result::Result<T, GuestExecutionError>,
+    ) -> Result<T> {
         let result = op(self);
         self.mem_mgr.abort_buffer.clear();
 
-        if result.as_ref().is_err_and(HyperlightError::is_poison_error) {
-            self.poison();
-        }
+        result.map_err(|failure| {
+            if failure.poison {
+                self.poison();
+            }
 
-        result
+            failure.error
+        })
     }
 
-    fn dispatch_guest_call(&mut self) -> Result<()> {
+    /// A progress turn cancelled before entry can resume. A posted function call cannot.
+    fn dispatch_turn(
+        &mut self,
+        kind: DispatchKind,
+    ) -> std::result::Result<(), GuestExecutionError> {
         self.vm
             .dispatch_call_from_host(&mut self.mem_mgr, &self.host_funcs)
             .map_err(|error| {
-                let (error, should_poison) = error.promote();
-                if should_poison {
-                    self.poison();
-                }
-                error
+                let (error, poison) = match (kind, error) {
+                    #[cfg(feature = "streams")]
+                    (
+                        DispatchKind::Progress,
+                        DispatchGuestCallError::Run(RunVmError::CancelledBeforeEntry),
+                    ) => (HyperlightError::ExecutionCanceledByHost(), false),
+                    (_, error) => error.promote(),
+                };
+
+                GuestExecutionError { error, poison }
             })
-    }
-
-    /// Dispatch in restricted mode, then restore the previous mode.
-    fn dispatch_guest_call_restricted(&mut self) -> Result<()> {
-        let mode = std::mem::replace(&mut self.mem_mgr.execution_mode, ExecutionMode::Restricted);
-        let res = self.dispatch_guest_call();
-        self.mem_mgr.execution_mode = mode;
-
-        res
     }
 
     /// Returns a handle for interrupting guest execution.
@@ -1394,6 +1571,7 @@ impl std::fmt::Debug for Sandbox {
 /// disagrees with `snapshot`. Used by [`Sandbox::from_snapshot`]
 /// to surface ignored caller-supplied layout values, since those
 /// fields are always taken from the snapshot.
+#[allow(deprecated)]
 fn warn_on_layout_override(
     caller: &crate::sandbox::SandboxConfiguration,
     snapshot: &crate::mem::layout::SandboxMemoryLayout,
@@ -1448,32 +1626,47 @@ fn warn_on_layout_override(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
+    #[cfg(feature = "streams")]
+    use std::future::Future;
+    #[cfg(feature = "streams")]
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
-    use std::thread;
+    #[cfg(feature = "streams")]
+    use std::task::{Context, Poll, Waker};
+    use std::{assert_matches, thread};
 
     use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-    use hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue;
+    #[cfg(feature = "streams")]
+    use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, ReturnValue};
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
     use hyperlight_common::func::{Bytes, SupportedReturnType};
+    #[cfg(feature = "streams")]
+    use hyperlight_common::stream::{self, DEFAULT_WINDOW, Mux, Side, StatusFlags};
+    #[cfg(feature = "streams")]
+    use hyperlight_common::stream::{StreamError, StreamReader};
+    #[cfg(feature = "streams")]
+    use hyperlight_common::transport::PendingMessage;
+    #[cfg(feature = "streams")]
+    use hyperlight_common::virtq::Segments;
     use hyperlight_testing::sandbox_sizes::{
         LARGE_SCRATCH_SIZE, MEDIUM_SCRATCH_SIZE, SMALL_SCRATCH_SIZE,
     };
     use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
 
-    use super::normalize_page_table_roots;
+    use super::{DispatchKind, normalize_page_table_roots};
     use crate::func::host_functions::Registerable;
     #[cfg(not(gdb))]
     use crate::hypervisor::hyperlight_vm::test_support::VmOperation;
     use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
-    use crate::mem::mgr::ExecutionMode;
     use crate::mem::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, SharedMemory as _};
     use crate::sandbox::SandboxConfiguration;
     use crate::sandbox::snapshot::{Snapshot, SnapshotOptions};
     use crate::{
-        GuestBinary, HyperlightError, Result, Sandbox, SandboxBuilder, SandboxStatus,
-        UninitializedSandbox,
+        GuestBinary, HyperlightError, MemoryResetStrategy, Result, Sandbox, SandboxBuilder,
+        SandboxStatus, UninitializedSandbox,
     };
 
     #[test]
@@ -1495,9 +1688,67 @@ mod tests {
         SnapshotOptions::default().scratch_size(scratch_size)
     }
 
+    fn free_scratch_page(sandbox: &Sandbox) -> (u64, usize) {
+        let gpa = sandbox.mem_mgr.layout.get_transport_arena().base_addr()
+            - hyperlight_common::vmem::PAGE_SIZE as u64;
+        assert!(
+            gpa >= sandbox.mem_mgr.first_free_scratch_gpa()
+                + sandbox.mem_mgr.scratch_allocated_bytes().unwrap()
+        );
+        let base =
+            hyperlight_common::layout::scratch_base_gpa(sandbox.mem_mgr.scratch_mem.mem_size());
+        (gpa, usize::try_from(gpa - base).unwrap())
+    }
+
+    /// Exercise reader transfers without entering the guest.
+    #[cfg(feature = "streams")]
+    fn transfer_reader(from: &mut Mux, to: &mut Mux, reader: StreamReader<u8>) -> StreamReader<u8> {
+        let result = FunctionCallResult::new(Ok(ReturnValue::StreamReader(reader)));
+        let pending = PendingMessage::new_result(result, 1, from).unwrap();
+        let mut buffer = Vec::new();
+
+        let encoded = pending.encode(&mut buffer).unwrap();
+        let recv =
+            FunctionCallResult::decode(encoded.control(), &mut Segments::default(), to).unwrap();
+
+        pending.settle(Ok(())).unwrap();
+
+        StreamReader::from_value(recv.into_inner().unwrap()).unwrap()
+    }
+
+    /// Read the chunks `reader` holds without waiting. Returns the bytes and whether the stream
+    /// ended.
+    #[cfg(feature = "streams")]
+    fn read_ready(reader: &mut StreamReader<u8>) -> (Vec<u8>, bool) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bytes = Vec::new();
+
+        loop {
+            match pin!(reader.read_chunk()).poll(&mut cx) {
+                Poll::Ready(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+                Poll::Ready(Ok(None)) => return (bytes, true),
+                Poll::Ready(Err(error)) => panic!("stream failed: {error}"),
+                Poll::Pending => return (bytes, false),
+            }
+        }
+    }
+
     fn assert_virtq_attached(sbox: &Sandbox) {
         assert!(sbox.mem_mgr.g2h_consumer.is_some());
         assert!(sbox.mem_mgr.h2g_consumer.is_some());
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn assert_scratch_matches_gpa_offset(sbox: &Sandbox) {
+        use crate::mem::shared_mem::GUEST_MEMORY_ALIGNMENT;
+        let scratch = &sbox.mem_mgr.scratch_mem;
+        let gpa = hyperlight_common::layout::scratch_base_gpa(scratch.mem_size()) as usize;
+        if scratch.mem_size() >= GUEST_MEMORY_ALIGNMENT && gpa.is_multiple_of(page_size::get()) {
+            assert_eq!(
+                scratch.base_addr() % GUEST_MEMORY_ALIGNMENT,
+                gpa % GUEST_MEMORY_ALIGNMENT
+            );
+        }
     }
 
     /// The page between the transport arena and the reserved top pages is
@@ -1531,10 +1782,14 @@ mod tests {
     /// original size.
     #[test]
     fn snapshot_scratch_size_resizes_on_restore() {
+        let page = crate::mem::layout::SandboxMemoryLayout::host_page_size();
+        let small_size = (2 << 20) + page;
         let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .scratch_size(8 << 20)
             .build()
             .unwrap();
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         let full = sbox.snapshot().unwrap();
         // Default options and the sandbox's own size are a plain snapshot,
         // already taken.
@@ -1544,8 +1799,10 @@ mod tests {
         assert!(Arc::ptr_eq(&default, &full));
         let same = sbox.snapshot_with_options(&scratch(8 << 20)).unwrap();
         assert!(Arc::ptr_eq(&same, &full));
-        let small = sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+        let small = sbox.snapshot_with_options(&scratch(small_size)).unwrap();
+        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         assert!(Arc::ptr_eq(&sbox.snapshot().unwrap(), &small));
         assert!(matches!(
             sbox.snapshot_with_options(&scratch(4096)),
@@ -1555,18 +1812,13 @@ mod tests {
             sbox.snapshot_with_options(&scratch(32 << 30)),
             Err(HyperlightError::MemoryRequestTooBig(..))
         ));
-        // Rejected sizes do not enter the guest: a pending transport
-        // checkpoint, which a capture would run, is still pending.
         let echo: String = sbox.call("Echo", "still".to_string()).unwrap();
         assert_eq!(echo, "still");
-        assert!(sbox.transport_dirty);
         assert!(sbox.snapshot_with_options(&scratch(4096)).is_err());
         assert!(sbox.snapshot_with_options(&scratch(32 << 30)).is_err());
-        assert!(sbox.transport_dirty);
 
         // A size with room for the transport but not the page tables fails
         // when the snapshot is built, and leaves the sandbox usable.
-        let page = crate::mem::layout::SandboxMemoryLayout::host_page_size();
         let no_pt_room = sbox.mem_mgr.layout.min_scratch().next_multiple_of(page);
         assert!(matches!(
             sbox.snapshot_with_options(&scratch(no_pt_room)),
@@ -1577,7 +1829,9 @@ mod tests {
 
         for _ in 0..3 {
             sbox.restore(small.clone()).unwrap();
-            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+            #[cfg(all(target_os = "linux", not(miri)))]
+            assert_scratch_matches_gpa_offset(&sbox);
             let echo: String = sbox.call("Echo", "hello".to_string()).unwrap();
             assert_eq!(echo, "hello");
             sbox.call::<()>("AllocAndWritePattern", 32u64 << 10)
@@ -1585,7 +1839,7 @@ mod tests {
         }
         // A snapshot of the resized sandbox keeps its size.
         let again = sbox.snapshot().unwrap();
-        assert_eq!(again.layout().get_scratch_size(), 2 << 20);
+        assert_eq!(again.layout().get_scratch_size(), small_size);
 
         // So does one saved to a file and loaded back.
         let dir = tempfile::tempdir().unwrap();
@@ -1593,12 +1847,16 @@ mod tests {
         small.save(dir.path(), &tag).unwrap();
         let loaded = crate::sandbox::snapshot::Snapshot::checked_load(dir.path(), tag).unwrap();
         sbox.restore(Arc::new(loaded)).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         let echo: String = sbox.call("Echo", "loaded".to_string()).unwrap();
         assert_eq!(echo, "loaded");
 
         sbox.restore(full).unwrap();
         assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert_scratch_matches_gpa_offset(&sbox);
         let echo: String = sbox.call("Echo", "back".to_string()).unwrap();
         assert_eq!(echo, "back");
     }
@@ -1639,8 +1897,8 @@ mod tests {
         let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .scratch_size(8 << 20)
             // Pin the default pool sizes so 32 holds always outnumber the slots.
-            .h2g_pool_pages(8)
-            .g2h_pool_pages(12)
+            .host_to_guest_pool_pages(8)
+            .guest_to_host_pool_pages(12)
             .host_function("HostEchoByteChunks", |v: Vec<Bytes>| v)
             .host_function("HostNoOp", || {})
             .build()
@@ -1716,7 +1974,6 @@ mod tests {
             // After the churn the sandbox can still resize, back to 8 MiB,
             // and hold chunks there.
             let back = sbox.snapshot_with_options(&scratch(8 << 20)).unwrap();
-            assert!(!sbox.transport_dirty);
             sbox.restore(back).unwrap();
             assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
             let last = chunks(seed + 0x21);
@@ -2166,41 +2423,420 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_checkpoint_only_dirty_transport() {
-        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-            .build()
-            .unwrap();
+    fn memory_reset_strategy_controls_restores() {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
 
-        assert!(sandbox.transport_dirty);
-        let initial = sandbox.snapshot().unwrap();
-        assert!(!sandbox.transport_dirty);
+        let supports_discard = match get_available_hypervisor().unwrap() {
+            #[cfg(kvm)]
+            HypervisorType::Kvm => true,
+            #[cfg(mshv3)]
+            HypervisorType::Mshv => false,
+            #[cfg(target_os = "windows")]
+            HypervisorType::Whp => true,
+            #[cfg(hvf)]
+            HypervisorType::Hvf => false,
+        };
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::ZeroInPlace,
+            MemoryResetStrategy::Discard,
+        ] {
+            let result = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .scratch_size(2 << 20)
+                .memory_reset_strategy(strategy)
+                .build();
+            if strategy == MemoryResetStrategy::Discard && !supports_discard {
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::UnsupportedMemoryResetStrategy {
+                        strategy: MemoryResetStrategy::Discard,
+                    })
+                ));
+                let snapshot = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                    .build()
+                    .unwrap()
+                    .snapshot()
+                    .unwrap();
+                assert!(matches!(
+                    SandboxBuilder::from_snapshot(snapshot)
+                        .memory_reset_strategy(strategy)
+                        .build(),
+                    Err(HyperlightError::UnsupportedMemoryResetStrategy {
+                        strategy: MemoryResetStrategy::Discard,
+                    })
+                ));
+                continue;
+            }
+            let mut sandbox = result.unwrap();
+            let snapshot = sandbox.snapshot().unwrap();
+            let base = sandbox.mem_mgr.scratch_mem.base_addr();
+            let (gpa, offset) = free_scratch_page(&sandbox);
+            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0xff; 8]
+            );
 
-        let restored = SandboxBuilder::from_snapshot(initial).build().unwrap();
-        assert!(!restored.transport_dirty);
+            sandbox.restore(snapshot).unwrap();
 
-        sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
-        assert!(sandbox.transport_dirty);
-
-        let first = sandbox.snapshot().unwrap();
-        assert!(!sandbox.transport_dirty);
-        let cached = sandbox.snapshot().unwrap();
-        assert!(Arc::ptr_eq(&first, &cached));
-        assert!(!sandbox.transport_dirty);
-
-        sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
-        assert!(sandbox.transport_dirty);
-        sandbox.snapshot().unwrap();
-        assert!(!sandbox.transport_dirty);
+            let replaces =
+                cfg!(target_os = "windows") && strategy != MemoryResetStrategy::ZeroInPlace;
+            assert_eq!(sandbox.mem_mgr.scratch_mem.base_addr() != base, replaces);
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0; 8]
+            );
+        }
     }
 
     #[test]
-    fn snapshots_reject_noncanonical_transport_after_checkpoint() {
+    #[cfg(kvm)]
+    fn locked_scratch_preserves_default_reset_fallback() {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+        use crate::mem::shared_mem::SharedMemoryError;
+
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+            return;
+        }
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::Discard,
+        ] {
+            let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .scratch_size(2 << 20)
+                .memory_reset_strategy(strategy)
+                .build()
+                .unwrap();
+            let snapshot = sandbox.snapshot().unwrap();
+            let (gpa, offset) = free_scratch_page(&sandbox);
+            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+            let address = (sandbox.mem_mgr.scratch_mem.base_addr() + offset) as *const libc::c_void;
+            let length = page_size::get();
+            // SAFETY: The page lies within the sandbox's live scratch allocation.
+            if unsafe { libc::mlock(address, length) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOMEM | libc::EAGAIN)
+                ) {
+                    tracing::warn!(%error, "Skipping locked scratch test: mlock unavailable");
+                    return;
+                }
+                panic!("mlock failed: {error}");
+            }
+
+            let result = sandbox.restore(snapshot);
+            // SAFETY: Equal-size KVM resets keep this scratch allocation mapped.
+            assert_eq!(unsafe { libc::munlock(address, length) }, 0);
+
+            if strategy == MemoryResetStrategy::Discard {
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::SharedMemory(SharedMemoryError::MadviseFailed(error)))
+                        if error.raw_os_error() == Some(libc::EINVAL)
+                ));
+                assert_eq!(sandbox.status(), SandboxStatus::Unrecoverable);
+            } else {
+                result.unwrap();
+                assert_eq!(sandbox.status(), SandboxStatus::Ready);
+                assert_eq!(
+                    sandbox
+                        .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                        .unwrap(),
+                    [0; 8]
+                );
+                assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshots_cache_until_guest_state_changes() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
             .unwrap();
 
-        sandbox.checkpoint_transport_for_snapshot().unwrap();
-        sandbox.snapshot = None;
+        let initial = sandbox.snapshot().unwrap();
+
+        sandbox.restore(initial.clone()).unwrap();
+        assert!(Arc::ptr_eq(&initial, &sandbox.snapshot().unwrap()));
+
+        sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
+
+        let first = sandbox.snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&initial, &first));
+
+        let cached = sandbox.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
+
+        sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
+
+        let next = sandbox.snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(sandbox.call::<i32>("GetStatic", ()).unwrap(), 10);
+    }
+
+    /// Cached capture must leave the reader held by the guest intact.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn cached_snapshots_reject_sent_readers() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .scratch_size(8 << 20)
+            .build()
+            .unwrap();
+
+        sandbox.snapshot().unwrap();
+        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let (reader, mut writer) = stream::new();
+
+        let reader = transfer_reader(&mut sandbox.mem_mgr.mux, &mut guest, reader);
+        let generation = sandbox.mem_mgr.snapshot_count;
+
+        let error = sandbox.snapshot().err().unwrap();
+
+        assert_matches!(&error, HyperlightError::StreamsActive);
+
+        assert!(!error.is_poison_error());
+        assert_matches!(sandbox.status(), SandboxStatus::Ready);
+
+        assert_eq!(sandbox.mem_mgr.snapshot_count, generation);
+
+        assert!(sandbox.snapshot.is_some());
+        assert_eq!(sandbox.mem_mgr.layout.get_scratch_size(), 8 << 20);
+
+        let mut reader = transfer_reader(&mut guest, &mut sandbox.mem_mgr.mux, reader);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut bt = [0];
+        assert_matches!(pin!(writer.write(b"x")).poll(&mut cx), Poll::Ready(Ok(1)));
+        assert_matches!(pin!(reader.read(&mut bt)).poll(&mut cx), Poll::Ready(Ok(1)));
+
+        assert_eq!(&bt, b"x");
+        sandbox.snapshot().unwrap();
+    }
+
+    /// A dirty resize must reject incoming streams before entering the guest.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn dirty_resized_snapshots_reject_received_readers() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .scratch_size(8 << 20)
+            .build()
+            .unwrap();
+
+        sandbox.snapshot().unwrap();
+        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let (reader, mut writer) = stream::new();
+        let reader = transfer_reader(&mut guest, &mut sandbox.mem_mgr.mux, reader);
+
+        sandbox.call::<i32>("AddToStatic", 1i32).unwrap();
+        let generation = sandbox.mem_mgr.snapshot_count;
+
+        let error = sandbox
+            .snapshot_with_options(&scratch(4 << 20))
+            .err()
+            .unwrap();
+
+        assert_matches!(&error, HyperlightError::StreamsActive);
+
+        assert!(!error.is_poison_error());
+        assert_matches!(sandbox.status(), SandboxStatus::Ready);
+
+        assert_eq!(sandbox.mem_mgr.snapshot_count, generation);
+
+        assert!(sandbox.snapshot.is_none());
+        assert_eq!(sandbox.mem_mgr.layout.get_scratch_size(), 8 << 20);
+
+        let mut reader = transfer_reader(&mut sandbox.mem_mgr.mux, &mut guest, reader);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut bt = [0];
+        assert_matches!(pin!(writer.write(b"x")).poll(&mut cx), Poll::Ready(Ok(1)));
+        assert_matches!(pin!(reader.read(&mut bt)).poll(&mut cx), Poll::Ready(Ok(1)));
+
+        assert_eq!(&bt, b"x");
+        sandbox.snapshot().unwrap();
+    }
+
+    /// A guest task with no stream at the host blocks capture through the guest's STATUS.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn snapshots_reject_guest_tasks() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+
+        sandbox.call::<()>("StartLocalTask", ()).unwrap();
+
+        assert!(!sandbox.mem_mgr.mux.has_live_streams());
+        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+
+        let error = sandbox.snapshot().err().unwrap();
+
+        assert_matches!(&error, HyperlightError::StreamsActive);
+
+        assert!(!error.is_poison_error());
+        assert_matches!(sandbox.status(), SandboxStatus::Ready);
+
+        sandbox.call::<()>("StopLocalTask", ()).unwrap();
+
+        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::empty());
+        sandbox.snapshot().unwrap();
+    }
+
+    /// Held endpoints must observe session teardown when an older snapshot is restored.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn restore_closes_live_streams() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+
+        let snapshot = sandbox.snapshot().unwrap();
+        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+
+        let (reader, mut writer) = stream::new();
+        let _guest_reader = transfer_reader(&mut sandbox.mem_mgr.mux, &mut guest, reader);
+        let (reader, _guest_writer) = stream::new();
+
+        let mut reader = transfer_reader(&mut guest, &mut sandbox.mem_mgr.mux, reader);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut bt = [0];
+        assert_matches!(pin!(writer.write(b"x")).poll(&mut cx), Poll::Ready(Ok(1)));
+        assert_matches!(pin!(reader.read(&mut bt)).poll(&mut cx), Poll::Pending);
+
+        sandbox.restore(snapshot).unwrap();
+
+        assert_matches!(
+            pin!(writer.write(b"x")).poll(&mut cx),
+            Poll::Ready(Err(StreamError::ReaderClosed))
+        );
+        assert_matches!(pin!(reader.read(&mut bt)).poll(&mut cx), Poll::Ready(Ok(0)));
+        sandbox.snapshot().unwrap();
+    }
+
+    /// Held endpoints must observe session teardown when the sandbox is recreated.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn recreate_closes_live_streams() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+
+        let snapshot = sandbox.snapshot().unwrap();
+        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+
+        let (reader, mut writer) = stream::new();
+        let _guest_reader = transfer_reader(&mut sandbox.mem_mgr.mux, &mut guest, reader);
+        let (reader, _guest_writer) = stream::new();
+
+        let mut reader = transfer_reader(&mut guest, &mut sandbox.mem_mgr.mux, reader);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        sandbox.recreate(snapshot).unwrap();
+
+        let mut bt = [0];
+        assert_matches!(
+            pin!(writer.write(b"x")).poll(&mut cx),
+            Poll::Ready(Err(StreamError::ReaderClosed))
+        );
+        assert_matches!(pin!(reader.read(&mut bt)).poll(&mut cx), Poll::Ready(Ok(0)));
+        sandbox.snapshot().unwrap();
+    }
+
+    /// A progress turn sends the records a full G2H queue left pending. Its STATUS waits for the
+    /// host to drain the queue.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn progress_turn_flushes_records_left_pending() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .guest_to_host_queue_size(2)
+            .guest_to_host_buffer_size(4096)
+            .build()
+            .unwrap();
+
+        let data: Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
+        let mut reader: StreamReader<u8> =
+            sandbox.call("StreamBytes", (data.clone(), false)).unwrap();
+
+        // The Response and STATUS fill the queue, so the call sends no DATA.
+        assert_eq!(read_ready(&mut reader), (Vec::new(), false));
+        let status = StatusFlags::READY | StatusFlags::ACTIVE;
+        assert_eq!(sandbox.mem_mgr.mux.status(), status);
+
+        // Two Stream messages fill the queue, so STATUS waits for the host to drain it.
+        sandbox.run_progress_turn().unwrap();
+
+        assert_eq!(read_ready(&mut reader), (data, true));
+        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+    }
+
+    /// CREDIT resumes a guest producer in a progress turn, and CLOSE_READER releases its stream.
+    #[cfg(feature = "streams")]
+    #[test]
+    fn progress_turns_resume_and_release_a_guest_producer() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+
+        let window = DEFAULT_WINDOW.get() as usize;
+        let pattern: Vec<u8> = (0..2 * window).map(|i| (i % 251) as u8).collect();
+        let mut reader: StreamReader<u8> =
+            sandbox.call("StreamPattern", pattern.len() as u32).unwrap();
+
+        // The producer waits for CREDIT after the first window.
+        let (mut received, ended) = read_ready(&mut reader);
+        assert!(!ended);
+        assert_eq!(received.len(), window);
+        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+
+        // The producer writes the second window and finishes. The stream keeps STATUS ACTIVE.
+        sandbox.run_progress_turn().unwrap();
+
+        let (rest, ended) = read_ready(&mut reader);
+        received.extend(rest);
+        assert!(ended);
+        assert_eq!(received, pattern);
+        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+
+        drop(reader);
+        sandbox.run_progress_turn().unwrap();
+
+        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::empty());
+        assert!(!sandbox.mem_mgr.mux.has_live_streams());
+        sandbox.snapshot().unwrap();
+    }
+
+    #[test]
+    #[cfg(not(gdb))]
+    fn snapshot_capture_does_not_enter_guest() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
+
+        let fault_plan = sandbox.vm.inject_vm_faults([VmOperation::RunVcpu]);
+        let snapshot = sandbox.snapshot().unwrap();
+        assert!(!fault_plan.is_consumed());
+        assert_eq!(sandbox.status(), SandboxStatus::Ready);
+
+        assert!(sandbox.call::<i32>("GetStatic", ()).is_err());
+        assert!(fault_plan.is_consumed());
+
+        let mut clone = SandboxBuilder::from_snapshot(snapshot).build().unwrap();
+        assert_eq!(clone.call::<i32>("GetStatic", ()).unwrap(), 42);
+    }
+
+    #[test]
+    fn snapshots_generate_bootstrap_independently_of_live_rings() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
 
         let generation = sandbox.mem_mgr.snapshot_count;
         let ring = sandbox.mem_mgr.layout.get_transport_arena().g2h_ring_addr();
@@ -2210,26 +2846,17 @@ mod tests {
 
         sandbox.mem_mgr.scratch_mem.write::<u64>(offset, 1).unwrap();
 
-        let Err(error) = sandbox.snapshot() else {
-            panic!("expected invalid canonical transport");
-        };
+        sandbox.snapshot().unwrap();
+        assert_eq!(sandbox.mem_mgr.snapshot_count, generation + 1);
+        assert!(sandbox.snapshot.is_some());
 
-        assert!(
-            error.to_string().contains("invalid canonical G2H image"),
-            "{error}"
-        );
-        assert_eq!(sandbox.mem_mgr.snapshot_count, generation);
-        assert!(sandbox.snapshot.is_none());
-
-        // Restore the canonical descriptor before continuing the source.
-        sandbox.mem_mgr.scratch_mem.write::<u64>(offset, 0).unwrap();
         let expected = vec![0x5a; 2 * hyperlight_common::vmem::PAGE_SIZE + 137];
         let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
         assert_eq!(actual, expected);
     }
 
     #[test]
-    fn snapshot_checkpoint_ignores_idle_cancellation() {
+    fn snapshot_ignores_idle_cancellation() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
             .unwrap();
@@ -2239,13 +2866,12 @@ mod tests {
 
         sandbox.snapshot().unwrap();
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
-        assert!(!sandbox.transport_dirty);
         assert!(!sandbox.interrupt_handle().kill());
         assert_eq!(sandbox.call::<i32>("GetStatic", ()).unwrap(), 5);
     }
 
     #[test]
-    fn snapshot_checkpoint_clears_partial_abort_bytes() {
+    fn snapshot_clears_partial_abort_bytes() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
             .unwrap();
@@ -2257,45 +2883,6 @@ mod tests {
 
         assert!(sandbox.mem_mgr.abort_buffer.is_empty());
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
-    }
-
-    #[test]
-    fn restricted_dispatch_rejects_host_calls() {
-        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-            .build()
-            .unwrap();
-
-        let call = FunctionCall::new(
-            "PrintOutput".into(),
-            Some(vec![ParameterValue::String("checkpoint".into())]),
-            FunctionCallType::Guest,
-            i32::TYPE,
-        );
-        sandbox.mem_mgr.write_guest_function_call(&call).unwrap();
-
-        let error = sandbox.dispatch_guest_call_restricted().unwrap_err();
-
-        assert!(
-            error.to_string().contains("during a snapshot checkpoint"),
-            "{error}"
-        );
-        assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
-        assert_eq!(sandbox.mem_mgr.execution_mode, ExecutionMode::Unrestricted);
-    }
-
-    #[test]
-    fn restore_resets_execution_mode() {
-        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
-            .build()
-            .unwrap();
-
-        let snapshot = sandbox.snapshot().unwrap();
-        sandbox.mem_mgr.execution_mode = ExecutionMode::Restricted;
-        sandbox.restore(snapshot).unwrap();
-
-        sandbox
-            .call::<i32>("PrintOutput", "restored".to_string())
-            .unwrap();
     }
 
     #[test]
@@ -2308,15 +2895,79 @@ mod tests {
 
         let error = sandbox
             .with_guest_execution(|sandbox| {
-                sandbox.mem_mgr.begin_snapshot_checkpoint()?;
+                let call =
+                    FunctionCall::new("GetStatic".into(), None, FunctionCallType::Guest, i32::TYPE);
+                sandbox.mem_mgr.write_guest_function_call(call)?;
                 assert!(!sandbox.interrupt_handle().kill());
-                sandbox.dispatch_guest_call()
+                sandbox.dispatch_turn(DispatchKind::Call)
             })
             .unwrap_err();
 
-        assert!(matches!(error, HyperlightError::ExecutionCanceledByHost()));
+        assert_matches!(error, HyperlightError::ExecutionCanceledByHost());
         assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
         assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+    }
+
+    #[cfg(feature = "streams")]
+    #[test]
+    fn drive_resumes_a_progress_batch_cancelled_before_entry() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+
+        let (input, mut writer) = stream::new();
+        let mut output: StreamReader<u8> = sandbox.call("EchoStream", input).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert_eq!(
+            pin!(writer.write(b"once")).poll(&mut cx),
+            Poll::Ready(Ok(4))
+        );
+
+        writer.close();
+        sandbox.mem_mgr.abort_buffer.push(0xAA);
+
+        assert!(!sandbox.interrupt_handle().kill());
+        assert_matches!(
+            sandbox.run_progress_turn(),
+            Err(HyperlightError::ExecutionCanceledByHost())
+        );
+        assert!(sandbox.status().is_ready());
+        assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+
+        let received = sandbox
+            .block_on(async {
+                tokio::task::yield_now().await;
+                Ok::<_, HyperlightError>(read_ready(&mut output))
+            })
+            .unwrap();
+        assert_eq!(received, (b"once".to_vec(), true));
+    }
+
+    #[cfg(feature = "streams")]
+    #[test]
+    fn call_drains_a_cancelled_progress_batch_before_sending_its_request() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+
+        let (input, mut writer) = stream::new();
+        let mut output: StreamReader<u8> = sandbox.call("EchoStream", input).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert_eq!(
+            pin!(writer.write(b"once")).poll(&mut cx),
+            Poll::Ready(Ok(4))
+        );
+        writer.close();
+
+        assert!(!sandbox.interrupt_handle().kill());
+        assert_matches!(
+            sandbox.run_progress_turn(),
+            Err(HyperlightError::ExecutionCanceledByHost())
+        );
+        assert_eq!(sandbox.call::<i32>("EchoI32", 7).unwrap(), 7);
+        assert_eq!(read_ready(&mut output), (b"once".to_vec(), true));
     }
 
     #[test]
@@ -2340,7 +2991,6 @@ mod tests {
 
             let snapshot = sandbox.snapshot().unwrap();
             assert!(!sandbox.status().is_poisoned());
-            assert!(!sandbox.transport_dirty);
             assert!(sandbox.mem_mgr.abort_buffer.is_empty());
 
             assert_eq!(sandbox.call::<i32>(release, ()).unwrap(), retained_len);
@@ -2348,8 +2998,34 @@ mod tests {
             sandbox.restore(snapshot).unwrap();
             assert_eq!(sandbox.call::<i32>(release, ()).unwrap(), retained_len);
             sandbox.snapshot().unwrap();
-            assert!(!sandbox.transport_dirty);
         }
+    }
+
+    #[test]
+    fn retained_capture_is_ready_for_first_request() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        sandbox
+            .call::<i32>(
+                "RetainGuestByteChunks",
+                vec![Bytes::from(vec![0x5a; 6 * 1024])],
+            )
+            .unwrap();
+        let source_root = sandbox.vm.get_root_pt().unwrap();
+        sandbox.snapshot().unwrap();
+        assert_eq!(sandbox.vm.get_root_pt().unwrap(), source_root);
+
+        let expected = vec![0x3c; 24 * 1024];
+        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        assert_eq!(actual, expected);
+
+        let retained: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
+        assert_eq!(retained.concat(), vec![0x5a; 6 * 1024]);
+        assert_eq!(
+            sandbox.call::<i32>("ReleaseGuestByteChunks", ()).unwrap(),
+            6 * 1024
+        );
     }
 
     #[test]
@@ -2363,35 +3039,42 @@ mod tests {
                 vec![Bytes::from(vec![0x5a; 6 * 1024])],
             )
             .unwrap();
-        sandbox.checkpoint_transport_for_snapshot().unwrap();
-        let source_root = sandbox.vm.get_root_pt().unwrap();
         let snapshot = sandbox.snapshot().unwrap();
-        assert_eq!(sandbox.vm.get_root_pt().unwrap(), source_root);
+        sandbox.restore(snapshot).unwrap();
 
-        sandbox.restore(snapshot.clone()).unwrap();
+        let expected = vec![0x3c; 24 * 1024];
+        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        assert_eq!(actual, expected);
+
+        let retained: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
+        assert_eq!(retained.concat(), vec![0x5a; 6 * 1024]);
+        assert_eq!(
+            sandbox.call::<i32>("ReleaseGuestByteChunks", ()).unwrap(),
+            6 * 1024
+        );
+    }
+
+    #[test]
+    fn retained_clone_is_ready_for_first_request() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        sandbox
+            .call::<i32>(
+                "RetainGuestByteChunks",
+                vec![Bytes::from(vec![0x5a; 6 * 1024])],
+            )
+            .unwrap();
+        let snapshot = sandbox.snapshot().unwrap();
         let mut clone =
             Sandbox::from_snapshot(snapshot, crate::HostFunctions::default(), None).unwrap();
-        let expected = vec![0x3c; 3 * hyperlight_common::vmem::PAGE_SIZE + 117];
-        let call = FunctionCall::new(
-            "EchoGuestVecBytes".into(),
-            Some(vec![ParameterValue::VecBytes(expected.clone())]),
-            FunctionCallType::Guest,
-            Vec::<u8>::TYPE,
-        );
 
-        for restored in [&mut sandbox, &mut clone] {
-            restored.transport_dirty = true;
-            let cid = restored.mem_mgr.write_guest_function_call(&call).unwrap();
-            restored.dispatch_guest_call().unwrap();
-            let value = restored
-                .mem_mgr
-                .read_h2g_result_from_g2h(cid)
-                .unwrap()
-                .into_inner()
-                .unwrap();
-            assert_eq!(Vec::<u8>::from_value(value).unwrap(), expected);
-        }
+        let expected = vec![0x3c; 24 * 1024];
+        let actual: Vec<u8> = clone.call("EchoGuestVecBytes", expected.clone()).unwrap();
+        assert_eq!(actual, expected);
 
+        let retained: Vec<Bytes> = clone.call("ReadRetainedGuestByteChunks", ()).unwrap();
+        assert_eq!(retained.concat(), vec![0x5a; 6 * 1024]);
         assert_eq!(
             clone.call::<i32>("ReleaseGuestByteChunks", ()).unwrap(),
             6 * 1024
@@ -3303,7 +3986,6 @@ mod tests {
                     .evolve()
                     .unwrap();
                 sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
-                sandbox.checkpoint_transport_for_snapshot().unwrap();
                 let mut options = SnapshotOptions::default();
                 if resize {
                     options = scratch(sandbox.mem_mgr.layout.get_scratch_size() * 2);
@@ -6310,12 +6992,9 @@ mod tests {
         }
 
         #[test]
-        fn rejects_noncanonical_transport_snapshot() {
+        fn cloning_uses_generated_bootstrap_images() {
             let mut sbox = make_sandbox();
             sbox.call::<i32>("AddToStatic", 1i32).unwrap();
-
-            // Checkpointing repairs the rings, so inject corruption afterward.
-            sbox.checkpoint_transport_for_snapshot().unwrap();
 
             let layout = &sbox.mem_mgr.layout;
             let scratch_base = layout::scratch_base_gpa(layout.get_scratch_size());
@@ -6328,11 +7007,9 @@ mod tests {
                 .write::<u64>(ring_offset, 1)
                 .unwrap();
 
-            let Err(err) = sbox.snapshot() else {
-                panic!("noncanonical transport must fail snapshot creation");
-            };
-
-            assert!(err.to_string().contains("invalid canonical G2H image"));
+            let snapshot = sbox.snapshot().unwrap();
+            let mut clone = SandboxBuilder::from_snapshot(snapshot).build().unwrap();
+            assert_eq!(clone.call::<i32>("GetStatic", ()).unwrap(), 1);
         }
 
         #[test]

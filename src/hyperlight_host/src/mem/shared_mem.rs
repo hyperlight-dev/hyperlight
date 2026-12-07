@@ -34,6 +34,12 @@ use crate::log_then_return;
 
 type Result<T> = core::result::Result<T, SharedMemoryError>;
 
+/// KVM and MSHV map guest memory with 2 MiB pages only when the host backs
+/// it with huge pages and its host and guest addresses are equal modulo this
+/// size.
+#[cfg(unix)]
+pub(crate) const GUEST_MEMORY_ALIGNMENT: usize = 0x20_0000;
+
 /// This is just an alias for std::backtrace::Backtrace that we
 /// introduce to stop thiserror from using its backtrace
 /// functionality, which depends on nightly APIs.
@@ -96,6 +102,11 @@ pub enum SharedMemoryError {
     /// host operating system
     #[error("mprotect failed with os error {0:?}")]
     MprotectFailed(Option<i32>),
+
+    /// A request to discard anonymous memory failed.
+    #[cfg(kvm)]
+    #[error("madvise failed: {0}")]
+    MadviseFailed(std::io::Error),
 
     /// A Windows virtual memory API call failed
     #[cfg(target_os = "windows")]
@@ -223,8 +234,15 @@ impl_atomic_access!(std::sync::atomic::AtomicUsize, usize);
 /// Send or Sync, since it doesn't ensure any particular synchronization.
 #[derive(Debug)]
 pub struct HostMapping {
+    /// Owns the whole reservation and unmaps it on drop.
     #[cfg(not(target_os = "windows"))]
-    mmap: Mmap,
+    _reservation: Mmap,
+    /// Start of the guarded range inside `_reservation`.
+    #[cfg(not(target_os = "windows"))]
+    base: *mut u8,
+    /// Length of the guarded range, including both guard pages.
+    #[cfg(not(target_os = "windows"))]
+    len: usize,
     #[cfg(target_os = "windows")]
     mapping: WindowsMapping,
 }
@@ -266,7 +284,7 @@ impl HostMapping {
     pub(crate) fn ptr(&self) -> *mut u8 {
         #[cfg(not(target_os = "windows"))]
         {
-            self.mmap.base as *mut u8
+            self.base
         }
         #[cfg(target_os = "windows")]
         match &self.mapping {
@@ -279,7 +297,7 @@ impl HostMapping {
     pub(crate) fn size(&self) -> usize {
         #[cfg(not(target_os = "windows"))]
         {
-            self.mmap.len
+            self.len
         }
         #[cfg(target_os = "windows")]
         match &self.mapping {
@@ -707,6 +725,32 @@ impl ExclusiveSharedMemory {
     #[cfg(unix)]
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
     pub fn new(min_size_bytes: usize) -> Result<Self> {
+        Self::new_with_offset(min_size_bytes, None)
+    }
+
+    /// Like [`Self::new`], but [`SharedMemory::base_addr`] equals `gpa` modulo
+    /// [`GUEST_MEMORY_ALIGNMENT`] when `min_size_bytes` is at least that size
+    /// and `gpa` is host-page aligned.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[instrument(skip_all, parent = Span::current(), level= "Trace")]
+    pub(crate) fn new_for_gpa(min_size_bytes: usize, gpa: u64) -> Result<Self> {
+        let gpa = gpa as usize;
+        if min_size_bytes < GUEST_MEMORY_ALIGNMENT || !gpa.is_multiple_of(page_size::get()) {
+            return Self::new(min_size_bytes);
+        }
+        Self::new_with_offset(min_size_bytes, Some(gpa % GUEST_MEMORY_ALIGNMENT))
+    }
+
+    /// Like [`Self::new`]. Only Linux hosts align the memory.
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    pub(crate) fn new_for_gpa(min_size_bytes: usize, _gpa: u64) -> Result<Self> {
+        Self::new(min_size_bytes)
+    }
+
+    /// Allocates the region. With `offset`, the usable memory's address
+    /// equals `offset` modulo [`GUEST_MEMORY_ALIGNMENT`].
+    #[cfg(unix)]
+    fn new_with_offset(min_size_bytes: usize, offset: Option<usize>) -> Result<Self> {
         use libc::{
             MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, c_int, mmap, off_t,
             size_t,
@@ -723,11 +767,24 @@ impl ExclusiveSharedMemory {
         #[cfg(miri)]
         let flags = MAP_ANONYMOUS | MAP_PRIVATE;
 
+        // Reserve one alignment unit more than needed. The unused ends become
+        // part of the guard pages.
+        let reserve_size = match offset {
+            Some(_) => total_size + GUEST_MEMORY_ALIGNMENT,
+            None => total_size,
+        };
+
+        // Keep guards and padding outside Linux's commit charge.
+        #[cfg(not(miri))]
+        let prot = PROT_NONE;
+        #[cfg(miri)]
+        let prot = PROT_READ | PROT_WRITE;
+
         let addr = unsafe {
             mmap(
                 null_mut(),
-                total_size as size_t,
-                PROT_READ | PROT_WRITE,
+                reserve_size as size_t,
+                prot,
                 flags,
                 -1 as c_int,
                 0 as off_t,
@@ -740,25 +797,27 @@ impl ExclusiveSharedMemory {
         }
         let mmap = Mmap {
             base: addr,
-            len: total_size,
+            len: reserve_size,
         };
+        let head = match offset {
+            Some(offset) => {
+                let usable = addr as usize + page_size::get();
+                (offset + GUEST_MEMORY_ALIGNMENT - usable % GUEST_MEMORY_ALIGNMENT)
+                    % GUEST_MEMORY_ALIGNMENT
+            }
+            None => 0,
+        };
+        // SAFETY: `head <= reserve_size - total_size`, so the result is inside
+        // the reservation.
+        let base = unsafe { addr.byte_add(head) };
 
-        // protect the guard pages
         #[cfg(not(miri))]
         {
-            let res = unsafe { mprotect(mmap.base, page_size::get(), PROT_NONE) };
-            if res != 0 {
-                return Err(SharedMemoryError::MprotectFailed(
-                    Error::last_os_error().raw_os_error(),
-                ));
-            }
-            let res = unsafe {
-                mprotect(
-                    (mmap.base as *const u8).add(total_size - page_size::get()) as *mut c_void,
-                    page_size::get(),
-                    PROT_NONE,
-                )
-            };
+            let page = page_size::get();
+            // SAFETY: The usable range lies inside `mmap` and excludes both
+            // guards. `head` is zero or a host-page-aligned offset.
+            let res =
+                unsafe { mprotect(base.byte_add(page), min_size_bytes, PROT_READ | PROT_WRITE) };
             if res != 0 {
                 return Err(SharedMemoryError::MprotectFailed(
                     Error::last_os_error().raw_os_error(),
@@ -776,7 +835,11 @@ impl ExclusiveSharedMemory {
             // type does have Send and Sync manually impl'd, the Arc
             // is not pointless as the lint suggests.
             #[allow(clippy::arc_with_non_send_sync)]
-            region: Arc::new(HostMapping { mmap }),
+            region: Arc::new(HostMapping {
+                _reservation: mmap,
+                base: base as *mut u8,
+                len: total_size,
+            }),
         })
     }
 
@@ -1202,12 +1265,12 @@ impl SharedMemory for GuestSharedMemory {
 /// racing loads in LLVM return `undef`, as discussed above, we would
 /// ideally `llvm.freeze` the result of any load out of the sandbox.
 ///
-/// It would furthermore be ideal if we could run the flatbuffers
-/// parsing code directly on the guest memory, in order to avoid
+/// It would furthermore be ideal if we could run the message
+/// decoder directly on the guest memory, in order to avoid
 /// unnecessary copies.  That is unfortunately probably not viable at
-/// the present time: because the generated flatbuffers parsing code
-/// doesn't use atomic or volatile accesses, it is likely to introduce
-/// double-read vulnerabilities.
+/// the present time: because the decoder doesn't use atomic or
+/// volatile accesses, it is likely to introduce double-read
+/// vulnerabilities.
 ///
 /// In short, none of the Rust-level operations available to us do the
 /// right thing, at the Rust spec level or the LLVM spec level. Our
@@ -1507,54 +1570,28 @@ impl HostSharedMemory {
 }
 
 impl HostSharedMemory {
-    /// Reset this memory region to all-zeros, choosing the fastest
-    /// strategy for the current platform and hypervisor configuration.
-    ///
-    /// On Linux/KVM (without mshv3), uses `MADV_DONTNEED` for lazy
-    /// zeroing.  On Linux/mshv3, falls through to `fill(0)`.
-    ///
-    /// On Windows, zeroing via `fill(0)` is prohibitively expensive
-    /// for large regions (e.g. 448 MiB scratch).  Instead, the
-    /// mapping is replaced with a fresh demand-zero allocation.
-    /// Returns `Some(GuestSharedMemory)` when the mapping was
-    /// replaced (the caller must update the VM mapping), or `None`
-    /// when zeroed in place.
-    ///
-    // TODO: Find the break-even point between zero-in-place and
-    // replace for each hypervisor and use a size-based heuristic
-    // instead of a compile-time platform check.
-    pub(crate) fn zero_or_replace(&mut self) -> Result<Option<GuestSharedMemory>> {
-        #[cfg(target_os = "windows")]
-        {
-            let new_mem = ExclusiveSharedMemory::new(self.mem_size())?;
-            let (hscratch, gscratch) = new_mem.build();
-            *self = hscratch;
-            Ok(Some(gscratch))
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.with_exclusivity(|e| {
-                #[allow(unused_mut)]
-                let mut do_copy = true;
-                // TODO: Find a similar lazy zeroing approach that works on MSHV.
-                //       (See Note [Keeping mappings in sync between userspace and the guest])
-                #[cfg(all(feature = "kvm", not(any(feature = "mshv3"))))]
-                unsafe {
-                    let ret = libc::madvise(
-                        e.region.ptr() as *mut libc::c_void,
-                        e.region.size(),
-                        libc::MADV_DONTNEED,
-                    );
-                    if ret == 0 {
-                        do_copy = false;
-                    }
-                }
-                if do_copy {
-                    e.as_mut_slice().fill(0);
-                }
-            })?;
-            Ok(None)
-        }
+    pub(crate) fn zero_in_place(&mut self) -> Result<()> {
+        self.with_exclusivity(|e| e.as_mut_slice().fill(0))
+    }
+
+    /// `MADV_DONTNEED` keeps the mapping and supplies zeroed pages on next access.
+    /// The caller must use KVM, whose MMU notifiers invalidate guest mappings.
+    #[cfg(kvm)]
+    pub(crate) fn discard_pages(&mut self) -> Result<()> {
+        self.with_exclusivity(|e| {
+            // SAFETY: The write lock covers this private anonymous mapping.
+            let ret = unsafe {
+                libc::madvise(
+                    e.region.ptr() as *mut libc::c_void,
+                    e.region.size(),
+                    libc::MADV_DONTNEED,
+                )
+            };
+            if ret != 0 {
+                return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
+            }
+            Ok(())
+        })?
     }
 }
 
@@ -1757,7 +1794,11 @@ impl ReadonlySharedMemory {
         //    anonymous reservation, so no extra `mprotect` is needed.
 
         #[allow(clippy::arc_with_non_send_sync)]
-        Ok(Arc::new(HostMapping { mmap: reservation }))
+        Ok(Arc::new(HostMapping {
+            base: reservation.base as *mut u8,
+            len: total_size,
+            _reservation: reservation,
+        }))
     }
 
     /// Windows: reserve `[guard][blob][guard]` as one
@@ -1950,6 +1991,87 @@ mod tests {
 
         assert!(hshm.fill(0, 0, mem_size + 1).is_err());
         assert!(hshm.fill(0, mem_size, 1).is_err());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn new_for_gpa_matches_gpa_offset() {
+        use super::GUEST_MEMORY_ALIGNMENT;
+
+        let page = page_size::get();
+        let pid = std::process::id().try_into().unwrap();
+        for offset in [
+            0,
+            page,
+            GUEST_MEMORY_ALIGNMENT - 4 * page,
+            GUEST_MEMORY_ALIGNMENT - page,
+        ] {
+            for size in [
+                GUEST_MEMORY_ALIGNMENT,
+                3 * GUEST_MEMORY_ALIGNMENT + page,
+                4 * GUEST_MEMORY_ALIGNMENT,
+            ] {
+                let gpa = (1u64 << 36) + offset as u64;
+                let mut eshm = ExclusiveSharedMemory::new_for_gpa(size, gpa).unwrap();
+                let base = eshm.base_addr();
+                assert_eq!(base % GUEST_MEMORY_ALIGNMENT, offset, "size {size:#x}");
+                assert_eq!(eshm.mem_size(), size);
+                eshm.as_mut_slice()[0] = 1;
+                eshm.as_mut_slice()[size - 1] = 2;
+                let maps = proc_maps::get_process_maps(pid).unwrap();
+                let guarded = |addr: usize| {
+                    maps.iter().any(|m| {
+                        (m.start()..m.start() + m.size()).contains(&addr)
+                            && !m.is_read()
+                            && !m.is_write()
+                            && !m.is_exec()
+                    })
+                };
+                let reservation = &eshm.region._reservation;
+                let start = reservation.base as usize;
+                let end = start + reservation.len;
+                for addr in (start..base)
+                    .step_by(page)
+                    .chain((base + size..end).step_by(page))
+                {
+                    assert!(guarded(addr), "unguarded page at {addr:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn in_place_resets_clear_full_region() {
+        let resets: &[fn(&mut HostSharedMemory) -> Result<()>] = &[
+            HostSharedMemory::zero_in_place,
+            #[cfg(kvm)]
+            HostSharedMemory::discard_pages,
+        ];
+        for reset in resets {
+            for size in [page_size::get(), 100 * page_size::get()] {
+                for pattern in [0x55, 0xaa] {
+                    let memory = ExclusiveSharedMemory::new(size).unwrap();
+                    let (mut host, mut guest) = memory.build();
+                    host.with_exclusivity(|e| e.as_mut_slice().fill(pattern))
+                        .unwrap();
+                    let base = host.base_addr();
+
+                    reset(&mut host).unwrap();
+
+                    assert!(
+                        host.with_exclusivity(|e| e.as_slice().iter().all(|&b| b == 0))
+                            .unwrap()
+                    );
+                    assert_eq!(host.base_addr(), base);
+                    assert!(
+                        guest
+                            .with_exclusivity(|e| e.as_slice().iter().all(|&b| b == 0))
+                            .unwrap()
+                    );
+                }
+            }
+        }
     }
 
     /// Verify that `bounds_check!` rejects offset + size combinations that

@@ -4,21 +4,15 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use anyhow::{Result, bail};
-use flatbuffers::{FlatBufferBuilder, WIPOffset, size_prefixed_root};
+use anyhow::{Result, anyhow};
 #[cfg(feature = "tracing")]
 use tracing::{Span, instrument};
 
-use super::codec::{ExternalValueSink, ExternalValueSource};
-use super::function_types::{ParameterValue, ReturnType, decode_parameter_value};
+use super::codec::{ExternalValueSink, ExternalValueSource, control_cap};
+use super::function_types::{ParameterValue, ReturnType};
 use super::util::try_byte_chunks_len;
-use crate::flatbuffers::hyperlight::generated::{
-    FunctionCall as FbFunctionCall, FunctionCallArgs as FbFunctionCallArgs,
-    FunctionCallType as FbFunctionCallType, Parameter, ParameterArgs,
-    ParameterValue as FbParameterValue, hlbool, hlboolArgs, hldouble, hldoubleArgs,
-    hlexternalbytes, hlexternalbytesArgs, hlfloat, hlfloatArgs, hlint, hlintArgs, hllong,
-    hllongArgs, hlstring, hlstringArgs, hluint, hluintArgs, hlulong, hlulongArgs,
-};
+use super::wire::{CallHead, ParamsOut, decode_call, encode_capped};
+use crate::stream::{Mux, StreamReader, Transfer};
 
 /// The type of function call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +24,6 @@ pub enum FunctionCallType {
 }
 
 /// `Functioncall` represents a call to a function in the guest or host.
-#[derive(Clone)]
 pub struct FunctionCall {
     /// The function name
     pub function_name: String,
@@ -62,228 +55,119 @@ impl FunctionCall {
         self.function_call_type.clone()
     }
 
-    /// Encode control data and collect byte parameters as external values.
-    pub fn encode<'a, 'b, S>(
+    /// Encode control data and supply borrowed byte parameters to `external_values`.
+    ///
+    /// `transfers` describes the reader parameters in their value order.
+    pub(crate) fn encode<'a, 'b, S>(
         &'a self,
-        builder: &'b mut FlatBufferBuilder,
+        buffer: &'b mut Vec<u8>,
         external_values: &mut S,
+        transfers: &[Transfer],
     ) -> Result<&'b [u8]>
     where
         S: ExternalValueSink<'a> + ?Sized,
     {
-        let function_name = builder.create_string(&self.function_name);
+        let parameters = self.parameters.as_deref().unwrap_or_default();
+        let mut external_len = 0usize;
 
-        let function_call_type = match self.function_call_type {
-            FunctionCallType::Guest => FbFunctionCallType::guest,
-            FunctionCallType::Host => FbFunctionCallType::host,
+        for parameter in parameters {
+            let length = match parameter {
+                ParameterValue::VecBytes(value) => value.len(),
+                ParameterValue::ByteChunks(value) => try_byte_chunks_len(value)
+                    .ok_or_else(|| anyhow!("External ByteChunks parameter length overflow"))?,
+                _ => continue,
+            };
+
+            external_len = external_len
+                .checked_add(length)
+                .ok_or_else(|| anyhow!("External parameters length overflow"))?;
+        }
+
+        let cap = control_cap(external_len)?;
+        let head = CallHead {
+            name: &self.function_name,
+            host: self.function_call_type == FunctionCallType::Host,
+            return_type: self.expected_return_type,
         };
+        let params = ParamsOut {
+            values: parameters,
+            xfers: transfers,
+        };
+        encode_capped(&(head, params), buffer, cap)?;
 
-        let expected_return_type = self.expected_return_type.into();
-
-        let parameters = match &self.parameters {
-            Some(parameters) if !parameters.is_empty() => {
-                let parameter_offsets: Vec<WIPOffset<Parameter>> = parameters
-                    .iter()
-                    .map(|parameter| -> Result<WIPOffset<Parameter>> {
-                        let parameter = match parameter {
-                            ParameterValue::Int(value) => {
-                                let value = hlint::create(builder, &hlintArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlint,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::UInt(value) => {
-                                let value = hluint::create(builder, &hluintArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hluint,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::Long(value) => {
-                                let value = hllong::create(builder, &hllongArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hllong,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::ULong(value) => {
-                                let value =
-                                    hlulong::create(builder, &hlulongArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlulong,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::Float(value) => {
-                                let value =
-                                    hlfloat::create(builder, &hlfloatArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlfloat,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::Double(value) => {
-                                let value =
-                                    hldouble::create(builder, &hldoubleArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hldouble,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::Bool(value) => {
-                                let value = hlbool::create(builder, &hlboolArgs { value: *value });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlbool,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::String(value) => {
-                                let value = builder.create_string(value.as_str());
-                                let value =
-                                    hlstring::create(builder, &hlstringArgs { value: Some(value) });
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlstring,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::VecBytes(value) => {
-                                let length = u64::try_from(value.len()).map_err(|_| {
-                                    anyhow::anyhow!(
-                                        "External VecBytes parameter length does not fit in u64"
-                                    )
-                                })?;
-                                external_values.push_bytes(value)?;
-                                let value = hlexternalbytes::create(
-                                    builder,
-                                    &hlexternalbytesArgs {
-                                        length,
-                                        chunked: false,
-                                    },
-                                );
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlexternalbytes,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                            ParameterValue::ByteChunks(value) => {
-                                let length = try_byte_chunks_len(value).ok_or_else(|| {
-                                    anyhow::anyhow!("External ByteChunks parameter length overflow")
-                                })?;
-                                let length = u64::try_from(length).map_err(|_| {
-                                    anyhow::anyhow!(
-                                        "External ByteChunks parameter length does not fit in u64"
-                                    )
-                                })?;
-                                external_values.push_chunks(value)?;
-                                let value = hlexternalbytes::create(
-                                    builder,
-                                    &hlexternalbytesArgs {
-                                        length,
-                                        chunked: true,
-                                    },
-                                );
-                                Parameter::create(
-                                    builder,
-                                    &ParameterArgs {
-                                        value_type: FbParameterValue::hlexternalbytes,
-                                        value: Some(value.as_union_value()),
-                                    },
-                                )
-                            }
-                        };
-                        Ok(parameter)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Some(builder.create_vector(&parameter_offsets))
+        for parameter in parameters {
+            match parameter {
+                ParameterValue::VecBytes(value) => external_values.push_bytes(value)?,
+                ParameterValue::ByteChunks(value) => external_values.push_chunks(value)?,
+                _ => {}
             }
-            _ => None,
-        };
+        }
 
-        let function_call = FbFunctionCall::create(
-            builder,
-            &FbFunctionCallArgs {
-                function_name: Some(function_name),
-                parameters,
-                function_call_type,
-                expected_return_type,
-            },
-        );
-        builder.finish_size_prefixed(function_call, None);
-        Ok(builder.finished_data())
+        Ok(buffer.as_slice())
     }
 
-    /// Decode control data and consume external byte parameters.
-    pub fn decode<S>(value: &[u8], external_values: &mut S) -> Result<Self>
+    /// Decode control data and receive its readers through `streams`.
+    ///
+    /// Each parameter is built as it is parsed, taking byte values from `external_values` and
+    /// receiving readers in order. A failure drops the parameters built so far, which closes
+    /// their readers. It also fails `streams`, since later transfers stay unreceived.
+    pub fn decode<S>(control: &[u8], external_values: &mut S, streams: &mut Mux) -> Result<Self>
     where
         S: ExternalValueSource + ?Sized,
     {
-        let function_call_fb = size_prefixed_root::<FbFunctionCall>(value)
-            .map_err(|e| anyhow::anyhow!("Error reading function call buffer: {:?}", e))?;
-        let function_name = function_call_fb.function_name();
-        let function_call_type = match function_call_fb.function_call_type() {
-            FbFunctionCallType::guest => FunctionCallType::Guest,
-            FbFunctionCallType::host => FunctionCallType::Host,
-            other => {
-                bail!("Invalid function call type: {:?}", other);
-            }
+        let (head, params) = decode_call(control, external_values, streams)
+            .and_then(|call| external_values.finish().map(|()| call))
+            .inspect_err(|_| streams.fail())?;
+
+        let function_call_type = if head.host {
+            FunctionCallType::Host
+        } else {
+            FunctionCallType::Guest
         };
-        let expected_return_type = function_call_fb.expected_return_type().try_into()?;
+        let parameters = (!params.is_empty()).then_some(params);
 
-        let parameters = function_call_fb
-            .parameters()
-            .map(|parameters| {
-                parameters
-                    .iter()
-                    .map(|parameter| decode_parameter_value(parameter, external_values))
-                    .collect::<Result<Vec<ParameterValue>>>()
-            })
-            .transpose()?;
-
-        external_values.finish()?;
         Ok(Self {
-            function_name: function_name.to_string(),
+            function_name: head.name.to_string(),
             parameters,
             function_call_type,
-            expected_return_type,
+            expected_return_type: head.return_type,
         })
+    }
+
+    /// Borrow reader parameters in their wire order.
+    pub(crate) fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
+        self.parameters
+            .iter()
+            .flatten()
+            .filter_map(|value| match value {
+                ParameterValue::StreamReader(reader) => Some(reader),
+                _ => None,
+            })
+    }
+
+    /// Take reader parameters to commit their transfers.
+    pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
+        self.parameters
+            .into_iter()
+            .flatten()
+            .filter_map(|value| match value {
+                ParameterValue::StreamReader(reader) => Some(reader),
+                _ => None,
+            })
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use alloc::collections::VecDeque;
     use alloc::vec;
 
     use super::*;
     use crate::flatbuffer_wrappers::function_types::{Bytes, ReturnType};
+    use crate::flatbuffer_wrappers::wire::{WireValue, decode_value};
+    use crate::stream::{DEFAULT_WINDOW, Side};
+    use crate::transport::{EncodedMessage, ExternalValues, MsgKind};
+    use crate::virtq::Segments;
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestExternalValue {
@@ -301,20 +185,6 @@ mod tests {
             Self {
                 values: values.into_iter().collect(),
             }
-        }
-    }
-
-    impl<'a> ExternalValueSink<'a> for TestExternalValues {
-        fn push_bytes(&mut self, value: &'a [u8]) -> Result<()> {
-            self.values
-                .push_back(TestExternalValue::VecBytes(value.to_vec()));
-            Ok(())
-        }
-
-        fn push_chunks(&mut self, value: &'a [Bytes]) -> Result<()> {
-            self.values
-                .push_back(TestExternalValue::ByteChunks(value.to_vec()));
-            Ok(())
         }
     }
 
@@ -348,11 +218,31 @@ mod tests {
         }
     }
 
+    /// Encode a call without stream readers and copy its external bytes.
+    fn encode(call: &FunctionCall) -> Result<(Vec<u8>, Segments)> {
+        let mut buffer = Vec::new();
+        let mut externals = ExternalValues::new();
+        let control = call.encode(&mut buffer, &mut externals, &[])?;
+        let message = EncodedMessage::new(MsgKind::Request, 1, control, externals).unwrap();
+
+        Ok((
+            message.control().to_vec(),
+            Segments::new(message.external_chunks().map(Bytes::copy_from_slice)),
+        ))
+    }
+
+    /// Decode a call from `control` and `external_values`.
+    fn decode(
+        control: &[u8],
+        external_values: &mut impl ExternalValueSource,
+    ) -> Result<FunctionCall> {
+        let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        FunctionCall::decode(control, external_values, &mut mux)
+    }
+
     #[test]
-    fn read_from_flatbuffer() -> Result<()> {
-        let mut builder = FlatBufferBuilder::new();
-        let mut external_values = TestExternalValues::default();
-        let test_data = FunctionCall::new(
+    fn twelve_parameters_round_trip() -> Result<()> {
+        let (control, mut external_values) = encode(&FunctionCall::new(
             "PrintTwelveArgs".to_string(),
             Some(vec![
                 ParameterValue::String("1".to_string()),
@@ -370,10 +260,9 @@ mod tests {
             ]),
             FunctionCallType::Guest,
             ReturnType::Int,
-        )
-        .encode(&mut builder, &mut external_values)?;
+        ))?;
 
-        let function_call = FunctionCall::decode(test_data, &mut external_values)?;
+        let function_call = decode(&control, &mut external_values)?;
         assert_eq!(function_call.function_name, "PrintTwelveArgs");
         assert!(function_call.parameters.is_some());
         let parameters = function_call.parameters.unwrap();
@@ -400,68 +289,51 @@ mod tests {
 
     #[test]
     fn byte_parameters_round_trip_in_external_value_order() {
-        let mut builder = FlatBufferBuilder::new();
-        let expected_parameters = vec![
-            ParameterValue::Int(7),
-            ParameterValue::UInt(8),
-            ParameterValue::Long(-9),
-            ParameterValue::ULong(10),
-            ParameterValue::Float(1.25),
-            ParameterValue::Double(2.5),
-            ParameterValue::Bool(true),
-            ParameterValue::VecBytes(vec![0xa5; 4096]),
-            ParameterValue::String("middle".to_string()),
-            ParameterValue::ByteChunks(vec![
-                Bytes::from_static(b"chunk one"),
-                Bytes::from_static(b" and two"),
-            ]),
-            ParameterValue::VecBytes(Vec::new()),
-            ParameterValue::ByteChunks(Vec::new()),
-        ];
         let call = FunctionCall::new(
             "external_bytes".to_string(),
-            Some(expected_parameters.clone()),
-            FunctionCallType::Host,
-            ReturnType::ByteChunks,
-        );
-        let mut external_values = TestExternalValues::default();
-        let encoded = call.encode(&mut builder, &mut external_values).unwrap();
-
-        assert!(encoded.len() < 4096);
-        assert_eq!(
-            external_values.values,
-            VecDeque::from([
-                TestExternalValue::VecBytes(vec![0xa5; 4096]),
-                TestExternalValue::ByteChunks(vec![
+            Some(vec![
+                ParameterValue::Int(7),
+                ParameterValue::UInt(8),
+                ParameterValue::Long(-9),
+                ParameterValue::ULong(10),
+                ParameterValue::Float(1.25),
+                ParameterValue::Double(2.5),
+                ParameterValue::Bool(true),
+                ParameterValue::VecBytes(vec![0xa5; 4096]),
+                ParameterValue::String("middle".to_string()),
+                ParameterValue::ByteChunks(vec![
                     Bytes::from_static(b"chunk one"),
                     Bytes::from_static(b" and two"),
                 ]),
-                TestExternalValue::VecBytes(Vec::new()),
-                TestExternalValue::ByteChunks(Vec::new()),
-            ])
+                ParameterValue::VecBytes(Vec::new()),
+                ParameterValue::ByteChunks(Vec::new()),
+            ]),
+            FunctionCallType::Host,
+            ReturnType::ByteChunks,
         );
 
-        let encoded_call = size_prefixed_root::<FbFunctionCall>(encoded).unwrap();
-        let encoded_parameters = encoded_call.parameters().unwrap();
+        let (encoded, mut external_values) = encode(&call).unwrap();
+
+        assert!(encoded.len() < 4096);
+        assert_eq!(external_values.len(), 4096 + 17);
+
+        let (_, params): (CallHead, Vec<WireValue>) = decode_value(&encoded).unwrap();
+
         for (index, length, chunked) in [
             (7, 4096, false),
             (9, 17, true),
             (10, 0, false),
             (11, 0, true),
         ] {
-            let parameter = encoded_parameters.get(index);
-            assert_eq!(parameter.value_type(), FbParameterValue::hlexternalbytes);
-            let metadata = parameter.value_as_hlexternalbytes().unwrap();
-            assert_eq!(metadata.length(), length);
-            assert_eq!(metadata.chunked(), chunked);
+            assert_eq!(params[index], WireValue::ExternalBytes { length, chunked });
         }
 
-        let decoded = FunctionCall::decode(encoded, &mut external_values).unwrap();
+        let decoded = decode(&encoded, &mut external_values).unwrap();
         assert_eq!(decoded.function_name, "external_bytes");
-        assert_eq!(decoded.parameters, Some(expected_parameters));
+        assert_eq!(decoded.parameters, call.parameters);
         assert_eq!(decoded.function_call_type(), FunctionCallType::Host);
         assert_eq!(decoded.expected_return_type, ReturnType::ByteChunks);
-        assert!(external_values.values.is_empty());
+        assert!(external_values.is_empty());
     }
 
     #[test]
@@ -475,44 +347,40 @@ mod tests {
             FunctionCallType::Guest,
             ReturnType::Bool,
         );
-        let mut builder = FlatBufferBuilder::new();
-        let mut external_values = TestExternalValues::default();
-        let encoded = call.encode(&mut builder, &mut external_values).unwrap();
+        let (encoded, mut external_values) = encode(&call).unwrap();
 
-        assert!(external_values.values.is_empty());
-        let decoded = FunctionCall::decode(encoded, &mut external_values).unwrap();
+        assert!(external_values.is_empty());
+        let decoded = decode(&encoded, &mut external_values).unwrap();
         assert_eq!(decoded.function_name, "scalars");
     }
 
     #[test]
     fn external_parameter_decoder_rejects_invalid_value_sequences() {
-        let mut builder = FlatBufferBuilder::new();
         let call = FunctionCall::new(
             "external_bytes".to_string(),
             Some(vec![ParameterValue::VecBytes(vec![1, 2, 3])]),
             FunctionCallType::Guest,
             ReturnType::Void,
         );
-        let mut encoded_values = TestExternalValues::default();
-        let encoded = call.encode(&mut builder, &mut encoded_values).unwrap();
+        let (encoded, _) = encode(&call).unwrap();
 
         let mut missing = TestExternalValues::default();
-        assert!(FunctionCall::decode(encoded, &mut missing).is_err());
+        assert!(decode(&encoded, &mut missing).is_err());
 
         let mut wrong_type =
             TestExternalValues::from_values([TestExternalValue::ByteChunks(vec![
                 Bytes::from_static(b"123"),
             ])]);
-        assert!(FunctionCall::decode(encoded, &mut wrong_type).is_err());
+        assert!(decode(&encoded, &mut wrong_type).is_err());
 
         let mut wrong_length =
             TestExternalValues::from_values([TestExternalValue::VecBytes(vec![1, 2])]);
-        assert!(FunctionCall::decode(encoded, &mut wrong_length).is_err());
+        assert!(decode(&encoded, &mut wrong_length).is_err());
 
         let mut extra = TestExternalValues::from_values([
             TestExternalValue::VecBytes(vec![1, 2, 3]),
             TestExternalValue::VecBytes(Vec::new()),
         ]);
-        assert!(FunctionCall::decode(encoded, &mut extra).is_err());
+        assert!(decode(&encoded, &mut extra).is_err());
     }
 }

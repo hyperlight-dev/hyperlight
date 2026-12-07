@@ -163,11 +163,11 @@ impl CpuVendor {
 
 /// Top-level Hyperlight snapshot config JSON. Lives at
 /// `blobs/sha256/<config-digest>` with media type
-/// `application/vnd.hyperlight.snapshot.config.v6+json`.
+/// `application/vnd.hyperlight.snapshot.config.v7+json`.
 ///
 /// In OCI terms this is the "image config" blob that the manifest's
 /// `config` descriptor points to. It describes the accompanying
-/// data, page-table and transport layers and everything the loader needs
+/// data and page-table layers and everything the loader needs
 /// to reconstruct a runnable `Snapshot`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +213,14 @@ pub(super) struct OciSnapshotConfig {
     /// `SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET` is continuous across
     /// save/load.
     pub(super) snapshot_generation: u64,
+    /// Persisted UUID of the whole snapshot.
+    /// Overlay loading uses this identity rather than matching memory blobs alone.
+    pub(super) snapshot_id: uuid::Uuid,
+    /// Trusted ancestor snapshot UUIDs for lineage loading and compaction.
+    /// Capture inherits the source history; compaction replaces it with the
+    /// chosen base's history and ID, or clears it when no base is chosen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) bases: Vec<uuid::Uuid>,
     /// Application-owned metadata keyed by namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) metadata: BTreeMap<String, serde_json::Value>,
@@ -286,6 +294,7 @@ enum ParameterTypeRepr {
     Bool,
     VecBytes,
     ByteChunks,
+    StreamReader,
 }
 
 /// JSON-friendly mirror of
@@ -304,6 +313,7 @@ enum ReturnTypeRepr {
     Void,
     VecBytes,
     ByteChunks,
+    StreamReader,
 }
 
 impl From<&ParameterType> for ParameterTypeRepr {
@@ -319,6 +329,7 @@ impl From<&ParameterType> for ParameterTypeRepr {
             ParameterType::Bool => Self::Bool,
             ParameterType::VecBytes => Self::VecBytes,
             ParameterType::ByteChunks => Self::ByteChunks,
+            ParameterType::StreamReader => Self::StreamReader,
         }
     }
 }
@@ -336,6 +347,7 @@ impl From<ParameterTypeRepr> for ParameterType {
             ParameterTypeRepr::Bool => Self::Bool,
             ParameterTypeRepr::VecBytes => Self::VecBytes,
             ParameterTypeRepr::ByteChunks => Self::ByteChunks,
+            ParameterTypeRepr::StreamReader => Self::StreamReader,
         }
     }
 }
@@ -354,6 +366,7 @@ impl From<&ReturnType> for ReturnTypeRepr {
             ReturnType::Void => Self::Void,
             ReturnType::VecBytes => Self::VecBytes,
             ReturnType::ByteChunks => Self::ByteChunks,
+            ReturnType::StreamReader => Self::StreamReader,
         }
     }
 }
@@ -372,6 +385,7 @@ impl From<ReturnTypeRepr> for ReturnType {
             ReturnTypeRepr::Void => Self::Void,
             ReturnTypeRepr::VecBytes => Self::VecBytes,
             ReturnTypeRepr::ByteChunks => Self::ByteChunks,
+            ReturnTypeRepr::StreamReader => Self::StreamReader,
         }
     }
 }
@@ -429,7 +443,17 @@ impl OciSnapshotConfig {
         Ok(())
     }
 
+    #[allow(deprecated)]
     pub(super) fn validate_for_load(&self) -> crate::Result<()> {
+        let mut ids = std::collections::HashSet::new();
+        for id in std::iter::once(&self.snapshot_id).chain(&self.bases) {
+            if id.is_nil() {
+                return Err(crate::new_error!("snapshot provenance ID must not be nil"));
+            }
+            if !ids.insert(id) {
+                return Err(crate::new_error!("duplicate snapshot provenance ID"));
+            }
+        }
         if self.arch != Arch::current() {
             return Err(crate::new_error!(
                 "snapshot architecture mismatch: file is {:?}, current host is {:?} \
@@ -738,6 +762,7 @@ mod tests {
             ParameterType::Bool,
             ParameterType::VecBytes,
             ParameterType::ByteChunks,
+            ParameterType::StreamReader,
         ];
         for p in variants {
             let back: ParameterType = ParameterTypeRepr::from(&p).into();
@@ -761,6 +786,7 @@ mod tests {
             ReturnType::Void,
             ReturnType::VecBytes,
             ReturnType::ByteChunks,
+            ReturnType::StreamReader,
         ];
         for r in variants {
             let back: ReturnType = ReturnTypeRepr::from(&r).into();
@@ -783,8 +809,11 @@ mod tests {
             "unrecognized x86_64 CPU vendor: {v:?}"
         );
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        // MIDR_EL1 implementer byte for Apple silicon.
-        assert_eq!(v, "0x61", "unexpected aarch64 CPU implementer");
+        // MIDR_EL1 implementer bytes for Arm and Apple silicon.
+        assert!(
+            matches!(v, "0x41" | "0x61"),
+            "unexpected aarch64 CPU implementer: {v:?}"
+        );
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         assert_eq!(v, "0x61", "unexpected aarch64 CPU implementer");
         #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
@@ -805,6 +834,8 @@ mod tests {
     /// gating checks under test short-circuit before reading it.
     fn gating_config() -> OciSnapshotConfig {
         OciSnapshotConfig {
+            snapshot_id: uuid::Uuid::new_v4(),
+            bases: Vec::new(),
             hyperlight_version: "test".to_string(),
             arch: Arch::current(),
             abi_version: SNAPSHOT_ABI_VERSION,
@@ -1107,7 +1138,9 @@ mod schema_pin {
       "return_type": "void"
     }
   ],
-  "snapshot_generation": 42
+  "snapshot_generation": 42,
+  "snapshot_id": "00000000-0000-0000-0000-000000000001",
+  "bases": ["00000000-0000-0000-0000-000000000002"]
 }"#;
 
     #[cfg(target_arch = "aarch64")]
@@ -1157,7 +1190,9 @@ mod schema_pin {
       "return_type": "void"
     }
   ],
-  "snapshot_generation": 42
+  "snapshot_generation": 42,
+  "snapshot_id": "00000000-0000-0000-0000-000000000001",
+  "bases": ["00000000-0000-0000-0000-000000000002"]
 }"#;
 
     const PINNED_ARCH: &str = r#"[

@@ -19,7 +19,7 @@ use crate::hypervisor::WindowsInterruptHandle;
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{DebugCommChannel, DebugMsg, DebugResponse};
 use crate::hypervisor::hyperlight_vm::get_guest_log_filter;
-use crate::hypervisor::regs::{CommonFpu, CommonRegisters, CommonSpecialRegisters};
+use crate::hypervisor::regs::{CommonRegisters, CommonSpecialRegisters};
 #[cfg(hvf)]
 use crate::hypervisor::virtual_machine::hvf::HvfVm;
 #[cfg(kvm)]
@@ -32,6 +32,7 @@ use crate::hypervisor::virtual_machine::{
 };
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory};
+#[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
@@ -39,7 +40,7 @@ use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 use crate::sandbox::trace::MemTraceInfo;
 
 impl HyperlightVm {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, deprecated)]
     #[cfg_attr(target_os = "macos", allow(unused))]
     pub(crate) fn new(
         snapshot_mem: SnapshotMemoryBacking<GuestSharedMemory>,
@@ -61,7 +62,10 @@ impl HyperlightVm {
             #[cfg(kvm)]
             Some(HypervisorType::Kvm) => Box::new(KvmVm::new().map_err(VmError::CreateVm)?),
             #[cfg(mshv3)]
-            Some(HypervisorType::Mshv) => return Err(CreateHyperlightVmError::NoHypervisorFound),
+            Some(HypervisorType::Mshv) => {
+                use crate::hypervisor::virtual_machine::mshv::MshvVm;
+                Box::new(MshvVm::new().map_err(VmError::CreateVm)?)
+            }
             #[cfg(hvf)]
             Some(HypervisorType::Hvf) => {
                 Box::new(HvfVm::new(interrupt_handle.clone()).map_err(VmError::CreateVm)?)
@@ -164,14 +168,9 @@ impl HyperlightVm {
         self.vm
             .set_regs(&regs)
             .map_err(DispatchGuestCallError::SetupRegs)?;
-        self.vm
-            .set_fpu(&CommonFpu::default())
-            .map_err(DispatchGuestCallError::SetupRegs)?;
-        let result = self
-            .run(mem_mgr, host_funcs)
-            .map_err(DispatchGuestCallError::Run);
+        self.run(mem_mgr, host_funcs)?;
         self.pending_tlb_flush = false;
-        result
+        Ok(())
     }
 
     pub(crate) fn get_root_pt(&self) -> Result<u64, AccessPageTableError> {

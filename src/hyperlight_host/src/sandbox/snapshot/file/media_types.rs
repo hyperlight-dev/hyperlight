@@ -16,18 +16,17 @@ pub(in crate::sandbox::snapshot) const MT_CONFIG_V5: &str =
     "application/vnd.hyperlight.snapshot.config.v5+json";
 pub(in crate::sandbox::snapshot) const MT_CONFIG_V6: &str =
     "application/vnd.hyperlight.snapshot.config.v6+json";
-pub(in crate::sandbox::snapshot) const MT_CONFIG_CURRENT: &str = MT_CONFIG_V6;
+pub(in crate::sandbox::snapshot) const MT_CONFIG_V7: &str =
+    "application/vnd.hyperlight.snapshot.config.v7+json";
+pub(in crate::sandbox::snapshot) const MT_CONFIG_CURRENT: &str = MT_CONFIG_V7;
 pub(in crate::sandbox::snapshot) const MT_SNAPSHOT_V2: &str =
     "application/vnd.hyperlight.snapshot.memory.v2";
 pub(in crate::sandbox::snapshot) const MT_SNAPSHOT_CURRENT: &str = MT_SNAPSHOT_V2;
-pub(in crate::sandbox::snapshot) const MT_TRANSPORT_V1: &str =
-    "application/vnd.hyperlight.snapshot.transport.v1";
-pub(in crate::sandbox::snapshot) const MT_TRANSPORT_CURRENT: &str = MT_TRANSPORT_V1;
 
 /// ABI version for the snapshot memory blob. Bumped when the
 /// host-guest contract for the snapshot bytes changes. See
 /// docs/snapshot-versioning.md.
-pub(in crate::sandbox::snapshot) const SNAPSHOT_ABI_VERSION: u32 = 10;
+pub(in crate::sandbox::snapshot) const SNAPSHOT_ABI_VERSION: u32 = 13;
 
 /// OCI standard annotation key for a manifest's tag inside an image
 /// index. Set on the manifest descriptor in `index.json`, not on the

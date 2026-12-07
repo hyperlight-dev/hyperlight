@@ -84,7 +84,7 @@ Or skip setup entirely with a codespace:
 | x86-64       | [KVM]      | ✅ Yes          | ✅ Yes          | ✅ Yes           |
 | x86-64       | [MSHV]     | ✅ Yes          | ✅ Yes          | ✅ Yes           |
 | AArch64      | [KVM]      | ✅ Yes          | ❌ No           | ❌ No            |
-| AArch64      | [MSHV]     | ❌ No           | ❌ No           | ❌ No            |
+| AArch64      | [MSHV]     | ✅ Yes          | ❌ No           | ❌ No            |
 
 ### Windows
 
@@ -119,7 +119,6 @@ Or skip setup entirely with a codespace:
 | [src/hyperlight_component_macro](./src/hyperlight_component_macro) | Proc macros for WIT-based host/guest bindings                                        |
 | [src/hyperlight_component_util](./src/hyperlight_component_util)   | Shared implementation for WIT binding generation                                     |
 | [src/hyperlight_testing](./src/hyperlight_testing)                 | Shared test utilities                                                                |
-| [src/schema](./src/schema)                                         | FlatBuffer schema definitions                                                        |
 | [src/trace_dump](./src/trace_dump)                                 | Tool for dumping and visualizing trace data                                          |
 | [src/tests](./src/tests)                                           | Test guest programs (Rust and C)                                                     |
 

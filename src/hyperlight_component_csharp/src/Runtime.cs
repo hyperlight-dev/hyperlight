@@ -15,6 +15,46 @@ using System.Text;
 
 namespace Hyperlight.Component
 {
+    /// <summary>A Unicode code point outside the surrogate range.</summary>
+    public readonly struct UnicodeScalar : IEquatable<UnicodeScalar>
+    {
+        public UnicodeScalar(int value) : this(unchecked((uint)value)) { }
+
+        public UnicodeScalar(uint value)
+        {
+            if (!IsValid(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value));
+            }
+            Value = (int)value;
+        }
+
+        public int Value { get; }
+
+        public static bool IsValid(uint value) => value <= 0x10ffff && (value < 0xd800 || value > 0xdfff);
+
+        public bool Equals(UnicodeScalar other) => Value == other.Value;
+
+        public override bool Equals(object? other) => other is UnicodeScalar scalar && Equals(scalar);
+
+        public override int GetHashCode() => Value;
+
+        public override string ToString() => char.ConvertFromUtf32(Value);
+
+        public static bool operator ==(UnicodeScalar left, UnicodeScalar right) => left.Equals(right);
+
+        public static bool operator !=(UnicodeScalar left, UnicodeScalar right) => !left.Equals(right);
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)]
+    internal struct FloatBits
+    {
+        [System.Runtime.InteropServices.FieldOffset(0)] internal float Single;
+        [System.Runtime.InteropServices.FieldOffset(0)] internal uint U32;
+        [System.Runtime.InteropServices.FieldOffset(0)] internal double Double;
+        [System.Runtime.InteropServices.FieldOffset(0)] internal ulong U64;
+    }
+
     /// <summary>Calls guest functions by wire name.</summary>
     public interface IGuestCaller
     {
@@ -81,7 +121,7 @@ namespace Hyperlight.Component
 
         public override bool Equals(object? obj) => obj is Option<T> other && Equals(other);
 
-        public override int GetHashCode() => HasValue ? HashCode.Combine(true, _value) : 0;
+        public override int GetHashCode() => HasValue ? (true, _value).GetHashCode() : 0;
 
         public override string ToString() => HasValue ? $"Some({_value})" : "None";
 
@@ -121,7 +161,7 @@ namespace Hyperlight.Component
         public override bool Equals(object? obj) => obj is Result<TOk, TErr> other && Equals(other);
 
         public override int GetHashCode() =>
-            IsOk ? HashCode.Combine(true, _ok) : HashCode.Combine(false, _err);
+            IsOk ? (true, _ok).GetHashCode() : (false, _err).GetHashCode();
 
         public override string ToString() => IsOk ? $"Ok({_ok})" : $"Err({_err})";
 
@@ -170,18 +210,19 @@ namespace Hyperlight.Component
 
         public void S64(long value) => BinaryPrimitives.WriteInt64LittleEndian(Grow(8), value);
 
-        public void F32(float value) => BinaryPrimitives.WriteSingleLittleEndian(Grow(4), value);
+        public void F32(float value) => U32(new FloatBits { Single = value }.U32);
 
-        public void F64(double value) => BinaryPrimitives.WriteDoubleLittleEndian(Grow(8), value);
+        public void F64(double value) => U64(new FloatBits { Double = value }.U64);
 
-        public void Char(Rune value) => U32((uint)value.Value);
+        public void Char(UnicodeScalar value) => U32((uint)value.Value);
 
         public void String(string value)
         {
-            ArgumentNullException.ThrowIfNull(value);
+            if (value is null) throw new ArgumentNullException(nameof(value));
             var length = StrictUtf8.GetByteCount(value);
             Length(length);
-            StrictUtf8.GetBytes(value, Grow(length));
+            Grow(length);
+            StrictUtf8.GetBytes(value, 0, value.Length, _buffer, _length - length);
         }
 
         /// <summary>Writes the element count of a <c>list</c>.</summary>
@@ -190,7 +231,7 @@ namespace Hyperlight.Component
         /// <summary>Writes a <c>list&lt;u8&gt;</c>.</summary>
         public void Bytes(byte[] value)
         {
-            ArgumentNullException.ThrowIfNull(value);
+            if (value is null) throw new ArgumentNullException(nameof(value));
             Length(value.Length);
             value.CopyTo(Grow(value.Length));
         }
@@ -215,7 +256,7 @@ namespace Hyperlight.Component
         /// <summary>Throws unless a fixed-length list has <paramref name="count"/> elements.</summary>
         public static void CheckFixedLength<T>(IReadOnlyCollection<T> value, int count)
         {
-            ArgumentNullException.ThrowIfNull(value);
+            if (value is null) throw new ArgumentNullException(nameof(value));
             if (value.Count != count)
             {
                 throw new ArgumentException($"fixed-length list needs {count} elements, got {value.Count}");
@@ -269,26 +310,33 @@ namespace Hyperlight.Component
 
         public long S64() => BinaryPrimitives.ReadInt64LittleEndian(Take(8));
 
-        public float F32() => BinaryPrimitives.ReadSingleLittleEndian(Take(4));
+        public float F32() => new FloatBits { U32 = U32() }.Single;
 
-        public double F64() => BinaryPrimitives.ReadDoubleLittleEndian(Take(8));
+        public double F64() => new FloatBits { U64 = U64() }.Double;
 
-        public Rune Char()
+        public UnicodeScalar Char()
         {
             var value = U32();
-            if (!Rune.IsValid(value))
+            if (!UnicodeScalar.IsValid(value))
             {
                 throw new WireFormatException($"invalid char {value:x}");
             }
-            return new Rune(value);
+            return new UnicodeScalar(value);
         }
 
-        public string String()
+        public unsafe string String()
         {
             var bytes = Take(Length());
+            if (bytes.IsEmpty)
+            {
+                return string.Empty;
+            }
             try
             {
-                return StrictUtf8.GetString(bytes);
+                fixed (byte* data = bytes)
+                {
+                    return StrictUtf8.GetString(data, bytes.Length);
+                }
             }
             catch (DecoderFallbackException e)
             {
@@ -354,16 +402,23 @@ namespace Hyperlight.Component
 
     /// <summary>
     /// Host objects of one resource type that the guest refers to by
-    /// handle. A handle is an index into the table.
+    /// handle. Handles are never reused, so a stale handle cannot reach a
+    /// later object.
     /// </summary>
     public sealed class ResourceTable<T> where T : class
     {
-        private readonly List<Entry> _entries = new();
+        private readonly Dictionary<uint, (T Value, bool Lent)> _entries = new();
+        private uint _next;
 
-        private sealed class Entry
+        internal int Count
         {
-            public T? Value;
-            public bool Lent;
+            get
+            {
+                lock (_entries)
+                {
+                    return _entries.Count;
+                }
+            }
         }
 
         /// <summary>
@@ -381,7 +436,7 @@ namespace Hyperlight.Component
         /// <summary>Lends <paramref name="value"/> to the guest until <paramref name="scope"/> ends.</summary>
         public uint Lend(T value, CallScope scope)
         {
-            ArgumentNullException.ThrowIfNull(scope);
+            if (scope is null) throw new ArgumentNullException(nameof(scope));
             var handle = Add(value, lent: true);
             scope.AddLoan(() => Clear(handle));
             return handle;
@@ -391,7 +446,7 @@ namespace Hyperlight.Component
         {
             lock (_entries)
             {
-                _entries[(int)handle].Value = null;
+                _entries.Remove(handle);
             }
         }
 
@@ -401,13 +456,12 @@ namespace Hyperlight.Component
             lock (_entries)
             {
                 var entry = Get(handle);
-                if (entry.Lent || entry.Value is null)
+                if (entry.Lent)
                 {
                     throw new WireFormatException($"resource handle {handle} is not owned");
                 }
-                var value = entry.Value;
-                entry.Value = null;
-                return value;
+                _entries.Remove(handle);
+                return entry.Value;
             }
         }
 
@@ -416,23 +470,25 @@ namespace Hyperlight.Component
         {
             lock (_entries)
             {
-                return Get(handle).Value ?? throw new WireFormatException($"resource handle {handle} is not valid");
+                return Get(handle).Value;
             }
         }
 
         private uint Add(T value, bool lent)
         {
-            ArgumentNullException.ThrowIfNull(value);
+            if (value is null) throw new ArgumentNullException(nameof(value));
             lock (_entries)
             {
-                _entries.Add(new Entry { Value = value, Lent = lent });
-                return checked((uint)(_entries.Count - 1));
+                var handle = _next;
+                _next = checked(_next + 1);
+                _entries.Add(handle, (value, lent));
+                return handle;
             }
         }
 
-        private Entry Get(uint handle) =>
-            handle < (uint)_entries.Count
-                ? _entries[(int)handle]
+        private (T Value, bool Lent) Get(uint handle) =>
+            _entries.TryGetValue(handle, out var entry)
+                ? entry
                 : throw new WireFormatException($"invalid resource handle {handle}");
     }
 

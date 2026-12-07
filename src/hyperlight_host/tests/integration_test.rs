@@ -8,7 +8,9 @@ use std::time::Duration;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::Bytes;
 use hyperlight_common::log_level::GuestLogFilter;
+#[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
+#[allow(deprecated)]
 use hyperlight_host::{HyperlightError, Sandbox, SandboxBuilder, UninitializedSandbox};
 use hyperlight_testing::simplelogger::{LOGGER, SimpleLogger};
 use serial_test::serial;
@@ -635,15 +637,6 @@ fn guard_page_check_2() {
 fn execute_on_heap() {
     with_rust_sandbox(|mut sbox1| {
         let result = sbox1.call::<String>("ExecuteOnHeap", ());
-
-        #[cfg(feature = "executable_heap")]
-        assert_eq!(
-            result.unwrap(),
-            "Executed on heap successfully",
-            "should execute successfully"
-        );
-
-        #[cfg(not(feature = "executable_heap"))]
         assert!(
             result.unwrap_err().to_string().contains(
                 #[cfg(target_arch = "x86_64")]
@@ -653,6 +646,14 @@ fn execute_on_heap() {
             ),
             "should get page fault"
         );
+    });
+}
+
+#[test]
+fn execute_on_heap_after_mapping() {
+    with_rust_sandbox(|mut sbox| {
+        let result = sbox.call::<String>("ExecuteOnHeapAfterMapping", ());
+        assert_eq!(result.unwrap(), "Executed on heap successfully");
     });
 }
 
@@ -760,6 +761,7 @@ fn log_test_messages(levelfilter: Option<tracing_core::LevelFilter>) {
 
 #[test]
 #[ignore]
+#[allow(deprecated)]
 fn virtq_repeated_log_delivery_small_ring() {
     SimpleLogger::initialize_test_logger();
     LOGGER.clear_log_calls();
@@ -962,7 +964,7 @@ fn retained_host_reply_bytes_survive_restore() {
 
 /// Captured aliases survive scratch reuse and further snapshot generations.
 #[test]
-fn retained_byte_chunks_survive_pool_swap() {
+fn retained_byte_chunks_survive_transport_generations() {
     let mut sandbox = SandboxBuilder::from_file(hyperlight_testing::simple_guest_as_pathbuf())
         .guest_log_level(tracing_core::LevelFilter::OFF)
         .host_function("HostEchoByteChunks", |value: Vec<Bytes>| value)
@@ -992,10 +994,10 @@ fn retained_byte_chunks_survive_pool_swap() {
     sandbox.restore(snapshot).unwrap();
 
     let actual: i32 = sandbox
-        .call("ByteChunksLen", vec![Bytes::from(vec![0x5a; 12288])])
+        .call("ByteChunksLen", vec![Bytes::from(vec![0x5a; 24 * 1024])])
         .unwrap();
 
-    assert_eq!(actual, 12288);
+    assert_eq!(actual, 24 * 1024);
 
     let actual: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
     assert_eq!(actual.concat(), expected);
@@ -1003,15 +1005,15 @@ fn retained_byte_chunks_survive_pool_swap() {
     let actual: Vec<Bytes> = sandbox.call("ReadRetainedHostByteChunks", ()).unwrap();
     assert_eq!(actual.concat(), expected);
 
-    // Capture recovered pools while their older retained aliases remain live.
+    // Retained aliases outlive several transport generations.
     let snapshot = sandbox.snapshot().unwrap();
     sandbox.restore(snapshot).unwrap();
 
     let actual: i32 = sandbox
-        .call("ByteChunksLen", vec![Bytes::from(vec![0x5a; 12288])])
+        .call("ByteChunksLen", vec![Bytes::from(vec![0x5a; 24 * 1024])])
         .unwrap();
 
-    assert_eq!(actual, 12288);
+    assert_eq!(actual, 24 * 1024);
 
     let actual: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
     assert_eq!(actual.concat(), expected);
@@ -1064,23 +1066,28 @@ fn interrupt_random_kill_stress_test() {
     use hyperlight_host::sandbox::snapshot::Snapshot;
     use tracing::{error, trace};
 
+    // MSHV restore holds both old and replacement partitions.
     #[cfg(target_arch = "aarch64")]
-    const POOL_SIZE: usize = 64;
+    let pool_size: usize = if hyperlight_host::__private::is_mshv() {
+        16
+    } else {
+        64
+    };
     #[cfg(not(target_arch = "aarch64"))]
-    const POOL_SIZE: usize = 100;
+    let pool_size: usize = 100;
     const NUM_THREADS: usize = 100;
     const ITERATIONS_PER_THREAD: usize = 500;
     const KILL_PROBABILITY: f64 = 0.5; // 50% chance to attempt kill
     const GUEST_CALL_DURATION_MS: u32 = 10; // SpinForMs duration
 
-    println!("Creating pool of {} sandboxes...", POOL_SIZE);
-    let mut sandbox_pool: Vec<SandboxWithSnapshot> = Vec::with_capacity(POOL_SIZE);
-    for i in 0..POOL_SIZE {
+    println!("Creating pool of {} sandboxes...", pool_size);
+    let mut sandbox_pool: Vec<SandboxWithSnapshot> = Vec::with_capacity(pool_size);
+    for i in 0..pool_size {
         let mut sandbox = new_rust_sandbox();
         // Create a snapshot for this sandbox
         let snapshot = sandbox.snapshot().unwrap();
         if (i + 1) % 10 == 0 {
-            println!("Created {}/{} sandboxes", i + 1, POOL_SIZE);
+            println!("Created {}/{} sandboxes", i + 1, pool_size);
         }
         sandbox_pool.push(SandboxWithSnapshot { sandbox, snapshot });
     }
@@ -1515,12 +1522,18 @@ fn interrupt_infinite_loop_stress_test() {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    const NUM_THREADS: usize = 50;
+    // MSHV restore needs a second partition per worker. WHP resets in place.
+    let num_threads: usize =
+        if cfg!(target_arch = "aarch64") && hyperlight_host::__private::is_mshv() {
+            16
+        } else {
+            50
+        };
     const ITERATIONS_PER_THREAD: usize = 500;
 
     let mut handles = vec![];
 
-    for i in 0..NUM_THREADS {
+    for i in 0..num_threads {
         handles.push(thread::spawn(move || {
             // Create a barrier for 2 threads:
             // 1. The guest (executing a host function)
@@ -1600,16 +1613,19 @@ fn interrupt_infinite_moving_loop_stress_test() {
     use std::sync::Arc;
     use std::thread;
 
-    // ARM64 WHP partitions include GICv3 state, limiting practical partition
-    // concurrency. Each thread creates two partitions.
+    // Each worker holds two partitions. Leave headroom for MSHV restore.
     #[cfg(target_arch = "aarch64")]
-    const NUM_THREADS: usize = 32;
+    let num_threads: usize = if hyperlight_host::__private::is_mshv() {
+        8
+    } else {
+        32
+    };
     #[cfg(not(target_arch = "aarch64"))]
-    const NUM_THREADS: usize = 200;
+    let num_threads: usize = 200;
 
     let mut handles = vec![];
 
-    for _ in 0..NUM_THREADS {
+    for _ in 0..num_threads {
         handles.push(thread::spawn(move || {
             let entered_guest = Arc::new(AtomicBool::new(false));
             let entered_guest_clone = entered_guest.clone();
@@ -2012,6 +2028,7 @@ fn hw_timer_interrupts() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn non_pie_guest_hello_world() {
     let path =
         hyperlight_testing::simple_guest_non_pie_as_string().expect("non-PIE guest not found");

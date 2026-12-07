@@ -9,7 +9,9 @@ use std::ffi::c_void;
 use std::fmt::Display;
 use std::ptr;
 
-use hyperlight_host::{GuestBinary, HyperlightError, Sandbox, UninitializedSandbox};
+#[allow(deprecated)]
+use hyperlight_host::UninitializedSandbox;
+use hyperlight_host::{GuestBinary, HyperlightError, Sandbox};
 
 /// Bytes the caller owns.
 #[repr(C)]
@@ -34,6 +36,7 @@ const OK: OwnedBytes = OwnedBytes {
 /// A sandbox that host functions are registered on, then evolved and
 /// called.
 pub struct TestSandbox {
+    #[allow(deprecated)]
     uninit: Option<UninitializedSandbox>,
     sandbox: Option<Sandbox>,
 }
@@ -107,6 +110,7 @@ pub unsafe extern "C" fn hltest_bytes_free(b: OwnedBytes) {
 ///
 /// `path` must be valid for reads and `out` for writes.
 #[unsafe(no_mangle)]
+#[allow(deprecated)]
 pub unsafe extern "C" fn hltest_sandbox_new(path: Bytes, out: *mut *mut TestSandbox) -> OwnedBytes {
     // SAFETY: the caller guarantees `path` is valid.
     let path = match unsafe { string(path) } {

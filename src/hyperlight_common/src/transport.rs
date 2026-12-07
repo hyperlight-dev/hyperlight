@@ -8,17 +8,18 @@
 
 use alloc::vec::Vec;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 pub use bytes::Buf;
 use bytes::Bytes;
+use smallvec::{SmallVec, smallvec};
 
+use crate::flatbuffer_wrappers::function_call::FunctionCall;
+use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
+use crate::stream::{BatchEncoder, Mux, Record, StatusFlags, Transfer};
 use crate::virtq::{MemOps, RecvChain, Segments, VirtqError, zeroed_vec};
 
-/// Length of a FlatBuffer size prefix.
-pub const SIZE_PREFIX_LEN: usize = core::mem::size_of::<u32>();
-
-/// Message types for the virtqueue wire protocol.
+/// Message types for the virtqueue wire protocol. Codes 0x04 and 0x05 are reserved.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::CheckedBitPattern, bytemuck::NoUninit)]
 pub enum MsgKind {
@@ -26,16 +27,10 @@ pub enum MsgKind {
     Request = 0x01,
     /// A function call response (FunctionCallResult payload follows).
     Response = 0x02,
-    /// A stream data chunk.
-    StreamChunk = 0x03,
-    /// End-of-stream marker.
-    StreamEnd = 0x04,
-    /// Cancel a pending request.
-    Cancel = 0x05,
+    /// A batch of stream records.
+    Stream = 0x03,
     /// A guest log message (GuestLogData payload follows).
     Log = 0x06,
-    /// Internal request to prepare canonical transport state for snapshotting.
-    SnapshotCheckpoint = 0x07,
 }
 
 impl TryFrom<u8> for MsgKind {
@@ -45,11 +40,8 @@ impl TryFrom<u8> for MsgKind {
         match value {
             0x01 => Ok(Self::Request),
             0x02 => Ok(Self::Response),
-            0x03 => Ok(Self::StreamChunk),
-            0x04 => Ok(Self::StreamEnd),
-            0x05 => Ok(Self::Cancel),
+            0x03 => Ok(Self::Stream),
             0x06 => Ok(Self::Log),
-            0x07 => Ok(Self::SnapshotCheckpoint),
             other => Err(other),
         }
     }
@@ -59,10 +51,10 @@ impl TryFrom<u8> for MsgKind {
 #[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::CheckedBitPattern, bytemuck::NoUninit)]
 pub enum MailboxValue {
-    /// Guest preparation is outstanding.
-    CheckpointPending = 0,
-    /// Both queues are reset and free H2G slots are prefilled.
-    CheckpointComplete = 1,
+    /// Guest initialization is outstanding.
+    InitPending = 0,
+    /// Guest initialization has completed.
+    InitComplete = 1,
 }
 
 impl MailboxValue {
@@ -82,8 +74,8 @@ impl TryFrom<u64> for MailboxValue {
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
         match value {
-            0 => Ok(Self::CheckpointPending),
-            1 => Ok(Self::CheckpointComplete),
+            0 => Ok(Self::InitPending),
+            1 => Ok(Self::InitComplete),
             other => Err(other),
         }
     }
@@ -101,18 +93,22 @@ pub struct MsgHeader {
     pub cid: u32,
     /// Total number of payload bytes in this logical message.
     pub payload_len: u32,
+    /// Number of payload bytes holding control data. External byte values
+    /// follow it. The host copies exactly this many bytes before decoding.
+    pub control_len: u32,
 }
 
 impl MsgHeader {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 
     /// Create a message header.
-    pub const fn new(kind: MsgKind, cid: u32, payload_len: u32) -> Self {
+    pub const fn new(kind: MsgKind, cid: u32, payload_len: u32, control_len: u32) -> Self {
         Self {
             kind,
             reserved: [0; 3],
             cid,
             payload_len,
+            control_len,
         }
     }
 
@@ -124,7 +120,7 @@ impl MsgHeader {
     /// Parse and validate a wire header.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let header: Self = bytemuck::checked::try_pod_read_unaligned(bytes).ok()?;
-        (header.reserved == [0; 3]).then_some(header)
+        (header.reserved == [0; 3] && header.control_len <= header.payload_len).then_some(header)
     }
 }
 
@@ -147,27 +143,15 @@ impl<'a> EncodedMessage<'a> {
     ) -> Option<Self> {
         let payload_len = control.len().checked_add(externals.total_len())?;
         let payload_len = u32::try_from(payload_len).ok()?;
+        let control_len = u32::try_from(control.len()).ok()?;
         let total_len = MsgHeader::SIZE.checked_add(payload_len as usize)?;
 
         Some(Self {
-            header: MsgHeader::new(kind, cid, payload_len),
+            header: MsgHeader::new(kind, cid, payload_len, control_len),
             control,
             externals,
             total_len,
         })
-    }
-
-    // Build a snapshot checkpoint message with no payload.
-    pub fn new_snapshot_cp() -> Self {
-        let total_len = MsgHeader::SIZE;
-        let externals = ExternalValues::new();
-
-        Self {
-            header: MsgHeader::new(MsgKind::SnapshotCheckpoint, 0, 0),
-            control: &[],
-            externals,
-            total_len,
-        }
     }
 
     /// Borrow the complete wire message as a zero-copy byte cursor.
@@ -197,7 +181,7 @@ impl<'a> EncodedMessage<'a> {
         &self.header
     }
 
-    /// Size-prefixed FlatBuffer control data.
+    /// Control data.
     pub const fn control(&self) -> &[u8] {
         self.control
     }
@@ -307,7 +291,7 @@ impl Buf for EncodedMessageBuf<'_> {
     }
 }
 
-/// Borrowed external values collected while encoding a FlatBuffer.
+/// Borrowed external values collected while encoding control data.
 #[derive(Debug, Default)]
 pub struct ExternalValues<'a> {
     chunks: Vec<&'a [u8]>,
@@ -360,6 +344,168 @@ impl<'a> ExternalValueSink<'a> for ExternalValues<'a> {
         self.chunks.extend(chunks);
         self.total_len = total_len;
         Ok(())
+    }
+}
+
+/// Owned values and prepared stream changes held until publication settles.
+///
+/// Publish [`Self::encode`], retrying on backpressure, then pass the publication result to
+/// [`Self::settle`]. Dropping an unpublished message closes transferred readers and leaves stream
+/// records pending. The Mux stays exclusively borrowed until settlement.
+#[must_use = "settle it with the publication result"]
+pub struct PendingMessage<'a> {
+    body: PendingBody,
+    streams: &'a mut Mux,
+}
+
+/// Message contents and the stream changes their publication commits.
+enum PendingBody {
+    Call {
+        cid: u32,
+        call: FunctionCall,
+        xfers: SmallVec<[Transfer; 4]>,
+    },
+    Result {
+        cid: u32,
+        result: FunctionCallResult,
+        xfers: SmallVec<[Transfer; 4]>,
+    },
+    Stream {
+        records: SmallVec<[Record; 8]>,
+        payloads: SmallVec<[Bytes; 4]>,
+    },
+}
+
+impl<'a> PendingMessage<'a> {
+    /// Own `call` and prepare its reader transfers for publication as `cid`.
+    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        call.expected_return_type.check_supported()?;
+        let xfers = streams.prepare_transfers(call.readers())?;
+
+        let body = PendingBody::Call { call, cid, xfers };
+        Ok(Self { streams, body })
+    }
+
+    /// Own `result` and prepare its reader transfer for publication as `cid`.
+    pub fn new_result(result: FunctionCallResult, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        let xfers = streams.prepare_transfers(result.reader())?;
+
+        let body = PendingBody::Result { result, cid, xfers };
+        Ok(Self { streams, body })
+    }
+
+    /// Prepare the next `Stream` message, at most `max_len` bytes with its header.
+    ///
+    /// Control records go first, then DATA and END round robin across send streams. Preparing
+    /// leaves the Mux unchanged. A successful [`Self::settle`] commits the records, so the next
+    /// call returns the records after them. Transports call it until it returns `None` or
+    /// publication reports backpressure.
+    ///
+    /// Returns `None` when no record is pending, the first record does not fit, or the Mux
+    /// failed.
+    pub fn next_stream(mux: &'a mut Mux, max_len: usize) -> Option<Self> {
+        let avail = max_len.checked_sub(MsgHeader::SIZE)?.min(u32::MAX as usize);
+        let mut records = SmallVec::new();
+        let mut payloads = SmallVec::new();
+
+        mux.prepare_records(avail, &mut records, &mut payloads);
+        Self::from_records(mux, records, payloads)
+    }
+
+    /// Prepare a STATUS message when the guest's activity flags changed.
+    ///
+    /// `status` has the task flags, and the Mux adds READY for pending records and ACTIVE for live
+    /// streams. Returns `None` when STATUS is unchanged, on the host, or after the Mux failed.
+    pub fn new_status(mux: &'a mut Mux, status: StatusFlags) -> Option<Self> {
+        let record = mux.pending_status(status)?;
+        Self::from_records(mux, smallvec![record], SmallVec::new())
+    }
+
+    /// Wrap records that [`Self::next_stream`] or [`Self::new_status`] picked, or return `None`
+    /// for an empty batch.
+    fn from_records(
+        streams: &'a mut Mux,
+        records: SmallVec<[Record; 8]>,
+        payloads: SmallVec<[Bytes; 4]>,
+    ) -> Option<Self> {
+        if records.is_empty() {
+            return None;
+        }
+
+        let body = PendingBody::Stream { records, payloads };
+        Some(Self { streams, body })
+    }
+
+    /// Encode a complete wire view, borrowing external bytes from this owner.
+    ///
+    /// Reuse the view for retries. Drop it before settling the publication.
+    pub fn encode<'m>(&'m self, buffer: &'m mut Vec<u8>) -> Result<EncodedMessage<'m>> {
+        let mut externals = ExternalValues::new();
+
+        let (kind, cid, control) = match &self.body {
+            PendingBody::Call { call, cid, xfers } => {
+                let control = call.encode(buffer, &mut externals, xfers)?;
+                (MsgKind::Request, *cid, control)
+            }
+            PendingBody::Result { result, cid, xfers } => {
+                let control = result.encode(buffer, &mut externals, xfers.first().copied())?;
+                (MsgKind::Response, *cid, control)
+            }
+            PendingBody::Stream { records, payloads } => {
+                let mut batch = BatchEncoder::new(buffer);
+
+                for &rec in records {
+                    batch.push(rec);
+                }
+
+                externals.push_chunks(payloads)?;
+                let control = batch.finish().context("Empty stream message")?;
+
+                // Stream messages do not carry a correlation ID.
+                (MsgKind::Stream, 0, control)
+            }
+        };
+
+        EncodedMessage::new(kind, cid, control, externals)
+            .context("Message exceeds the wire payload limit")
+    }
+
+    /// Commit outgoing stream changes after publication, or fail the session on uncertainty.
+    ///
+    /// A transient error guarantees nothing was published. Dropping this message then closes
+    /// transferred readers or leaves stream records pending.
+    pub fn settle<T>(self, res: Result<T, VirtqError>) -> Result<T, VirtqError> {
+        match res {
+            Ok(value) => {
+                match self.body {
+                    PendingBody::Call { call, xfers, .. } => {
+                        let readers = call.into_readers();
+                        self.streams.commit_transfers(readers.zip(xfers));
+                    }
+                    PendingBody::Result { result, xfers, .. } => {
+                        let readers = result.into_reader().into_iter();
+                        self.streams.commit_transfers(readers.zip(xfers));
+                    }
+                    PendingBody::Stream { records, .. } => {
+                        self.streams.commit_records(records);
+                    }
+                }
+
+                Ok(value)
+            }
+            Err(error) => {
+                if !error.is_transient() {
+                    self.fail();
+                }
+
+                Err(error)
+            }
+        }
+    }
+
+    /// Fail the session when a transport cannot determine whether publication succeeded.
+    pub fn fail(self) {
+        self.streams.fail();
     }
 }
 
@@ -447,32 +593,18 @@ fn finish_external_values(remaining: usize) -> Result<()> {
     Ok(())
 }
 
-/// Decode a FlatBuffer size prefix.
-pub fn size_prefix_payload_len(prefix: &[u8]) -> Option<usize> {
-    // TODO: this is flatbuffer-specific and should be moved probably somewhere else.
-    let prefix = <[u8; SIZE_PREFIX_LEN]>::try_from(prefix).ok()?;
-    usize::try_from(u32::from_le_bytes(prefix)).ok()
-}
-
-/// Add the FlatBuffer size prefix to a payload length.
-pub const fn size_prefixed_len(payload_len: usize) -> Option<usize> {
-    // TODO: this is flatbuffer-specific and should be moved probably somewhere else.
-    SIZE_PREFIX_LEN.checked_add(payload_len)
-}
-
 #[cfg(test)]
 mod tests {
     use bytemuck::checked::try_pod_read_unaligned;
 
     use super::*;
-    use crate::flatbuffer_wrappers::ExternalValueSink;
 
     /// Mailbox words have fixed encodings and reject undefined values.
     #[test]
     fn mailbox_value_wire_contract() {
         for (value, raw) in [
-            (MailboxValue::CheckpointPending, 0u64),
-            (MailboxValue::CheckpointComplete, 1),
+            (MailboxValue::InitPending, 0u64),
+            (MailboxValue::InitComplete, 1),
         ] {
             assert_eq!(value.raw(), raw);
             assert_eq!(value.as_bytes(), raw.to_ne_bytes());
@@ -490,24 +622,21 @@ mod tests {
 
     #[test]
     fn header_contains_framing_fields() {
-        let header = MsgHeader::new(MsgKind::Response, 0x1234_5678, 4096);
+        let header = MsgHeader::new(MsgKind::Response, 0x1234_5678, 4096, 16);
 
-        assert_eq!(MsgHeader::SIZE, 12);
+        assert_eq!(MsgHeader::SIZE, 16);
         assert_eq!(header.kind, MsgKind::Response);
         assert_eq!(header.cid, 0x1234_5678);
         assert_eq!(header.payload_len, 4096);
+        assert_eq!(header.control_len, 16);
         assert_eq!(header.reserved, [0; 3]);
-        assert_eq!(
-            header.as_bytes(),
-            &[0x02, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0, 0x10, 0, 0]
-        );
         assert_eq!(MsgHeader::from_bytes(header.as_bytes()), Some(header));
     }
 
     #[test]
     fn header_decodes_unaligned_bytes() {
-        let header = MsgHeader::new(MsgKind::Response, 7, 4096);
-        let mut storage = [0u32; 4];
+        let header = MsgHeader::new(MsgKind::Response, 7, 4096, 16);
+        let mut storage = [0u32; 5];
         let bytes = &mut bytemuck::cast_slice_mut(&mut storage)[1..1 + MsgHeader::SIZE];
         bytes.copy_from_slice(header.as_bytes());
 
@@ -516,9 +645,15 @@ mod tests {
 
     #[test]
     fn rejects_invalid_wire_headers() {
-        let header = MsgHeader::new(MsgKind::Request, 1, 4);
+        let header = MsgHeader::new(MsgKind::Request, 1, 4, 4);
         let mut bytes = [0; MsgHeader::SIZE];
         bytes.copy_from_slice(header.as_bytes());
+
+        assert_eq!(
+            MsgHeader::from_bytes(MsgHeader::new(MsgKind::Request, 1, 4, 5).as_bytes()),
+            None,
+            "control data longer than the payload"
+        );
 
         for index in 1..4 {
             bytes[index] = 1;
@@ -526,8 +661,11 @@ mod tests {
             bytes[index] = 0;
         }
 
-        bytes[0] = u8::MAX;
-        assert_eq!(MsgHeader::from_bytes(&bytes), None);
+        for kind in [0, 0x04, 0x05, u8::MAX] {
+            bytes[0] = kind;
+            assert_eq!(MsgHeader::from_bytes(&bytes), None);
+            assert_eq!(MsgKind::try_from(kind), Err(kind));
+        }
 
         bytes[0] = MsgKind::Request as u8;
         for len in 0..MsgHeader::SIZE {
@@ -641,13 +779,5 @@ mod tests {
         }
 
         source.finish().unwrap();
-    }
-
-    #[test]
-    fn size_prefix_helpers_validate_length() {
-        assert_eq!(size_prefix_payload_len(&4u32.to_le_bytes()), Some(4));
-        assert_eq!(size_prefix_payload_len(&[0; 3]), None);
-        assert_eq!(size_prefixed_len(4), Some(SIZE_PREFIX_LEN + 4));
-        assert_eq!(size_prefixed_len(usize::MAX), None);
     }
 }

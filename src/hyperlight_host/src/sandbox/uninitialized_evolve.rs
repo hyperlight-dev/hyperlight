@@ -3,9 +3,11 @@
 use rand::RngExt;
 use tracing::{Span, instrument};
 
+#[allow(deprecated)]
 use super::SandboxConfiguration;
 use super::snapshot::NextAction;
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
+use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::exe::LoadInfo;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::GuestSharedMemory;
@@ -15,8 +17,10 @@ use crate::sandbox::config::DebugInfo;
 use crate::sandbox::trace::MemTraceInfo;
 #[cfg(target_os = "linux")]
 use crate::signal_handlers::setup_signal_handlers;
+#[allow(deprecated)]
 use crate::{Result, Sandbox, UninitializedSandbox};
 
+#[allow(deprecated)]
 #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
 pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox> {
     let max_guest_log_level = u_sbox.config.get_max_guest_log_level();
@@ -74,7 +78,7 @@ pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox
         .map_err(HyperlightVmError::Initialize)?;
 
     if initialise_guest {
-        hshm.finish_snapshot_checkpoint()?;
+        hshm.require_initialization_complete()?;
     }
 
     let mut sbox = Sandbox::from_uninit(u_sbox.host_funcs, hshm, vm, u_sbox.config);
@@ -86,13 +90,18 @@ pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox
     Ok(sbox)
 }
 
+#[allow(deprecated)]
 pub(crate) fn set_up_hypervisor_partition(
     mgr: SandboxMemoryManager<GuestSharedMemory>,
-    #[cfg_attr(target_os = "windows", allow(unused_variables))] config: &SandboxConfiguration,
+    config: &SandboxConfiguration,
     stack_top_gva: u64,
     page_size: usize,
     _load_info: LoadInfo,
 ) -> Result<HyperlightVm> {
+    if let Some(hypervisor) = get_available_hypervisor() {
+        hypervisor.resolve_memory_reset_strategy(config.get_memory_reset_strategy())?;
+    }
+
     // Create gdb thread if gdb is enabled and the configuration is provided
     #[cfg(gdb)]
     let gdb_conn = if let Some(DebugInfo { port }) = config.get_guest_debug_info() {
@@ -134,12 +143,17 @@ pub(crate) fn set_up_hypervisor_partition(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
+    use std::assert_matches;
+    use std::sync::Arc;
+
     use hyperlight_testing::simple_guest_as_pathbuf;
 
     use super::initialize_sandbox;
-    use crate::UninitializedSandbox;
+    use crate::sandbox::snapshot::Snapshot;
     use crate::sandbox::uninitialized::GuestBinary;
+    use crate::{HyperlightError, SandboxBuilder, UninitializedSandbox};
 
     #[test]
     fn test_evolve() {
@@ -149,5 +163,35 @@ mod tests {
                 UninitializedSandbox::new(GuestBinary::FilePath(guest_bin_path), None).unwrap();
             initialize_sandbox(u_sbox).unwrap();
         }
+    }
+
+    #[test]
+    fn evolve_rejects_incomplete_initialization() {
+        let path = simple_guest_as_pathbuf().with_file_name("simpleguest-incomplete-init");
+        let sandbox = UninitializedSandbox::new(GuestBinary::FilePath(path), None).unwrap();
+        let err = sandbox.evolve().unwrap_err();
+
+        assert_matches!(
+            err,
+            HyperlightError::TransportError(msg)
+                if msg == "Guest did not complete initialization"
+        );
+    }
+
+    #[test]
+    fn from_snapshot_rejects_incomplete_initialization() {
+        let path = simple_guest_as_pathbuf().with_file_name("simpleguest-incomplete-init");
+        let snapshot =
+            Snapshot::from_binary(GuestBinary::FilePath(path), Default::default()).unwrap();
+
+        let err = SandboxBuilder::from_snapshot(Arc::new(snapshot))
+            .build()
+            .unwrap_err();
+
+        assert_matches!(
+            err,
+            HyperlightError::TransportError(msg)
+                if msg == "Guest did not complete initialization"
+        );
     }
 }

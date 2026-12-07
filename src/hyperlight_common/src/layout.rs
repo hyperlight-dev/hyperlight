@@ -25,8 +25,8 @@ pub const SCRATCH_TOP_RESERVED_PAGES: usize = 12;
 // down from the top of scratch memory.
 #[repr(C)]
 struct ScratchTopMetadata {
-    /// Nonzero if guest heap pages are mapped executable.
-    heap_executable: u64,
+    /// Keeps the exception stack 16-byte aligned.
+    _alignment_padding: u64,
     /// Host-published capacity of each H2G buffer.
     h2g_buffer_size: u64,
     /// Number of pages reserved for the H2G pool.
@@ -85,8 +85,6 @@ pub const SCRATCH_TOP_LIBC_RNG_SEED_OFFSET: u64 =
     scratch_top_offset(offset_of!(ScratchTopMetadata, libc_rng_seed));
 pub const SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET: u64 =
     scratch_top_offset(offset_of!(ScratchTopMetadata, guest_log_level));
-pub const SCRATCH_TOP_HEAP_EXECUTABLE_OFFSET: u64 =
-    scratch_top_offset(offset_of!(ScratchTopMetadata, heap_executable));
 pub const SCRATCH_TOP_EXN_STACK_OFFSET: u64 = size_of::<ScratchTopMetadata>() as u64;
 
 const _: () = {
@@ -107,7 +105,6 @@ const _: () = {
     assert!(SCRATCH_TOP_H2G_QUEUE_SIZE_OFFSET == 0x58);
     assert!(SCRATCH_TOP_H2G_POOL_PAGES_OFFSET == 0x60);
     assert!(SCRATCH_TOP_H2G_BUFFER_SIZE_OFFSET == 0x68);
-    assert!(SCRATCH_TOP_HEAP_EXECUTABLE_OFFSET == 0x70);
     assert!(SCRATCH_TOP_EXN_STACK_OFFSET == 0x70);
 
     assert!(VIRTQ_BUFFER_GVA_START < VIRTQ_BUFFER_GVA_END);
@@ -209,7 +206,7 @@ impl QueueDims {
     }
 }
 
-/// Addresses of both rings, the checkpoint mailbox, and pools in one fixed arena.
+/// Addresses of both rings, the initialization mailbox, and pools in one fixed arena.
 ///
 /// The G2H ring begins at the arena base. The H2G ring is descriptor aligned.
 /// The mailbox is `u64` aligned. Both pools are page aligned.
@@ -225,7 +222,7 @@ pub struct TransportArena {
     g2h_ring_addr: u64,
     /// Address of the H2G ring.
     h2g_ring_addr: u64,
-    /// Address of the snapshot checkpoint mailbox.
+    /// Address of the initialization mailbox.
     mbx_addr: u64,
     /// Address of the G2H pool.
     g2h_pool_addr: u64,
@@ -291,12 +288,12 @@ impl TransportArena {
         self.h2g_ring_addr
     }
 
-    /// Address of the snapshot checkpoint mailbox.
+    /// Address of the initialization mailbox.
     pub const fn mbx_addr(&self) -> u64 {
         self.mbx_addr
     }
 
-    /// Byte offset of the snapshot checkpoint mailbox from the arena base.
+    /// Byte offset of the initialization mailbox from the arena base.
     pub const fn mbx_offset(&self) -> usize {
         // `new` proves this difference is nonnegative and fits in `usize`.
         (self.mbx_addr - self.g2h_ring_addr) as usize

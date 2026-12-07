@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
-
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use flatbuffers::FlatBufferBuilder;
 use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, ParameterValue, ReturnType};
-use hyperlight_common::flatbuffer_wrappers::util::estimate_flatbuffer_capacity;
-use hyperlight_common::transport::ExternalValues;
+use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
+use hyperlight_common::transport::PendingMessage;
 use hyperlight_common::vmem::PAGE_SIZE;
 use hyperlight_host::func::Registerable;
 use hyperlight_host::mem::shared_mem::ExclusiveSharedMemory;
+#[allow(deprecated)]
 use hyperlight_host::sandbox::{Sandbox, SandboxConfiguration, UninitializedSandbox};
 use hyperlight_host::{GuestBinary, HostFunctions, SandboxBuilder};
 use hyperlight_testing::sandbox_sizes::{
@@ -42,6 +41,7 @@ impl SandboxSize {
         SandboxBuilder::from_file(simple_guest_as_pathbuf()).scratch_size(self.scratch_size())
     }
 
+    #[allow(deprecated)]
     fn scratch_size(&self) -> usize {
         match self {
             Self::Default => SandboxConfiguration::DEFAULT_SCRATCH_SIZE,
@@ -69,6 +69,13 @@ impl SandboxSize {
 
 fn create_multiuse_sandbox_with_size(size: SandboxSize) -> Sandbox {
     size.builder().build().unwrap()
+}
+
+/// Runs `iteration` once, untimed. Criterion calls a benchmark function once
+/// per sample, so this keeps first-use costs, such as page faults, out of the
+/// sample.
+fn warm_up<T>(iteration: impl FnOnce() -> T) {
+    std::hint::black_box(iteration());
 }
 
 // ============================================================================
@@ -122,12 +129,17 @@ fn sandbox_lifecycle_benchmark(c: &mut Criterion) {
 
 fn bench_guest_call(b: &mut criterion::Bencher, size: SandboxSize) {
     let mut sbox = create_multiuse_sandbox_with_size(size);
+    warm_up(|| sbox.call::<String>("Echo", "hello\n".to_string()).unwrap());
     b.iter(|| sbox.call::<String>("Echo", "hello\n".to_string()).unwrap());
 }
 
 fn bench_guest_call_with_restore(b: &mut criterion::Bencher, size: SandboxSize) {
     let mut sbox = create_multiuse_sandbox_with_size(size);
     let snapshot = sbox.snapshot().unwrap();
+    warm_up(|| {
+        sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+        sbox.restore(snapshot.clone()).unwrap();
+    });
 
     b.iter(|| {
         sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
@@ -141,6 +153,11 @@ fn bench_guest_call_with_host_function(b: &mut criterion::Bencher, size: Sandbox
         .host_function("HostAdd", |a: i32, b: i32| Ok(a + b))
         .build()
         .unwrap();
+    warm_up(|| {
+        multiuse_sandbox
+            .call::<i32>("Add", (1_i32, 41_i32))
+            .unwrap()
+    });
 
     b.iter(|| {
         multiuse_sandbox
@@ -232,6 +249,10 @@ fn bench_guest_call_heap_first_touch(b: &mut criterion::Bencher, size: SandboxSi
     let touch_size = (size.scratch_size() / 2) as u64;
     let mut sbox = create_multiuse_sandbox_with_size(size);
     let snapshot = sbox.snapshot().unwrap();
+    warm_up(|| {
+        sbox.restore(snapshot.clone()).unwrap();
+        sbox.call::<()>("AllocAndWritePattern", touch_size).unwrap();
+    });
 
     b.iter_custom(|iters| {
         let mut total_duration = Duration::ZERO;
@@ -243,6 +264,34 @@ fn bench_guest_call_heap_first_touch(b: &mut criterion::Bencher, size: SandboxSi
         }
         total_duration
     });
+}
+
+/// Writes half of scratch to heap in a sandbox just built from a snapshot.
+fn bench_guest_call_heap_first_touch_new_sandbox(b: &mut criterion::Bencher, size: SandboxSize) {
+    let touch_size = (size.scratch_size() / 2) as u64;
+    let snapshot = create_multiuse_sandbox_with_size(size).snapshot().unwrap();
+
+    b.iter_batched(
+        || {
+            SandboxBuilder::from_snapshot(snapshot.clone())
+                .build()
+                .unwrap()
+        },
+        |mut sbox| {
+            sbox.call::<()>("AllocAndWritePattern", touch_size).unwrap();
+            sbox
+        },
+        criterion::BatchSize::PerIteration,
+    );
+}
+
+/// Dependent random reads from a heap buffer of half the scratch size.
+fn bench_guest_call_heap_random_access(b: &mut criterion::Bencher, size: SandboxSize) {
+    const READS: u64 = 100_000;
+    let len = (size.scratch_size() / 2) as u64;
+    let mut sbox = create_multiuse_sandbox_with_size(size);
+    warm_up(|| sbox.call::<u64>("HeapRandomAccess", (len, READS)).unwrap());
+    b.iter(|| sbox.call::<u64>("HeapRandomAccess", (len, READS)).unwrap());
 }
 
 fn guest_calls_benchmark(c: &mut Criterion) {
@@ -281,6 +330,20 @@ fn guest_calls_benchmark(c: &mut Criterion) {
         });
     }
 
+    for size in [SandboxSize::Small, SandboxSize::Medium, SandboxSize::Large] {
+        group.bench_function(
+            format!("heap_first_touch_new_sandbox/{}", size.name()),
+            |b| bench_guest_call_heap_first_touch_new_sandbox(b, size),
+        );
+    }
+
+    // Smaller buffers fit in the CPU caches.
+    for size in [SandboxSize::Medium, SandboxSize::Large] {
+        group.bench_function(format!("heap_random_access/{}", size.name()), |b| {
+            bench_guest_call_heap_random_access(b, size)
+        });
+    }
+
     group.finish();
 }
 
@@ -291,6 +354,10 @@ fn guest_calls_benchmark(c: &mut Criterion) {
 fn bench_snapshot_create(b: &mut criterion::Bencher, size: SandboxSize) {
     b.iter_custom(|iters| {
         let mut sbox = create_multiuse_sandbox_with_size(size);
+        warm_up(|| {
+            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.snapshot().unwrap()
+        });
         let mut total_duration = Duration::ZERO;
 
         for _ in 0..iters {
@@ -314,6 +381,10 @@ fn bench_snapshot_restore(b: &mut criterion::Bencher, size: SandboxSize) {
         let mut sbox = create_multiuse_sandbox_with_size(size);
         // Create initial snapshot
         let snapshot = sbox.snapshot().unwrap();
+        warm_up(|| {
+            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.restore(snapshot.clone()).unwrap();
+        });
         let mut total_duration = Duration::ZERO;
 
         for _ in 0..iters {
@@ -334,6 +405,10 @@ fn bench_snapshot_restore(b: &mut criterion::Bencher, size: SandboxSize) {
 fn bench_snapshot_call_and_create(b: &mut criterion::Bencher, size: SandboxSize) {
     b.iter_custom(|iters| {
         let mut sbox = create_multiuse_sandbox_with_size(size);
+        warm_up(|| {
+            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.snapshot().unwrap()
+        });
         let mut total_duration = Duration::ZERO;
 
         for _ in 0..iters {
@@ -356,6 +431,12 @@ fn bench_snapshot_restore_alternate(b: &mut criterion::Bencher, size: SandboxSiz
         let first = sbox.snapshot().unwrap();
         sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
         let snapshots = [first, sbox.snapshot().unwrap()];
+        for snapshot in &snapshots {
+            warm_up(|| {
+                sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+                sbox.restore(snapshot.clone()).unwrap();
+            });
+        }
         let mut total_duration = Duration::ZERO;
 
         for i in 0..iters {
@@ -371,7 +452,6 @@ fn bench_snapshot_restore_alternate(b: &mut criterion::Bencher, size: SandboxSiz
 }
 
 fn bench_sandbox_from_snapshot(b: &mut criterion::Bencher, size: SandboxSize) {
-    use hyperlight_host::HostFunctions;
     use hyperlight_host::sandbox::snapshot::{OciTag, Snapshot};
 
     let dir = tempfile::tempdir().unwrap();
@@ -387,7 +467,11 @@ fn bench_sandbox_from_snapshot(b: &mut criterion::Bencher, size: SandboxSize) {
     // Drop is not included.
     b.iter_batched(
         || (),
-        |_| Sandbox::from_snapshot(loaded.clone(), HostFunctions::default(), None).unwrap(),
+        |_| {
+            SandboxBuilder::from_snapshot(loaded.clone())
+                .build()
+                .unwrap()
+        },
         criterion::BatchSize::PerIteration,
     );
 }
@@ -424,6 +508,7 @@ fn snapshots_benchmark(c: &mut Criterion) {
 
 /// Measure sandbox creation from snapshots and restore latency.
 /// Capture and host-function registration stay outside the timed regions.
+#[allow(deprecated)]
 fn retained_buffers_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("retained_buffers");
     let host_funcs = || {
@@ -495,6 +580,7 @@ fn retained_buffers_benchmark(c: &mut Criterion) {
 // Benchmark Category: Guest Calls (Large Parameters)
 // ============================================================================
 
+#[allow(deprecated)]
 fn guest_call_benchmark_large_param(c: &mut Criterion) {
     let mut group = c.benchmark_group("guest_functions_with_large_parameters");
     #[cfg(target_os = "windows")]
@@ -517,6 +603,11 @@ fn guest_call_benchmark_large_param(c: &mut Criterion) {
         )
         .unwrap();
         let mut sandbox = sandbox.evolve().unwrap();
+        warm_up(|| {
+            sandbox
+                .call::<()>("LargeParameters", (large_vec.clone(), large_string.clone()))
+                .unwrap()
+        });
 
         b.iter_with_setup(
             || (large_vec.clone(), large_string.clone()),
@@ -608,52 +699,55 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
 
     let vec_call = codec_benchmark_call(ParameterValue::VecBytes(vec_bytes.clone()));
     let chunk_call = codec_benchmark_call(ParameterValue::ByteChunks(byte_chunks.clone()));
+    let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+    let mut buffer = Vec::new();
     let mut group = c.benchmark_group("function_call_codec");
 
-    for (name, function_call) in [("vec_bytes", &vec_call), ("byte_chunks", &chunk_call)] {
+    for (name, function_call) in [("vec_bytes", vec_call), ("byte_chunks", chunk_call)] {
+        let pending = PendingMessage::new_call(function_call, 1, &mut mux).unwrap();
+
         group.bench_function(BenchmarkId::new("encode_control", name), |b| {
             b.iter(|| {
-                let estimated_capacity = estimate_flatbuffer_capacity(
-                    &function_call.function_name,
-                    function_call.parameters.as_deref().unwrap_or_default(),
-                );
-                let mut builder = FlatBufferBuilder::with_capacity(estimated_capacity);
-                let mut exts = ExternalValues::new();
-
-                let control = function_call.encode(&mut builder, &mut exts).unwrap();
-                std::hint::black_box((control, exts.total_len()));
+                let message = pending.encode(&mut buffer).unwrap();
+                std::hint::black_box((message.control(), message.external_len()));
             });
         });
     }
 
-    let mut builder = FlatBufferBuilder::new();
-    let mut external_values = ExternalValues::new();
-
-    let vec_control = vec_call
-        .encode(&mut builder, &mut external_values)
-        .unwrap()
-        .to_vec();
+    let vec_control = PendingMessage::new_call(
+        codec_benchmark_call(ParameterValue::VecBytes(vec_bytes.clone())),
+        1,
+        &mut mux,
+    )
+    .unwrap()
+    .encode(&mut buffer)
+    .unwrap()
+    .control()
+    .to_vec();
 
     group.bench_function("decode_vec_bytes_copy", |b| {
         b.iter(|| {
             let mut src = BenchExternalSource::new(BenchExternalValue::Bytes(&vec_bytes));
-            let function_call = FunctionCall::decode(&vec_control, &mut src).unwrap();
+            let function_call = FunctionCall::decode(&vec_control, &mut src, &mut mux).unwrap();
             std::hint::black_box(function_call);
         });
     });
 
-    let mut builder = FlatBufferBuilder::new();
-    let mut external_values = ExternalValues::new();
-
-    let chunk_control = chunk_call
-        .encode(&mut builder, &mut external_values)
-        .unwrap()
-        .to_vec();
+    let chunk_control = PendingMessage::new_call(
+        codec_benchmark_call(ParameterValue::ByteChunks(byte_chunks.clone())),
+        1,
+        &mut mux,
+    )
+    .unwrap()
+    .encode(&mut buffer)
+    .unwrap()
+    .control()
+    .to_vec();
 
     group.bench_function("decode_byte_chunks_owner_backed", |b| {
         b.iter(|| {
             let mut src = BenchExternalSource::new(BenchExternalValue::Chunks(&byte_chunks));
-            let function_call = FunctionCall::decode(&chunk_control, &mut src).unwrap();
+            let function_call = FunctionCall::decode(&chunk_control, &mut src, &mut mux).unwrap();
             std::hint::black_box(function_call);
         });
     });
@@ -668,6 +762,7 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
 fn sample_workloads_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("sample_workloads");
 
+    #[allow(deprecated)]
     fn bench_24k_in_8k_out(b: &mut criterion::Bencher, guest_path: std::path::PathBuf) {
         let mut cfg = SandboxConfiguration::default();
         cfg.set_h2g_pool_pages(8);
@@ -676,6 +771,11 @@ fn sample_workloads_benchmark(c: &mut Criterion) {
             .unwrap()
             .evolve()
             .unwrap();
+        warm_up(|| {
+            sandbox
+                .call::<Vec<u8>>("24K_in_8K_out", (vec![1; 24 * 1024],))
+                .unwrap()
+        });
 
         b.iter_with_setup(
             || vec![1; 24 * 1024],
@@ -713,6 +813,7 @@ fn shared_memory_benchmark(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("fill", name), &size, |b, &size| {
             let eshm = ExclusiveSharedMemory::new(size).unwrap();
             let (mut hshm, _) = eshm.build();
+            warm_up(|| hshm.fill(0xAB, 0, size).unwrap());
             b.iter(|| {
                 hshm.fill(0xAB, 0, size).unwrap();
             });
@@ -729,6 +830,7 @@ fn shared_memory_benchmark(c: &mut Criterion) {
                 let eshm = ExclusiveSharedMemory::new(size).unwrap();
                 let (hshm, _) = eshm.build();
                 let mut dst = vec![0u8; size];
+                warm_up(|| hshm.copy_to_slice(&mut dst, 0).unwrap());
                 b.iter(|| {
                     hshm.copy_to_slice(&mut dst, 0).unwrap();
                 });
@@ -746,6 +848,7 @@ fn shared_memory_benchmark(c: &mut Criterion) {
                 let eshm = ExclusiveSharedMemory::new(size).unwrap();
                 let (hshm, _) = eshm.build();
                 let src = vec![0xCDu8; size];
+                warm_up(|| hshm.copy_from_slice(&src, 0).unwrap());
                 b.iter(|| {
                     hshm.copy_from_slice(&src, 0).unwrap();
                 });
@@ -761,7 +864,6 @@ fn shared_memory_benchmark(c: &mut Criterion) {
 // ============================================================================
 
 fn snapshot_file_benchmark(c: &mut Criterion) {
-    use hyperlight_host::HostFunctions;
     use hyperlight_host::sandbox::snapshot::{OciTag, Snapshot};
 
     let mut group = c.benchmark_group("snapshot_files");
@@ -848,12 +950,9 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
                 |_| {
                     let loaded =
                         Snapshot::checked_load(&snap_path, OciTag::new("latest").unwrap()).unwrap();
-                    let mut sbox = Sandbox::from_snapshot(
-                        std::sync::Arc::new(loaded),
-                        HostFunctions::default(),
-                        None,
-                    )
-                    .unwrap();
+                    let mut sbox = SandboxBuilder::from_snapshot(std::sync::Arc::new(loaded))
+                        .build()
+                        .unwrap();
                     sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
                     sbox
                 },
@@ -873,12 +972,9 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
                     |_| {
                         let loaded =
                             Snapshot::load(&snap_path, OciTag::new("latest").unwrap()).unwrap();
-                        let mut sbox = Sandbox::from_snapshot(
-                            std::sync::Arc::new(loaded),
-                            HostFunctions::default(),
-                            None,
-                        )
-                        .unwrap();
+                        let mut sbox = SandboxBuilder::from_snapshot(std::sync::Arc::new(loaded))
+                            .build()
+                            .unwrap();
                         sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
                         sbox
                     },
