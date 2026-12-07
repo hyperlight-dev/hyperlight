@@ -39,6 +39,18 @@ a synthetic monotonically-increasing timestamp: the first call returns Unix epoc
 (`1970-01-01 00:00:01`), the second returns epoch + 2 s, and so on. The nanosecond/microsecond
 component is always zero.
 
+## Entropy
+
+`hyperlight-libc` provides `getentropy()` for requests up to 256 bytes.
+It uses `RDRAND` on x86-64 and `RNDR` on AArch64 after checking guest-visible
+CPU features. Each word gets at most ten attempts. There is no host fallback
+or cached random state.
+
+Success fills the entire buffer and returns 0. Unavailable hardware or exhausted
+retries return -1 with `ENOSYS`. Requests over 256 bytes fail with `EIO`.
+A null buffer with nonzero length fails with `EFAULT`. Zero-length requests
+succeed. Errors leave the buffer unchanged.
+
 ## Build Configuration
 
 The build script (`build.rs`) generates a `picolibc.h` configuration header that controls which

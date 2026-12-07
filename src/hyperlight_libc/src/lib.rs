@@ -24,4 +24,5 @@ include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 pub use core::ffi::*;
 
+mod entropy;
 mod stubs;

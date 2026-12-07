@@ -65,6 +65,52 @@ int check_libc_stubs(void) {
   return 0;
 }
 
+bool check_getentropy(void) {
+  unsigned char bytes[258];
+  memset(bytes, 0xab, sizeof(bytes));
+  assert(getentropy(NULL, 0) == 0);
+  assert(getentropy(NULL, 1) == -1 && errno == EFAULT);
+  assert(getentropy(bytes, 257) == -1 && errno == EIO);
+  for (size_t i = 0; i < sizeof(bytes); ++i) {
+    assert(bytes[i] == 0xab);
+  }
+
+  int supported;
+#if defined(__x86_64__)
+  unsigned int eax, ebx, ecx, edx;
+  __asm__ volatile("cpuid"
+                   : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                   : "a"(1), "c"(0));
+  supported = (ecx & (1u << 30)) != 0;
+#elif defined(__aarch64__)
+  uint64_t features;
+  __asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(features));
+  supported = (features >> 60) == 1;
+#endif
+
+  const size_t lengths[] = {1, 7, 8, 9, 255, 256};
+  for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+    memset(bytes, 0xab, sizeof(bytes));
+    errno = EINVAL;
+    int result = getentropy(bytes + 1, lengths[i]);
+    if (supported) {
+      assert(result == 0 && errno == EINVAL);
+    } else {
+      assert(result == -1 && errno == ENOSYS);
+      for (size_t j = 0; j < sizeof(bytes); ++j) {
+        assert(bytes[j] == 0xab);
+      }
+    }
+    assert(bytes[0] == 0xab && bytes[lengths[i] + 1] == 0xab);
+  }
+  bool changed = false;
+  for (size_t i = 1; i <= 256; ++i) {
+    changed |= bytes[i] != 0xab;
+  }
+  assert(!supported || changed);
+  return supported != 0;
+}
+
 __attribute__((optnone)) 
 int stack_allocate(int32_t length) {
   void *buffer = alloca(length);
@@ -481,6 +527,7 @@ HYPERLIGHT_WRAP_FUNCTION(echo, String, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(guest_function, Int, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(print_output, Int, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(check_libc_stubs, Int, 0)
+HYPERLIGHT_WRAP_FUNCTION(check_getentropy, Bool, 0)
 HYPERLIGHT_WRAP_FUNCTION(stack_allocate, Int, 1, Int)
 HYPERLIGHT_WRAP_FUNCTION(stack_overflow, Int, 1, Int)
 HYPERLIGHT_WRAP_FUNCTION(buffer_overrun, Int, 1, String)
@@ -524,6 +571,7 @@ void hyperlight_main(void)
     HYPERLIGHT_REGISTER_FUNCTION("GuestMethod1", guest_function);
     HYPERLIGHT_REGISTER_FUNCTION("PrintOutput", print_output);
     HYPERLIGHT_REGISTER_FUNCTION("CheckLibcStubs", check_libc_stubs);
+    HYPERLIGHT_REGISTER_FUNCTION("CheckGetentropy", check_getentropy);
     HYPERLIGHT_REGISTER_FUNCTION("StackAllocate", stack_allocate);
     HYPERLIGHT_REGISTER_FUNCTION("StackOverflow", stack_overflow);
     HYPERLIGHT_REGISTER_FUNCTION("BufferOverrun", buffer_overrun);
