@@ -26,6 +26,14 @@ fn libc_stubs_handle_empty_writes_and_clock_outputs() {
 }
 
 #[test]
+fn guest_getentropy_fills_buffer() {
+    with_c_sandbox(|mut sandbox| {
+        let supported: bool = sandbox.call("CheckGetentropy", ()).unwrap();
+        assert!(supported, "Guest hardware RNG is unavailable");
+    });
+}
+
+#[test]
 fn pass_byte_array() {
     with_all_sandboxes(|mut sandbox| {
         const LEN: usize = 10;
