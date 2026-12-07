@@ -32,6 +32,10 @@ The release process is as follows:
 
 ## Frequently asked questions
 
+### How should we handle backports?
+
+We should try to limit backports to bug fixes and other changes that don't break APIs. Communication is the most important part here. Updating the guests takes time too, so we need to coordinate with everyone involved before landing backports.
+
 ### Why monthly releases?
 
 Hyperlight Unikraft wants to release at least monthly, so in order not to limit its cadence we can’t release less often.
