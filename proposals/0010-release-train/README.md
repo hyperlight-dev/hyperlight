@@ -2,7 +2,7 @@
 
 ## Summary
 
-We propose releasing a new version of Hyperlight and the Hyperlight guests at the start of each month, with a branching one week before that.
+We propose releasing a new version of Hyperlight and the Hyperlight guests on the second Wednesday of each month, with branching one week before that.
 
 ## Status quo
 
@@ -40,7 +40,7 @@ We should try to limit backports to bug fixes and other changes that don't break
 
 Hyperlight Unikraft wants to release at least monthly, so in order not to limit its cadence we can’t release less often.
 
-Publishing based on day-of-week-of-month has the benefit we’ll never find ourselves publishing on weekends (day-of-month) or on holidays (every N weeks).
+Publishing on the second Wednesday of the month avoids weekends and major holidays like Christmas and New Year's Eve. We're an international team, so some overlap with local holidays is fine.
 
 ## Should we ever delay releases?
 
