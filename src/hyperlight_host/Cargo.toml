@@ -57,7 +57,7 @@ tempfile = "3.27.0"
 parking_lot = "0.12.5"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
@@ -111,7 +111,7 @@ hyperlight-component-macro = { workspace = true }
 libtest-mimic = "0.8.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_System_Diagnostics_ToolHelp",
 ] }
 
