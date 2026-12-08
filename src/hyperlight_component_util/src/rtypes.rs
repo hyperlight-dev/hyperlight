@@ -733,6 +733,14 @@ fn emit_extern_decl<'a, 'b, 'c>(
             } else {
                 quote! { &mut self }
             };
+
+            // `SyncHandle<Self>` needs `Self: Sized`.
+            let where_ = if ft.async_ {
+                quote! { where Self: Sized }
+            } else {
+                quote! {}
+            };
+
             match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => {
                     let params = ft
@@ -743,7 +751,7 @@ fn emit_extern_decl<'a, 'b, 'c>(
                     let result = emit_func_result(&mut s, &ft.result);
                     let result = make_future_if_async(result);
                     quote! {
-                        fn #n(#self_, #(#params),*) -> #result;
+                        fn #n(#self_, #(#params),*) -> #result #where_;
                     }
                 }
                 FnName::Associated(r, n) => {
@@ -766,14 +774,14 @@ fn emit_extern_decl<'a, 'b, 'c>(
                             let result = emit_func_result(&mut sv, &ft.result);
                             let result = make_future_if_async(result);
                             sv.cur_trait().items.extend(quote! {
-                                fn #n(#self_, #(#params),*) -> #result;
+                                fn #n(#self_, #(#params),*) -> #result #where_;
                             });
                         }
                         ResourceItemName::Static(n) => {
                             let result = emit_func_result(&mut sv, &ft.result);
                             let result = make_future_if_async(result);
                             sv.cur_trait().items.extend(quote! {
-                                fn #n(#self_, #(#params),*) -> #result;
+                                fn #n(#self_, #(#params),*) -> #result #where_;
                             });
                         }
                     }

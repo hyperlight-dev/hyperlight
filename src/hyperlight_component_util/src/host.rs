@@ -518,16 +518,15 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::Callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
             #(#exports)*
         }
-        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::Callable> #wrapper_name<I, S> {
-            #[cfg(feature = "streams")]
-            pub fn block_on<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> std::result::Result<T, E>
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::BlockOn> #wrapper_name<I, S> {
+            pub fn block_on<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> ::std::result::Result<T, E>
             where
-                F: Future<Output = std::result::Result<T, E>>,
+                F: ::core::future::Future<Output = ::std::result::Result<T, E>>,
                 E: From<::hyperlight_host::error::HyperlightError>
             {
                 let sh = ::hyperlight_common::access::SyncHandle::new();
                 let rt = self.rt.clone();
-                self.sb.with_sync(|sb| sb.block_on(|ch| async move {
+                self.sb.with_sync(|sb| ::hyperlight_host::sandbox::BlockOn::block_on(sb, |ch| async move {
                     let mut fut = ::core::pin::pin!(work(sh.clone()));
                     ::std::future::poll_fn(|cx|
                         sh.with(&mut Self {
