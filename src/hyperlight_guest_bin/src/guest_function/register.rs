@@ -88,7 +88,8 @@ pub fn register_function(definition: GuestFunctionDefinition<GuestFunc>) {
     ));
 }
 
-/// Register a guest function that answers with a future.
+/// Register a guest function that answers with a future. A call returns at once, and the future
+/// runs as a guest task.
 #[cfg(feature = "streams")]
 pub fn register_function_async(definition: GuestFunctionDefinition<FutureGuestFunc>) {
     register(GuestFunctionDefinition::new(
