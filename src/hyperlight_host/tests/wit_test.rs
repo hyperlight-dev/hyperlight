@@ -465,14 +465,18 @@ mod wit_test {
                 .unwrap(),
             "before snapshot"
         );
-        let snapshot = source.sb.snapshot().unwrap();
+        let snapshot = source.sb.with_sync(|sb| sb.snapshot().unwrap());
 
         let mut rust_target = sb_from_guest(simple_guest_as_pathbuf());
         assert_eq!(
-            rust_target.sb.call::<i32>("AddToStatic", 17i32).unwrap(),
+            rust_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("AddToStatic", 17i32).unwrap()),
             17
         );
-        rust_target.sb.restore(snapshot.clone()).unwrap();
+        rust_target
+            .sb
+            .with_sync(|sb| sb.restore(snapshot.clone()).unwrap());
         assert_eq!(
             rust_target
                 .roundtrip()
@@ -481,7 +485,7 @@ mod wit_test {
             "restored over Rust"
         );
         assert!(matches!(
-            rust_target.sb.call::<i32>("GetStatic", ()),
+            rust_target.sb.with_sync(|sb| sb.call::<i32>("GetStatic", ())),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -490,10 +494,12 @@ mod wit_test {
 
         let mut c_target = sb_from_guest(c_simple_guest_as_pathbuf());
         assert_eq!(
-            c_target.sb.call::<i32>("StackAllocate", 256i32).unwrap(),
+            c_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 256i32).unwrap()),
             256
         );
-        c_target.sb.restore(snapshot).unwrap();
+        c_target.sb.with_sync(|sb| sb.restore(snapshot).unwrap());
         assert_eq!(
             c_target
                 .roundtrip()
@@ -502,7 +508,7 @@ mod wit_test {
             "restored over C"
         );
         assert!(matches!(
-            c_target.sb.call::<i32>("StackAllocate", 512i32),
+            c_target.sb.with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32)),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -529,8 +535,15 @@ mod wit_test {
                 .unwrap(),
             "WIT before Rust"
         );
-        rust_target.sb.restore(rust_snapshot).unwrap();
-        assert_eq!(rust_target.sb.call::<i32>("GetStatic", ()).unwrap(), 42);
+        rust_target
+            .sb
+            .with_sync(|sb| sb.restore(rust_snapshot).unwrap());
+        assert_eq!(
+            rust_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("GetStatic", ()).unwrap()),
+            42
+        );
 
         let mut c_source =
             UninitializedSandbox::new(GuestBinary::FilePath(c_simple_guest_as_pathbuf()), None)
@@ -548,9 +561,11 @@ mod wit_test {
                 .unwrap(),
             "WIT before C"
         );
-        c_target.sb.restore(c_snapshot).unwrap();
+        c_target.sb.with_sync(|sb| sb.restore(c_snapshot).unwrap());
         assert_eq!(
-            c_target.sb.call::<i32>("StackAllocate", 512i32).unwrap(),
+            c_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32).unwrap()),
             512
         );
     }
@@ -574,22 +589,32 @@ mod wit_test {
                 .unwrap(),
             "WIT source"
         );
-        let wit_snapshot = wit_source.sb.snapshot().unwrap();
+        let wit_snapshot = wit_source.sb.with_sync(|sb| sb.snapshot().unwrap());
 
         let mut target = sb_from_guest(c_simple_guest_as_pathbuf());
-        assert_eq!(target.sb.call::<i32>("StackAllocate", 256i32).unwrap(), 256);
+        assert_eq!(
+            target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 256i32).unwrap()),
+            256
+        );
 
-        target.sb.restore(rust_snapshot).unwrap();
-        assert_eq!(target.sb.call::<i32>("GetStatic", ()).unwrap(), 42);
+        target.sb.with_sync(|sb| sb.restore(rust_snapshot).unwrap());
+        assert_eq!(
+            target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("GetStatic", ()).unwrap()),
+            42
+        );
         assert!(matches!(
-            target.sb.call::<i32>("StackAllocate", 512i32),
+            target.sb.with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32)),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
             )) if name == "StackAllocate"
         ));
 
-        target.sb.restore(wit_snapshot).unwrap();
+        target.sb.with_sync(|sb| sb.restore(wit_snapshot).unwrap());
         assert_eq!(
             target
                 .roundtrip()
@@ -598,7 +623,7 @@ mod wit_test {
             "WIT restored"
         );
         assert!(matches!(
-            target.sb.call::<i32>("GetStatic", ()),
+            target.sb.with_sync(|sb| sb.call::<i32>("GetStatic", ())),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -609,11 +634,15 @@ mod wit_test {
     #[test]
     fn host_rejects_an_invalid_char_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
-        crate::char_array_bindings::register_host_functions(
-            &mut target.sb,
-            crate::CharArrayHost::default(),
-        )
-        .unwrap();
+        target
+            .sb
+            .with_sync(|sb| {
+                crate::char_array_bindings::register_host_functions(
+                    sb,
+                    crate::CharArrayHost::default(),
+                )
+            })
+            .unwrap();
 
         // `FuzzHostFunc` forwards raw bytes that the bindings cannot produce.
         for (function, prefix) in [
@@ -630,9 +659,9 @@ mod wit_test {
             for invalid in [0xD800u32, 0xDFFF, 0x110000, u32::MAX] {
                 let mut bytes = prefix.clone();
                 bytes.extend(invalid.to_le_bytes());
-                let result = target
-                    .sb
-                    .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes));
+                let result = target.sb.with_sync(|sb| {
+                    sb.call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes))
+                });
                 assert!(matches!(
                     result,
                     Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -645,7 +674,12 @@ mod wit_test {
                 assert_eq!(
                     target
                         .sb
-                        .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), valid.clone()),)
+                        .with_sync(|sb| {
+                            sb.call::<Vec<u8>>(
+                                "FuzzHostFunc",
+                                (function.to_string(), valid.clone()),
+                            )
+                        })
                         .unwrap(),
                     valid
                 );
@@ -656,19 +690,25 @@ mod wit_test {
     #[test]
     fn host_roundtrips_an_empty_fixed_array() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
-        crate::char_array_bindings::register_host_functions(
-            &mut target.sb,
-            crate::CharArrayHost::default(),
-        )
-        .unwrap();
+        target
+            .sb
+            .with_sync(|sb| {
+                crate::char_array_bindings::register_host_functions(
+                    sb,
+                    crate::CharArrayHost::default(),
+                )
+            })
+            .unwrap();
 
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>(
-                    "FuzzHostFunc",
-                    ("roundtrip-empty".to_string(), Vec::<u8>::new()),
-                )
+                .with_sync(|sb| {
+                    sb.call::<Vec<u8>>(
+                        "FuzzHostFunc",
+                        ("roundtrip-empty".to_string(), Vec::<u8>::new()),
+                    )
+                })
                 .unwrap(),
             Vec::<u8>::new()
         );
@@ -680,23 +720,29 @@ mod wit_test {
             let drops = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
             let drop_counts = || drops.each_ref().map(|count| count.load(Relaxed));
             let mut target = sb_from_guest(simple_guest_as_pathbuf());
-            crate::char_array_bindings::register_host_functions(
-                &mut target.sb,
-                crate::CharArrayHost {
-                    drops: drops.clone(),
-                    next_resource: 0,
-                },
-            )
-            .unwrap();
+            target
+                .sb
+                .with_sync(|sb| {
+                    crate::char_array_bindings::register_host_functions(
+                        sb,
+                        crate::CharArrayHost {
+                            drops: drops.clone(),
+                            next_resource: 0,
+                        },
+                    )
+                })
+                .unwrap();
 
             let mut bytes = Vec::new();
             for index in 0..2 {
                 let handle = target
                     .sb
-                    .call::<Vec<u8>>(
-                        "FuzzHostFunc",
-                        "test:char-array/resources#[constructor]tracked".to_string(),
-                    )
+                    .with_sync(|sb| {
+                        sb.call::<Vec<u8>>(
+                            "FuzzHostFunc",
+                            "test:char-array/resources#[constructor]tracked".to_string(),
+                        )
+                    })
                     .unwrap();
                 bytes.extend(handle);
                 let scalar = if invalid_index == Some(index) {
@@ -708,10 +754,12 @@ mod wit_test {
             }
             assert_eq!(drop_counts(), [0, 0]);
 
-            let result = target.sb.call::<Vec<u8>>(
-                "FuzzHostFunc",
-                ("test:char-array/resources#consume".to_string(), bytes),
-            );
+            let result = target.sb.with_sync(|sb| {
+                sb.call::<Vec<u8>>(
+                    "FuzzHostFunc",
+                    ("test:char-array/resources#consume".to_string(), bytes),
+                )
+            });
             if invalid_index.is_some() {
                 assert!(matches!(
                     result,

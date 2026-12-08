@@ -15,6 +15,8 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "streams")]
 use std::thread::{self, Thread};
 
+#[cfg(feature = "streams")]
+use hyperlight_common::access::SyncHandle;
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{ValueType, Values};
 use hyperlight_common::stream::StatusFlags;
@@ -1090,6 +1092,31 @@ impl Sandbox {
         })
     }
 
+    /* todo: but we don't have field projection for synchandle in the way that we rather need :-(
+    pub async fn call_async<Output: SupportedReturnType>(
+        slf: hyperlight_common::access::SyncHandle<Self>,
+        func_name: &str,
+        args: impl ParameterTuple,
+    ) -> Result<Output> {
+        let ReturnValue::StreamReader(fut_stream) = self.call(func_name, args)? else {
+            return Err(anyhow::anyhow!("async function did not return stream reader"));
+        };
+        let fut = hyperlight_common::future::FutureReader::from_stream_with(
+            fut_stream,
+            |bytes| {
+                let ext = hyperlight_common::transport::ExternalValues:new();
+                let mut mux = hyperlight_common::streams::mux::Mux::new(
+                    hyperlight_common::streams::mux::side::Host,
+                    window: NonZeroU32::from(1),
+                );
+                let fcr = FunctionCallResult::decode(&bytes, &ext, &mut mux)?;
+                let ret = fcr.into_inner()?;
+                Ok(Output::from_value(ret)?)
+            };
+        );
+        fut.await
+    }*/
+
     /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
     ///
     /// The drive enters the guest when host stream records are pending or the guest reports
@@ -1119,13 +1146,48 @@ impl Sandbox {
         F: Future<Output = std::result::Result<T, E>>,
         E: From<HyperlightError>,
     {
+        self.drive(move |_| work)?
+    }
+
+    /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
+    ///
+    /// The drive enters the guest when host stream records are pending or the guest reports
+    /// ready tasks. Otherwise it parks the thread until `work` or a stream wakes it. It returns
+    /// once `work` completes, so other pending stream work waits for a later drive or call.
+    ///
+    /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
+    /// streams and buffers, and need not be `Send`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use hyperlight_host::Sandbox;
+    /// # use hyperlight_host::stream::StreamReader;
+    /// # fn example(sandbox: &mut Sandbox, mut reader: StreamReader<u8>) -> anyhow::Result<()> {
+    /// let mut buffer = [0; 4096];
+    /// let len = sandbox.block_on(async {
+    ///     Ok::<_, anyhow::Error>(reader.read(&mut buffer).await?)
+    /// })?;
+    /// # let _ = len;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "streams")]
+    pub fn block_on_with_self_access<T, E, F>(
+        &mut self,
+        work: impl FnOnce(SyncHandle<Self>) -> F,
+    ) -> std::result::Result<T, E>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: From<HyperlightError>,
+    {
         self.drive(work)?
     }
 
     /// Poll `work` to completion, running progress turns while it waits.
     #[cfg(feature = "streams")]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
-    fn drive<F: Future>(&mut self, work: F) -> Result<F::Output> {
+    fn drive<F: Future>(&mut self, work: impl FnOnce(SyncHandle<Self>) -> F) -> Result<F::Output> {
         self.check_ready()?;
 
         let wake = Arc::new(BlockOnWaker {
@@ -1135,14 +1197,15 @@ impl Sandbox {
 
         let waker = Waker::from(Arc::clone(&wake));
         let mut cx = Context::from_waker(&waker);
-        let mut work = pin!(work);
+        let sh = SyncHandle::new();
+        let mut work = pin!(work(sh.clone()));
 
         let cancel = CancelScope::start(self.vm.interrupt_handle(), &waker);
 
         loop {
             wake.notified.swap(false, Ordering::Acquire);
 
-            if let Poll::Ready(output) = work.as_mut().poll(&mut cx) {
+            if let Poll::Ready(output) = sh.with(self, || work.as_mut().poll(&mut cx)) {
                 return Ok(output);
             }
 
@@ -1563,6 +1626,18 @@ impl Callable for Sandbox {
     ) -> Result<Output> {
         self.check_ready()?;
         self.call(func_name, args)
+    }
+
+    #[cfg(feature = "streams")]
+    fn block_on<T, E, F>(
+        &mut self,
+        work: impl FnOnce(SyncHandle<Self>) -> F,
+    ) -> std::result::Result<T, E>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: From<HyperlightError>,
+    {
+        self.block_on_with_self_access(work)
     }
 }
 

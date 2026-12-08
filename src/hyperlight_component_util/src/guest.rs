@@ -181,7 +181,7 @@ fn emit_import_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &
 /// definition with Hyperlight as a callable function.
 fn emit_export_extern_decl<'a, 'b, 'c>(
     s: &'c mut State<'a, 'b>,
-    path: Vec<String>,
+    path: Vec<WitName>,
     ed: &'c ExternDecl<'b>,
 ) -> TokenStream {
     match &ed.desc {
@@ -223,8 +223,9 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
 
             let get_instance = path
                 .iter()
+                .skip(1)
                 .map(|export| {
-                    let n = kebab_to_getter(split_wit_name(export).name);
+                    let n = kebab_to_getter(export.name);
                     // TODO: Check that name resolution here works
                     // properly with nested instances (not yet supported
                     // in WIT, so we need to use a raw component type to
@@ -264,24 +265,54 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
             };
 
             let trait_path = s.cur_trait_path();
-            quote! {
-                fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
-                    #unmarshal_readers
-                    <T as Guest>::with_guest_state(|state| {
-                        #(#pds)*
-                        #(#get_instance)*
-                        let #ret = #trait_path::#n(state, #(#pus,)*);
-                        ::core::result::Result::Ok(#ret_value)
-                    })
+            if ft.async_ {
+                quote! {
+                    fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::alloc::boxed::Box<dyn ::core::future::Future<Output = ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values>>> {
+                        ::alloc::boxed::Box::new(async move {
+                            #unmarshal_readers
+                            let sh = ::hyperlight_common::access::SyncHandle::new();
+                            #(#pds)*
+                            let mut fut = ::core::pin::pin!(#trait_path::#n(sh.clone(), #(#pus,)*));
+                            let #ret = ::core::future::poll_fn(move |cx| {
+                                <T as Guest>::with_guest_state(|state| {
+                                    #(#get_instance)*
+                                    sh.with(state, || {
+                                        ::core::future::Future::poll(fut.as_mut(), cx)
+                                    })
+                                })
+                            }).await;
+                            ::core::result::Result::Ok(#ret_value)
+                        })
+                    }
+                    ::hyperlight_guest_bin::guest_function::register::register_function_async(
+                        ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
+                            ::alloc::string::ToString::to_string(#fname),
+                            ::alloc::vec![#(#pts),*],
+                            ::alloc::vec![#ret_types],
+                            #n::<T>
+                        )
+                    );
                 }
-                ::hyperlight_guest_bin::guest_function::register::register_function(
-                    ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
-                        ::alloc::string::ToString::to_string(#fname),
-                        ::alloc::vec![#(#pts),*],
-                        ::alloc::vec![#ret_types],
-                        #n::<T>
-                    )
-                );
+            } else {
+                quote! {
+                    fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                        #unmarshal_readers
+                        <T as Guest>::with_guest_state(|state| {
+                            #(#pds)*
+                            #(#get_instance)*
+                            let #ret = #trait_path::#n(state, #(#pus,)*);
+                            ::core::result::Result::Ok(#ret_value)
+                        })
+                    }
+                    ::hyperlight_guest_bin::guest_function::register::register_function(
+                        ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
+                            ::alloc::string::ToString::to_string(#fname),
+                            ::alloc::vec![#(#pts),*],
+                            ::alloc::vec![#ret_types],
+                            #n::<T>
+                        )
+                    );
+                }
             }
         }
         ExternDesc::Type(_) => {
@@ -291,7 +322,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
         ExternDesc::Instance(it) => {
             let wn = split_wit_name(ed.kebab_name);
             let mut path = path.clone();
-            path.push(ed.kebab_name.to_string());
+            path.push(wn.clone());
             emit_export_instance(s, wn.clone(), path, it)
         }
         ExternDesc::Component(_) => {
@@ -310,7 +341,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
 fn emit_export_instance<'a, 'b, 'c>(
     s: &'c mut State<'a, 'b>,
     wn: WitName,
-    path: Vec<String>,
+    path: Vec<WitName>,
     it: &'c Instance<'b>,
 ) -> TokenStream {
     let mut s = s.with_instance(&wn);
@@ -390,7 +421,7 @@ fn emit_component<'a, 'b, 'c>(
         .unqualified
         .exports
         .iter()
-        .map(|ed| emit_export_extern_decl(&mut s, Vec::new(), ed))
+        .map(|ed| emit_export_extern_decl(&mut s, vec![wn.clone()], ed))
         .collect::<Vec<_>>();
 
     s.root_mod.items.extend(quote! {
