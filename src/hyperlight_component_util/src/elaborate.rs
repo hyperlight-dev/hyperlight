@@ -123,42 +123,6 @@ impl<'a> From<substitute::ClosingError> for Error<'a> {
     }
 }
 
-/// Whether `vt` is `u8`, possibly through type aliases.
-fn is_u8(vt: &Value) -> bool {
-    match vt {
-        Value::U(IntWidth::I8) => true,
-        Value::Var(_, vt) => is_u8(vt),
-        _ => false,
-    }
-}
-
-/// Panic unless bindings support `vt` as the payload of a future.
-///
-/// A payload crosses as the bytes of one value. Owned resources cross as handles, but borrows
-/// and readers cannot cross.
-fn validate_fut(vt: &Value) {
-    match vt {
-        Value::Bool
-        | Value::S(_)
-        | Value::U(_)
-        | Value::F(_)
-        | Value::Char
-        | Value::String
-        | Value::Flags(_)
-        | Value::Enum(_)
-        | Value::Own(_) => {}
-        Value::List(vt) | Value::FixList(vt, _) => validate_fut(vt),
-        Value::Option(vt) | Value::Var(_, vt) => validate_fut(vt),
-        Value::Record(rfs) => rfs.iter().for_each(|rf| validate_fut(&rf.ty)),
-        Value::Tuple(vts) => vts.iter().for_each(validate_fut),
-        Value::Variant(vcs) => vcs.iter().flat_map(|vc| &vc.ty).for_each(validate_fut),
-        Value::Result(ok, err) => ok.iter().chain(err.iter()).for_each(validate_fut),
-        Value::Borrow(_) => panic!("future payloads cannot hold borrows"),
-        Value::Stream => panic!("future payloads cannot hold streams"),
-        Value::Future(_) => panic!("future payloads cannot hold futures"),
-    }
-}
-
 /// # Elaboration
 ///
 /// Most of this is a very direct translation of the specification
@@ -460,19 +424,10 @@ impl<'p, 'a> Ctx<'p, 'a> {
             }
             ComponentDefinedType::Stream(vt) => {
                 let vt = vt.map(|vt| self.elab_value(&vt)).transpose()?;
-
-                match vt {
-                    Some(vt) if is_u8(&vt) => Ok(Value::Stream),
-                    _ => panic!("only stream<u8> is supported"),
-                }
+                Ok(Value::Stream(Box::new(vt)))
             }
             ComponentDefinedType::Future(vt) => {
                 let vt = vt.map(|vt| self.elab_value(&vt)).transpose()?;
-
-                if let Some(vt) = &vt {
-                    validate_fut(vt);
-                }
-
                 Ok(Value::Future(Box::new(vt)))
             }
             ComponentDefinedType::Map(_, _) => {

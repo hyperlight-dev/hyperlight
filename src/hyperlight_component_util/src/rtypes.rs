@@ -396,9 +396,13 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
                 }
             }
         },
-        Value::Stream => {
+        Value::Stream(vt) => {
             if s.is_wasmtime_guest {
                 panic!("streams are not supported in wasmtime guest bindings");
+            }
+
+            if !vt.as_ref().as_ref().is_some_and(is_u8) {
+                panic!("only stream<u8> is supported");
             }
 
             quote! { ::hyperlight_common::stream::StreamReader<u8> }
@@ -408,7 +412,11 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
                 panic!("futures are not supported in wasmtime guest bindings");
             }
 
+            // A payload crosses as the bytes of one value, which cannot carry readers.
             let vt = match vt.as_ref() {
+                Some(vt) if crate::hl::has_stream(vt) => {
+                    panic!("future payloads cannot hold streams or futures")
+                }
                 Some(vt) => emit_value(s, vt),
                 None => quote! { () },
             };
@@ -416,6 +424,15 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
         }
         Value::Var(Some(tv), _) => emit_var_ref(s, tv),
         Value::Var(None, _) => panic!("value type with recorded but unknown var"),
+    }
+}
+
+/// Whether `vt` is `u8`, possibly through type aliases.
+fn is_u8(vt: &Value) -> bool {
+    match vt {
+        Value::U(etypes::IntWidth::I8) => true,
+        Value::Var(_, vt) => is_u8(vt),
+        _ => false,
     }
 }
 
@@ -741,9 +758,8 @@ fn emit_extern_decl<'a, 'b, 'c>(
                         .collect::<Vec<_>>();
                     match n {
                         ResourceItemName::Constructor => {
-                            let result = make_future_if_async(quote! { Self::T });
                             sv.cur_trait().items.extend(quote! {
-                                fn new(#self_, #(#params),*) -> #result;
+                                fn new(&mut self, #(#params),*) -> Self::T;
                             });
                         }
                         ResourceItemName::Method(n) => {
