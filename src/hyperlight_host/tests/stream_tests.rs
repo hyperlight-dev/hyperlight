@@ -1209,7 +1209,9 @@ fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
 #[allow(deprecated)]
 fn wit_sandbox_with(host: WitHost) -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
     let guest = GuestBinary::FilePath(wit_guest_as_pathbuf());
-    let uninit = UninitializedSandbox::new(guest, None).unwrap();
+    let mut cfg: hyperlight_host::sandbox::SandboxConfiguration = Default::default();
+    cfg.set_scratch_size(0xc8000);
+    let uninit = UninitializedSandbox::new(guest, Some(cfg)).unwrap();
 
     Streams::instantiate(uninit, host).unwrap()
 }
@@ -1478,4 +1480,15 @@ fn wit_guest_function_returns_a_trailers_future_written_after_it_crosses() {
         poll_once(output.into_future()),
         Poll::Ready(Ok(Ok(Some(WitToken(7)))))
     );
+}
+
+#[test]
+fn async_primitive() {
+    let mut sb = wit_sandbox();
+    sb.block_on(|sh| async {
+        let ret = GuestStreams::async_primitive(sh, 5).await.unwrap();
+        assert_eq!(ret, 5);
+        hyperlight_host::Result::Ok(())
+    })
+    .unwrap()
 }

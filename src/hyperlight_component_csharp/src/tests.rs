@@ -43,6 +43,7 @@ fn string_literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
                 if let Some(s) = l.strip_prefix('"').and_then(|l| l.strip_suffix('"'))
                     && !s.is_empty()
                     && !s.contains(' ')
+                    && s != "streams" // #[cfg(feature = "streams")]
                 {
                     out.insert(s.to_string());
                 }

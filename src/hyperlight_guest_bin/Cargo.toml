@@ -31,6 +31,7 @@ log = { version = "0.4", default-features = false }
 linkme = { version = "0.3.36", optional = true }
 spin = "0.12.0"
 tracing = { version = "0.1.44", default-features = false, features = ["attributes"] }
+bytes = { version = "1", default-features = false }
 
 [lints]
 workspace = true

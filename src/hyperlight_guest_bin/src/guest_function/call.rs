@@ -54,7 +54,31 @@ pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<Values>
         // Verify that the function call has the correct parameter types and length.
         registered_function_definition.verify_parameters(&function_call_parameter_types)?;
 
-        (registered_function_definition.function_pointer)(function_call)
+        match registered_function_definition.function_pointer {
+            crate::MaybeAsyncGuestFunc::Sync(sf) => (sf)(function_call),
+            #[cfg(feature = "streams")]
+            crate::MaybeAsyncGuestFunc::Async(af) => {
+                use hyperlight_common::flatbuffer_wrappers::function_types::{Value, smallvec};
+                use hyperlight_common::transport::ExternalValues;
+                Ok(smallvec![Value::StreamReader(
+                    hyperlight_guest::future::produce(alloc::boxed::Box::into_pin((af)(
+                        function_call,
+                    )))
+                    .into_stream_with(|rv| {
+                        let mut ext = ExternalValues::new();
+                        let mut fcr_bytes = Vec::new();
+                        let fcr = FunctionCallResult::new(Ok(rv));
+                        fcr.encode(&mut fcr_bytes, &mut ext, &[]).unwrap();
+                        use bytes::BufMut;
+                        let mut bytes = bytes::BytesMut::new();
+                        bytes.put_u64_ne(ext.total_len() as u64);
+                        ext.chunks().for_each(|bs| bytes.put_slice(bs));
+                        bytes.put_slice(&fcr_bytes);
+                        bytes.into()
+                    }),
+                )])
+            }
+        }
     } else {
         // The given function is not registered. The guest should implement a function called
         // guest_dispatch_function to handle this.
