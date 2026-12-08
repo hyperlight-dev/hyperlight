@@ -28,14 +28,9 @@ const _: () = {
 ///
 /// The ends share a pipe that holds at most [`DEFAULT_WINDOW`] unread bytes.
 pub fn new<T: StreamItem>() -> (StreamReader<T>, StreamWriter<T>) {
-    let pipe = Arc::new(Pipe::new(DEFAULT_WINDOW.get() as usize));
-
-    let reader = StreamReader {
-        pipe: Arc::clone(&pipe),
-        _item: PhantomData,
-    };
+    let reader = StreamReader::local();
     let writer = StreamWriter {
-        pipe,
+        pipe: Arc::clone(reader.pipe()),
         _item: PhantomData,
     };
 
@@ -49,6 +44,11 @@ pub struct StreamReader<T: StreamItem> {
 }
 
 impl<T: StreamItem> StreamReader<T> {
+    /// Create a reader on a new local pipe. The caller owns the writer end.
+    pub(crate) fn local() -> Self {
+        Self::from_pipe(Arc::new(Pipe::new(DEFAULT_WINDOW.get() as usize)))
+    }
+
     /// Close the reader.
     ///
     /// Unread bytes are dropped. Pending and later writes fail with
