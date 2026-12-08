@@ -34,16 +34,6 @@ pub struct GuestFunctionDefinition<F: Copy> {
     /// The function pointer to the guest function.
     pub function_pointer: F,
 }
-impl<F: Copy> GuestFunctionDefinition<F> {
-    pub(crate) fn map<G: Copy>(self, f: impl FnOnce(F) -> G) -> GuestFunctionDefinition<G> {
-        GuestFunctionDefinition {
-            function_name: self.function_name,
-            parameter_types: self.parameter_types,
-            return_types: self.return_types,
-            function_pointer: f(self.function_pointer),
-        }
-    }
-}
 
 /// Trait for functions that can be converted to a [`GuestFunc`].
 #[doc(hidden)]
@@ -184,6 +174,16 @@ impl<F: Copy> GuestFunctionDefinition<F> {
         Output: ValueTuple,
     {
         function.as_guest_function_definition(function_name)
+    }
+
+    /// Convert the function pointer with `f`, keeping the name and signature.
+    pub(crate) fn map<G: Copy>(self, f: impl FnOnce(F) -> G) -> GuestFunctionDefinition<G> {
+        GuestFunctionDefinition {
+            function_name: self.function_name,
+            parameter_types: self.parameter_types,
+            return_types: self.return_types,
+            function_pointer: f(self.function_pointer),
+        }
     }
 
     /// Verify that `self` has same signature as the provided `parameter_types`.

@@ -114,12 +114,14 @@ pub(crate) static HEAP_ALLOCATOR: GuestHeap = GuestHeap::new(Manual);
 #[global_allocator]
 pub(crate) static HEAP_ALLOCATOR: ProfiledLockedHeap = ProfiledLockedHeap(GuestHeap::new(Manual));
 
+/// The function pointer of a registered guest function.
 #[derive(Clone, Copy)]
 pub(crate) enum MaybeAsyncGuestFunc {
     Sync(GuestFunc),
     #[cfg(feature = "streams")]
     Async(AsyncGuestFunc),
 }
+
 pub(crate) static mut REGISTERED_GUEST_FUNCTIONS: GuestFunctionRegister<MaybeAsyncGuestFunc> =
     GuestFunctionRegister::new();
 

@@ -77,11 +77,13 @@ pub fn register_function(function_definition: GuestFunctionDefinition<GuestFunc>
     }
 }
 
+/// Register an async guest function. A call returns at once, and the future runs as a guest
+/// task.
 #[cfg(feature = "streams")]
 pub fn register_function_async(function_definition: GuestFunctionDefinition<AsyncGuestFunc>) {
+    // SAFETY: The guest is single threaded and registers functions during init, before dispatch
+    // holds a reference into the registry.
     unsafe {
-        // This is currently safe, because we are single threaded, but we
-        // should find a better way to do this, see issue #808
         #[allow(static_mut_refs)]
         let gfd = &mut REGISTERED_GUEST_FUNCTIONS;
         gfd.register(function_definition.map(crate::MaybeAsyncGuestFunc::Async));
