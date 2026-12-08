@@ -394,7 +394,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 }
             }
         }
-        Value::Stream => quote! {
+        Value::Stream(_) => quote! {
             let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
             let Some(r) = hl_readers.get_mut(i as usize).and_then(::core::option::Option::take) else {
                 panic!("invalid stream index {i}");
@@ -403,7 +403,8 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         },
         Value::Future(vt) => {
             let decode = emit_future_decode(s, vt.as_ref().as_ref());
-            let stream = emit_hl_unmarshal_value(s, id, &Value::Stream);
+            let bytes = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+            let stream = emit_hl_unmarshal_value(s, id, &bytes);
             quote! {
                 let (r, b) = { #stream };
                 (::hyperlight_common::future::FutureReader::from_stream_with(r, #decode), b)
@@ -724,7 +725,7 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                 }
             }
         }
-        Value::Stream => quote! {
+        Value::Stream(_) => quote! {
             let i = hl_readers.len();
             hl_readers.push(#id);
             alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
@@ -732,7 +733,8 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
         Value::Future(vt) => {
             let streamid = format_ident!("{}_stream", id);
             let into_stream_with = emit_future_into_stream_with(s, id, vt.as_ref().as_ref());
-            let stream = emit_hl_marshal_value(s, streamid.clone(), &Value::Stream);
+            let bytes = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+            let stream = emit_hl_marshal_value(s, streamid.clone(), &bytes);
             quote! {
                 let #streamid = { #into_stream_with };
                 #stream
@@ -827,7 +829,7 @@ pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> 
 /// value.
 pub fn has_stream(vt: &Value) -> bool {
     match vt {
-        Value::Stream | Value::Future(_) => true,
+        Value::Stream(_) | Value::Future(_) => true,
         Value::List(vt) | Value::FixList(vt, _) | Value::Option(vt) | Value::Var(_, vt) => {
             has_stream(vt)
         }
@@ -967,7 +969,7 @@ fn has_own(vt: &Value) -> bool {
         | Value::Flags(_)
         | Value::Enum(_)
         | Value::Borrow(_)
-        | Value::Stream
+        | Value::Stream(_)
         | Value::Future(_) => false,
     }
 }

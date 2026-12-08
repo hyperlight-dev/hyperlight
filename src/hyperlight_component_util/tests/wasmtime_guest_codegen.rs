@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hyperlight_component_util::etypes::{
-    Defined, ExternDesc, Handleable, ImportExport, TypeBound, Tyvar, Value,
+    Defined, ExternDesc, Handleable, ImportExport, IntWidth, TypeBound, Tyvar, Value,
 };
 use hyperlight_component_util::{emit, guest, rtypes, util};
 
@@ -162,26 +162,49 @@ fn read_wit_type_accepts_inline_wit() {
 }
 
 #[test]
-#[should_panic(expected = "only stream<u8> is supported")]
-fn read_wit_type_rejects_non_byte_streams() {
+fn read_wit_type_keeps_stream_and_future_payloads() {
     util::read_wit_type(
         util::WitSource::Inline(
             r#"
-                package test:streams;
+                package test:payloads;
 
-                world streams {
-                    export forward: func(s: stream<string>) -> stream<string>;
+                world payloads {
+                    export forward: func(s: stream<string>) -> future<stream<u8>>;
                 }
             "#
             .to_string(),
         ),
-        Some("streams".to_string()),
-        |_, _| (),
+        Some("payloads".to_string()),
+        |_, ct| {
+            let forward = ct
+                .instance
+                .unqualified
+                .exports
+                .iter()
+                .find(|export| export.kebab_name == "forward")
+                .expect("forward should be exported");
+            let ExternDesc::Func(ft) = &forward.desc else {
+                panic!("forward should be a function");
+            };
+
+            let Value::Stream(param) = &ft.params[0].ty else {
+                panic!("the parameter should be a stream");
+            };
+            assert!(matches!(param.as_ref(), Some(Value::String)));
+
+            let Some(Value::Future(result)) = &ft.result else {
+                panic!("the result should be a future");
+            };
+            let Some(Value::Stream(result)) = result.as_ref() else {
+                panic!("the future payload should be a stream");
+            };
+            assert!(matches!(result.as_ref(), Some(Value::U(IntWidth::I8))));
+        },
     );
 }
 
 #[test]
-#[should_panic(expected = "future payloads cannot hold borrows")]
+#[should_panic(expected = "BorrowOutsideParam")]
 fn read_wit_type_rejects_futures_of_borrows() {
     util::read_wit_type(
         util::WitSource::Inline(
@@ -206,8 +229,84 @@ fn read_wit_type_rejects_futures_of_borrows() {
 }
 
 #[test]
-#[should_panic(expected = "future payloads cannot hold streams")]
-fn read_wit_type_rejects_futures_of_records_with_streams() {
+#[should_panic(expected = "BorrowOutsideParam")]
+fn read_wit_type_rejects_streams_of_borrows() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                interface handles {
+                    resource handle;
+
+                    forward: func(s: stream<borrow<handle>>);
+                }
+
+                world streams {
+                    export handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "AsyncConstructor")]
+fn read_wit_type_rejects_async_constructors() {
+    // WIT has no syntax for an async constructor.
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                (component
+                  (type (component
+                    (type (component
+                      (type (instance
+                        (export "r" (type (sub resource)))
+                        (type (own 0))
+                        (type (func async (result 1)))
+                        (export "[constructor]r" (func (type 2)))
+                      ))
+                      (export "t:t/i" (instance (type 0)))
+                    ))
+                    (export "t:t/w" (component (type 0)))
+                  ))
+                  (export "w" (type 0))
+                )
+            "#
+            .to_string(),
+        ),
+        None,
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "only stream<u8> is supported")]
+fn rtypes_rejects_non_byte_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(s: stream<string>) -> stream<string>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "future payloads cannot hold streams or futures")]
+fn rtypes_rejects_futures_of_records_with_streams() {
     util::read_wit_type(
         util::WitSource::Inline(
             r#"
@@ -228,13 +327,15 @@ fn read_wit_type_rejects_futures_of_records_with_streams() {
             .to_string(),
         ),
         Some("futures".to_string()),
-        |_, _| (),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
     );
 }
 
 #[test]
-#[should_panic(expected = "future payloads cannot hold futures")]
-fn read_wit_type_rejects_futures_of_futures() {
+#[should_panic(expected = "future payloads cannot hold streams or futures")]
+fn rtypes_rejects_futures_of_futures() {
     util::read_wit_type(
         util::WitSource::Inline(
             r#"
@@ -247,7 +348,9 @@ fn read_wit_type_rejects_futures_of_futures() {
             .to_string(),
         ),
         Some("futures".to_string()),
-        |_, _| (),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
     );
 }
 

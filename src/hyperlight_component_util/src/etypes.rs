@@ -79,8 +79,8 @@ pub enum Value<'a> {
     Result(Box<Option<Value<'a>>>, Box<Option<Value<'a>>>),
     Own(Handleable),
     Borrow(Handleable),
-    /// `stream<u8>`, the only stream type that bindings support.
-    Stream,
+    /// `stream<T>`, or `stream` when the payload is `None`.
+    Stream(Box<Option<Value<'a>>>),
     /// `future<T>`, or `future` when the payload is `None`.
     Future(Box<Option<Value<'a>>>),
     /// This records that a type variable was once here, and is used

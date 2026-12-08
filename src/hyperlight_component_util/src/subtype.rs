@@ -106,12 +106,13 @@ impl<'p, 'a> Ctx<'p, 'a> {
                 self.subtype_handleable_is_resource(ht2)?;
                 self.subtype_handleable(ht1, ht2)
             }
-            (Stream, Stream) => Ok(()),
-            (Future(p1), Future(p2)) => match (p1.as_ref(), p2.as_ref()) {
-                (None, None) => Ok(()),
-                (Some(p1), Some(p2)) => self.subtype_value(p1, p2),
-                _ => Err(Error::MismatchedValue(vt1.clone(), vt2.clone())),
-            },
+            (Stream(p1), Stream(p2)) | (Future(p1), Future(p2)) => {
+                match (p1.as_ref(), p2.as_ref()) {
+                    (None, None) => Ok(()),
+                    (Some(p1), Some(p2)) => self.subtype_value(p1, p2),
+                    _ => Err(Error::MismatchedValue(vt1.clone(), vt2.clone())),
+                }
+            }
             (Var(_, vt1), vt2) => self.subtype_value(vt1, vt2),
             (vt1, Var(_, vt2)) => self.subtype_value(vt1, vt2),
             _ => Err(Error::MismatchedValue(vt1.clone(), vt2.clone())),
