@@ -49,7 +49,10 @@ pub(crate) type Transfers = SmallVec<[Transfer; 4]>;
 
 /// A reader's wire identity and consumed position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Transfer {
+// TODO before merging: don't expose this pub (currently it is done so
+// that the return value can be encoded when sending it in a future
+// for async-functions-via-futures).
+pub struct Transfer {
     /// The sid of the trip.
     pub(crate) sid: StreamId,
     /// Bytes the reader consumed on the trip it ends. A reader leaving its origin carries 0.

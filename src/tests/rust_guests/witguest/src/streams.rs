@@ -137,6 +137,10 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
     ) -> FutureReader<Result<Option<HostToken>, ErrorCode>> {
         f
     }
+
+    async fn async_primitive(_slf: ::hyperlight_common::access::SyncHandle<Self>, x: u32) -> u32 {
+        x
+    }
 }
 
 #[allow(refining_impl_trait)]

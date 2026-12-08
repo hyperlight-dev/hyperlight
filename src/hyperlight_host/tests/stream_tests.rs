@@ -705,47 +705,50 @@ fn retained_guest_byte_chunks_leave_h2g_buffers_for_streams() {
     let window = DEFAULT_WINDOW.get() as usize;
     let data: Vec<u8> = (0..4 * window + 17).map(|i| (i % 251) as u8).collect();
 
-    with_rust_sandbox(|mut sandbox| {
-        // Each 1 KiB chunk holds one of the 8 slots of the default H2G pool.
-        for len in 1..=8 {
-            let chunk = Bytes::from(vec![0x5a; 1024]);
-            let retained: i32 = sandbox.call("AppendGuestByteChunks", vec![chunk]).unwrap();
-            assert_eq!(retained, len * 1024);
-        }
-
-        let (input, mut writer) = stream::new();
-        let mut reader: StreamReader<u8> = sandbox.call("EchoStream", input).unwrap();
-
-        let send = async {
-            writer.write_all(&data).await?;
-            writer.close();
-            Ok::<_, DriveError>(())
-        };
-        let receive = async {
-            let mut received = Vec::new();
-
-            while let Some(chunk) = reader.read_chunk().await? {
-                received.extend_from_slice(&chunk);
+    with_rust_sandbox_from(
+        |cfg| cfg.scratch_size(0x66000),
+        |mut sandbox| {
+            // Each 1 KiB chunk holds one of the 8 slots of the default H2G pool.
+            for len in 1..=8 {
+                let chunk = Bytes::from(vec![0x5a; 1024]);
+                let retained: i32 = sandbox.call("AppendGuestByteChunks", vec![chunk]).unwrap();
+                assert_eq!(retained, len * 1024);
             }
 
-            Ok::<_, DriveError>(received)
-        };
+            let (input, mut writer) = stream::new();
+            let mut reader: StreamReader<u8> = sandbox.call("EchoStream", input).unwrap();
 
-        let ((), received) = sandbox
-            .block_on(async { tokio::try_join!(send, receive) })
-            .unwrap();
+            let send = async {
+                writer.write_all(&data).await?;
+                writer.close();
+                Ok::<_, DriveError>(())
+            };
+            let receive = async {
+                let mut received = Vec::new();
 
-        assert_eq!(received, data);
+                while let Some(chunk) = reader.read_chunk().await? {
+                    received.extend_from_slice(&chunk);
+                }
 
-        // The request and its spare take all 8 buffers the last progress turn posted.
-        let len: i32 = sandbox
-            .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 24 * 1024])])
-            .unwrap();
-        assert_eq!(len, 24 * 1024);
+                Ok::<_, DriveError>(received)
+            };
 
-        let released: i32 = sandbox.call("ReleaseGuestByteChunks", ()).unwrap();
-        assert_eq!(released, 8 * 1024);
-    });
+            let ((), received) = sandbox
+                .block_on(async { tokio::try_join!(send, receive) })
+                .unwrap();
+
+            assert_eq!(received, data);
+
+            // The request and its spare take all 8 buffers the last progress turn posted.
+            let len: i32 = sandbox
+                .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 24 * 1024])])
+                .unwrap();
+            assert_eq!(len, 24 * 1024);
+
+            let released: i32 = sandbox.call("ReleaseGuestByteChunks", ()).unwrap();
+            assert_eq!(released, 8 * 1024);
+        },
+    );
 }
 
 /// A full H2G queue leaves stream records pending, and each later call sends one more message.
@@ -1185,7 +1188,9 @@ fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
 /// A WIT guest sandbox with the bindings of `streams.wit` and the host functions of `host`.
 fn wit_sandbox_with(host: WitHost) -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
     let guest = GuestBinary::FilePath(wit_guest_as_pathbuf());
-    let uninit = UninitializedSandbox::new(guest, None).unwrap();
+    let mut cfg: hyperlight_host::sandbox::SandboxConfiguration = Default::default();
+    cfg.set_scratch_size(0xc8000);
+    let uninit = UninitializedSandbox::new(guest, Some(cfg)).unwrap();
 
     Streams::instantiate(uninit, host).unwrap()
 }
@@ -1454,4 +1459,15 @@ fn wit_guest_function_returns_a_trailers_future_written_after_it_crosses() {
         poll_once(output.into_future()),
         Poll::Ready(Ok(Ok(Some(WitToken(7)))))
     );
+}
+
+#[test]
+fn async_primitive() {
+    let mut sb = wit_sandbox();
+    sb.block_on(|sh| async {
+        let ret = GuestStreams::async_primitive(sh, 5).await.unwrap();
+        assert_eq!(ret, 5);
+        hyperlight_host::Result::Ok(())
+    })
+    .unwrap()
 }

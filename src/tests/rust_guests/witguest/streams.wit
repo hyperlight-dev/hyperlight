@@ -81,4 +81,6 @@ interface guest-streams {
     send-token: func(value: u32);
     /// Returns `f`. Its payload has the shape of wasi:http trailers.
     forward-trailers: func(f: future<result<option<token>, error-code>>) -> future<result<option<token>, error-code>>;
+
+    async-primitive: async func(x: u32) -> u32;
 }

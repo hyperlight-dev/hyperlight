@@ -376,14 +376,18 @@ mod wit_test {
                 .unwrap(),
             "before snapshot"
         );
-        let snapshot = source.sb.snapshot().unwrap();
+        let snapshot = source.sb.with_sync(|sb| sb.snapshot().unwrap());
 
         let mut rust_target = sb_from_guest(simple_guest_as_pathbuf());
         assert_eq!(
-            rust_target.sb.call::<i32>("AddToStatic", 17i32).unwrap(),
+            rust_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("AddToStatic", 17i32).unwrap()),
             17
         );
-        rust_target.sb.restore(snapshot.clone()).unwrap();
+        rust_target
+            .sb
+            .with_sync(|sb| sb.restore(snapshot.clone()).unwrap());
         assert_eq!(
             rust_target
                 .roundtrip()
@@ -392,7 +396,7 @@ mod wit_test {
             "restored over Rust"
         );
         assert!(matches!(
-            rust_target.sb.call::<i32>("GetStatic", ()),
+            rust_target.sb.with_sync(|sb| sb.call::<i32>("GetStatic", ())),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -401,10 +405,12 @@ mod wit_test {
 
         let mut c_target = sb_from_guest(c_simple_guest_as_pathbuf());
         assert_eq!(
-            c_target.sb.call::<i32>("StackAllocate", 256i32).unwrap(),
+            c_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 256i32).unwrap()),
             256
         );
-        c_target.sb.restore(snapshot).unwrap();
+        c_target.sb.with_sync(|sb| sb.restore(snapshot).unwrap());
         assert_eq!(
             c_target
                 .roundtrip()
@@ -413,7 +419,7 @@ mod wit_test {
             "restored over C"
         );
         assert!(matches!(
-            c_target.sb.call::<i32>("StackAllocate", 512i32),
+            c_target.sb.with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32)),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -439,8 +445,15 @@ mod wit_test {
                 .unwrap(),
             "WIT before Rust"
         );
-        rust_target.sb.restore(rust_snapshot).unwrap();
-        assert_eq!(rust_target.sb.call::<i32>("GetStatic", ()).unwrap(), 42);
+        rust_target
+            .sb
+            .with_sync(|sb| sb.restore(rust_snapshot).unwrap());
+        assert_eq!(
+            rust_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("GetStatic", ()).unwrap()),
+            42
+        );
 
         let mut c_source =
             UninitializedSandbox::new(GuestBinary::FilePath(c_simple_guest_as_pathbuf()), None)
@@ -458,9 +471,11 @@ mod wit_test {
                 .unwrap(),
             "WIT before C"
         );
-        c_target.sb.restore(c_snapshot).unwrap();
+        c_target.sb.with_sync(|sb| sb.restore(c_snapshot).unwrap());
         assert_eq!(
-            c_target.sb.call::<i32>("StackAllocate", 512i32).unwrap(),
+            c_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32).unwrap()),
             512
         );
     }
@@ -483,22 +498,32 @@ mod wit_test {
                 .unwrap(),
             "WIT source"
         );
-        let wit_snapshot = wit_source.sb.snapshot().unwrap();
+        let wit_snapshot = wit_source.sb.with_sync(|sb| sb.snapshot().unwrap());
 
         let mut target = sb_from_guest(c_simple_guest_as_pathbuf());
-        assert_eq!(target.sb.call::<i32>("StackAllocate", 256i32).unwrap(), 256);
+        assert_eq!(
+            target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 256i32).unwrap()),
+            256
+        );
 
-        target.sb.restore(rust_snapshot).unwrap();
-        assert_eq!(target.sb.call::<i32>("GetStatic", ()).unwrap(), 42);
+        target.sb.with_sync(|sb| sb.restore(rust_snapshot).unwrap());
+        assert_eq!(
+            target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("GetStatic", ()).unwrap()),
+            42
+        );
         assert!(matches!(
-            target.sb.call::<i32>("StackAllocate", 512i32),
+            target.sb.with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32)),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
             )) if name == "StackAllocate"
         ));
 
-        target.sb.restore(wit_snapshot).unwrap();
+        target.sb.with_sync(|sb| sb.restore(wit_snapshot).unwrap());
         assert_eq!(
             target
                 .roundtrip()
@@ -507,7 +532,7 @@ mod wit_test {
             "WIT restored"
         );
         assert!(matches!(
-            target.sb.call::<i32>("GetStatic", ()),
+            target.sb.with_sync(|sb| sb.call::<i32>("GetStatic", ())),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
