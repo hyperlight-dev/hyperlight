@@ -40,10 +40,12 @@ fn string_literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
             TokenTree::Group(g) => string_literals(g.stream(), out),
             TokenTree::Literal(l) => {
                 let l = l.to_string();
+
+                // "streams" comes from a generated `#[cfg(feature = "streams")]`.
                 if let Some(s) = l.strip_prefix('"').and_then(|l| l.strip_suffix('"'))
                     && !s.is_empty()
                     && !s.contains(' ')
-                    && s != "streams" // #[cfg(feature = "streams")]
+                    && s != "streams"
                 {
                     out.insert(s.to_string());
                 }
@@ -179,9 +181,14 @@ fn rejects_futures() {
 }
 
 #[test]
-#[should_panic(expected = "async")]
 fn rejects_async_functions() {
-    let _ = generate_str("package a:b; world w { export f: async func(); }");
+    let error = generate_str("package a:b; world w { export f: async func(); }")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("async functions are not supported"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -1092,31 +1092,6 @@ impl Sandbox {
         })
     }
 
-    /* todo: but we don't have field projection for synchandle in the way that we rather need :-(
-    pub async fn call_async<Output: SupportedReturnType>(
-        slf: hyperlight_common::access::SyncHandle<Self>,
-        func_name: &str,
-        args: impl ParameterTuple,
-    ) -> Result<Output> {
-        let ReturnValue::StreamReader(fut_stream) = self.call(func_name, args)? else {
-            return Err(anyhow::anyhow!("async function did not return stream reader"));
-        };
-        let fut = hyperlight_common::future::FutureReader::from_stream_with(
-            fut_stream,
-            |bytes| {
-                let ext = hyperlight_common::transport::ExternalValues:new();
-                let mut mux = hyperlight_common::streams::mux::Mux::new(
-                    hyperlight_common::streams::mux::side::Host,
-                    window: NonZeroU32::from(1),
-                );
-                let fcr = FunctionCallResult::decode(&bytes, &ext, &mut mux)?;
-                let ret = fcr.into_inner()?;
-                Ok(Output::from_value(ret)?)
-            };
-        );
-        fut.await
-    }*/
-
     /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
     ///
     /// The drive enters the guest when host stream records are pending or the guest reports
@@ -1149,26 +1124,26 @@ impl Sandbox {
         self.drive(move |_| work)?
     }
 
-    /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
+    /// Like [`block_on`](Self::block_on), but `work` gets a [`SyncHandle`] that lends this
+    /// sandbox while `work` is polled.
     ///
-    /// The drive enters the guest when host stream records are pending or the guest reports
-    /// ready tasks. Otherwise it parks the thread until `work` or a stream wakes it. It returns
-    /// once `work` completes, so other pending stream work waits for a later drive or call.
-    ///
-    /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
-    /// streams and buffers, and need not be `Send`.
+    /// `work` can call guest functions through the handle between awaits, for example to get a
+    /// stream from the guest and then read it.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// # use hyperlight_host::Sandbox;
     /// # use hyperlight_host::stream::StreamReader;
-    /// # fn example(sandbox: &mut Sandbox, mut reader: StreamReader<u8>) -> anyhow::Result<()> {
-    /// let mut buffer = [0; 4096];
-    /// let len = sandbox.block_on(async {
-    ///     Ok::<_, anyhow::Error>(reader.read(&mut buffer).await?)
+    /// # fn example(sandbox: &mut Sandbox) -> anyhow::Result<()> {
+    /// let pattern = sandbox.block_on_with_self_access(|handle| async move {
+    ///     let mut reader: StreamReader<u8> =
+    ///         handle.get(|sandbox| sandbox.call("StreamPattern", 4096_u32))?;
+    ///     let mut buffer = vec![0; 4096];
+    ///     reader.read_exact(&mut buffer).await?;
+    ///     Ok::<_, anyhow::Error>(buffer)
     /// })?;
-    /// # let _ = len;
+    /// # let _ = pattern;
     /// # Ok(())
     /// # }
     /// ```
