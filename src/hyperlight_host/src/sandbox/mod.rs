@@ -37,8 +37,8 @@ mod callable;
 #[cfg(feature = "trace_guest")]
 pub(crate) mod trace;
 
-/// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
-pub use callable::Callable;
+/// Traits used by the macros to paper over the differences between hyperlight and hyperlight-wasm
+pub use callable::{BlockOn, Callable};
 /// Memory reset settings for a sandbox.
 pub use config::MemoryResetStrategy;
 /// Settings for one guest transport queue.
