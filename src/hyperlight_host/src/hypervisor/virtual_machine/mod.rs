@@ -9,6 +9,8 @@ use tracing::{Span, instrument};
 use crate::MemoryResetStrategy;
 #[cfg(gdb)]
 use crate::hypervisor::gdb::DebugError;
+#[cfg(all(gdb, target_arch = "aarch64"))]
+use crate::hypervisor::gdb::VcpuStopReason;
 use crate::hypervisor::regs::{
     CommonDebugRegs, CommonFpu, CommonRegisters, CommonSpecialRegisters,
 };
@@ -38,6 +40,9 @@ pub(crate) mod whp;
 /// Shared x86-64 helpers for hardware interrupt support (MSHV and WHP)
 #[cfg(feature = "hw-interrupts")]
 pub(crate) mod x86_64;
+
+#[cfg(all(gdb, target_arch = "aarch64", any(kvm, mshv3)))]
+pub(crate) mod aarch64;
 
 static AVAILABLE_HYPERVISOR: OnceLock<Option<HypervisorType>> = OnceLock::new();
 
@@ -192,6 +197,8 @@ pub(crate) enum VmExit {
         dr6: u64,
         #[cfg(target_arch = "x86_64")]
         exception: u32,
+        #[cfg(target_arch = "aarch64")]
+        reason: VcpuStopReason,
     },
     /// The vCPU has halted
     Halt(),
@@ -207,7 +214,10 @@ pub(crate) enum VmExit {
     Unknown(String),
     /// The operation should be retried, for example this can happen on Linux where a call to run the CPU can return EAGAIN
     #[cfg_attr(
-        any(target_os = "windows", feature = "hw-interrupts"),
+        all(
+            any(target_os = "windows", feature = "hw-interrupts"),
+            not(all(gdb, target_arch = "aarch64"))
+        ),
         expect(
             dead_code,
             reason = "Retry() is never constructed on Windows or with hw-interrupts (EAGAIN causes continue instead)"
@@ -245,6 +255,9 @@ pub enum CreateVmError {
     HypervisorNotAvailable(HypervisorError),
     #[error("Initialize VM failed: {0}")]
     InitializeVm(HypervisorError),
+    #[cfg(all(gdb, target_arch = "aarch64"))]
+    #[error("Failed to initialize ARM64 debug support: {0}")]
+    InitializeDebug(String),
     #[cfg(all(kvm, target_arch = "x86_64"))]
     #[error("KVM MSR filtering requires KVM_CAP_X86_MSR_FILTER")]
     MsrFilterNotSupported,
