@@ -4,15 +4,23 @@
 //! Each guest turn runs the calls of one H2G batch in order, then polls ready tasks.
 //! Tasks can complete calls from earlier turns in any order.
 
+#[cfg(feature = "streams")]
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+#[cfg(feature = "streams")]
+use bytes::{BufMut, BytesMut};
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueTypes, Values,
 };
+#[cfg(feature = "streams")]
+use hyperlight_common::flatbuffer_wrappers::function_types::{Value, smallvec};
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 #[cfg(feature = "async-calls")]
 use hyperlight_common::func::{ResultType, ValueTuple};
+#[cfg(feature = "streams")]
+use hyperlight_common::transport::ExternalValues;
 #[cfg(feature = "async-calls")]
 use hyperlight_guest::error::HyperlightGuestError;
 use hyperlight_guest::error::Result;
@@ -20,6 +28,8 @@ use hyperlight_guest::transport::DispatchAction;
 use hyperlight_guest::{bail, task, transport};
 use tracing::instrument;
 
+#[cfg(feature = "streams")]
+use super::definition::FutureGuestFunc;
 use super::definition::GuestHandler;
 use crate::REGISTERED_GUEST_FUNCTIONS;
 
@@ -94,6 +104,11 @@ fn dispatch_call(dispatch: DispatchAction) -> Option<(u32, FunctionCallResult)> 
             let result = call_result(function(call));
             return Some((cid, result));
         }
+        #[cfg(feature = "streams")]
+        Ok(GuestHandler::Future(function)) => {
+            let result = call_result(Ok(future_result(function, call)));
+            return Some((cid, result));
+        }
         #[cfg(feature = "async-calls")]
         Ok(GuestHandler::Async(start)) if may_defer => start(cid, call).err()?,
         #[cfg(feature = "async-calls")]
@@ -105,6 +120,29 @@ fn dispatch_call(dispatch: DispatchAction) -> Option<(u32, FunctionCallResult)> 
     };
 
     Some((cid, call_result(Err(error))))
+}
+
+/// Start the future and return the stream that carries its encoded result.
+#[cfg(feature = "streams")]
+fn future_result(function: FutureGuestFunc, call: FunctionCall) -> Values {
+    let future = hyperlight_guest::future::produce(Box::into_pin(function(call)));
+
+    let stream = future.into_stream_with(|values| {
+        let mut ext = ExternalValues::new();
+        let mut fcr_bytes = Vec::new();
+        let fcr = FunctionCallResult::new(Ok(values));
+
+        fcr.encode(&mut fcr_bytes, &mut ext, &[])
+            .expect("Failed to encode an async function result");
+
+        let mut bytes = BytesMut::new();
+        bytes.put_u64_ne(ext.total_len() as u64);
+        ext.chunks().for_each(|chunk| bytes.put_slice(chunk));
+        bytes.put_slice(&fcr_bytes);
+        bytes.into()
+    });
+
+    smallvec![Value::StreamReader(stream)]
 }
 
 /// Check registered signatures and leave unknown names to the guest's fallback.

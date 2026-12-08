@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+#[cfg(feature = "streams")]
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,12 +21,18 @@ pub type GuestFunc = fn(FunctionCall) -> Result<Values>;
 #[cfg(feature = "async-calls")]
 pub type AsyncGuestFunc = fn(u32, FunctionCall) -> Result<()>;
 
+/// A guest function that answers with a future, sent to the host as a stream.
+#[cfg(feature = "streams")]
+pub type FutureGuestFunc = fn(FunctionCall) -> Box<dyn Future<Output = Result<Values>>>;
+
 /// Functions share one namespace, including when a registration replaces an earlier one.
 #[derive(Clone, Copy)]
 pub(crate) enum GuestHandler {
     Sync(GuestFunc),
     #[cfg(feature = "async-calls")]
     Async(AsyncGuestFunc),
+    #[cfg(feature = "streams")]
+    Future(FutureGuestFunc),
 }
 
 /// The definition of a function exposed from the guest to the host.
