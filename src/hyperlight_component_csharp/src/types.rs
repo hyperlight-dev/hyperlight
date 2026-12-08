@@ -129,7 +129,7 @@ fn visit_value<'b>(s: &mut S<'_, 'b>, v: &Value<'b>) -> Result<(), Error> {
         Value::Record(_) | Value::Variant(_) | Value::Enum(_) | Value::Flags(_) => Err(error(
             "anonymous records, variants, enums and flags are not supported",
         )),
-        Value::Stream => Err(error("streams are not supported")),
+        Value::Stream(_) => Err(error("streams are not supported")),
         Value::Future(_) => Err(error("futures are not supported")),
         Value::Var(..) => Err(error("unresolved type variable")),
     }
