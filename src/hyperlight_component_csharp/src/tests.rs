@@ -40,12 +40,9 @@ fn string_literals(tokens: TokenStream, out: &mut BTreeSet<String>) {
             TokenTree::Group(g) => string_literals(g.stream(), out),
             TokenTree::Literal(l) => {
                 let l = l.to_string();
-
-                // "streams" comes from a generated `#[cfg(feature = "streams")]`.
                 if let Some(s) = l.strip_prefix('"').and_then(|l| l.strip_suffix('"'))
                     && !s.is_empty()
                     && !s.contains(' ')
-                    && s != "streams"
                 {
                     out.insert(s.to_string());
                 }

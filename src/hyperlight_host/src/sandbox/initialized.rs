@@ -25,6 +25,8 @@ use hyperlight_common::transport::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
+#[cfg(async_driver)]
+use super::BlockOn;
 use super::Callable;
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
@@ -1812,8 +1814,10 @@ impl Callable for Sandbox {
         self.check_ready()?;
         self.call(func_name, args)
     }
+}
 
-    #[cfg(async_driver)]
+#[cfg(async_driver)]
+impl BlockOn for Sandbox {
     fn block_on<T, E, F>(
         &mut self,
         work: impl FnOnce(SyncHandle<Self>) -> F,
