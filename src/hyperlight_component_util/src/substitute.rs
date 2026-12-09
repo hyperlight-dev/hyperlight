@@ -475,6 +475,43 @@ impl<'c, 'p, 'a> Innerize<'c, 'p, 'a> {
     }
 }
 
+/// An outer shift substitution moves a type from an ancestor context
+/// into a context `by` levels inside it. Free variables count outer
+/// contexts from the context that holds the type, so their outer
+/// indices grow by `by`.
+pub struct OuterShift {
+    /// How many contexts inward the type moves
+    by: u32,
+}
+impl<'a> Shiftable<'a> for OuterShift {
+    type Inner = Self;
+    fn shifted<'b>(&'b self) -> Shifted<'b, Self::Inner> {
+        Shifted::new(self)
+    }
+}
+impl<'a> Substitution<'a> for OuterShift {
+    type Error = Void;
+    fn subst_bvar(&self, _i: u32) -> Result<Option<Defined<'a>>, Self::Error> {
+        Ok(None)
+    }
+    fn subst_evar(&self, o: u32, i: u32) -> Result<Option<Defined<'a>>, Self::Error> {
+        Ok(Some(Defined::Handleable(Handleable::Var(Tyvar::Free(
+            FreeTyvar::E(o + self.by, i),
+        )))))
+    }
+    fn subst_uvar(&self, o: u32, i: u32) -> Result<Option<Defined<'a>>, Self::Error> {
+        Ok(Some(Defined::Handleable(Handleable::Var(Tyvar::Free(
+            FreeTyvar::U(o + self.by, i),
+        )))))
+    }
+}
+impl OuterShift {
+    /// Creates a substitution that moves a type `by` contexts inward.
+    pub fn new(by: u32) -> Self {
+        OuterShift { by }
+    }
+}
+
 /// The empty (void) type
 pub enum Void {}
 

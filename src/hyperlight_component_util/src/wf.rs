@@ -226,7 +226,7 @@ impl<'p, 'a> Ctx<'p, 'a> {
             }
             Value::Var(tv, vt) => tv
                 .as_ref()
-                .map(|tv| self.wf_type_bound(p.dtp, self.var_bound(tv)))
+                .map(|tv| self.wf_type_bound(p.dtp, &self.var_bound(tv)))
                 .unwrap_or(Ok(()))
                 .and(self.wf_value(p.not_anon_export(), vt)),
         }
@@ -283,7 +283,7 @@ impl<'p, 'a> Ctx<'p, 'a> {
         ht: &'r Handleable,
     ) -> Result<(), Error<'a>> {
         match ht {
-            Handleable::Var(tv) => self.wf_type_bound(p, self.var_bound(tv)),
+            Handleable::Var(tv) => self.wf_type_bound(p, &self.var_bound(tv)),
             Handleable::Resource(rid) => {
                 if p.is_export {
                     Err(Error::BareResourceExport)

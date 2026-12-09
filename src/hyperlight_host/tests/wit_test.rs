@@ -1145,6 +1145,34 @@ mod inline_bindgen_test {
     }
 }
 
+mod alias_used_across_interfaces {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:alias-use;
+
+            interface t {
+                record p {
+                    x: u32,
+                }
+
+                type q = p;
+            }
+
+            interface h {
+                use t.{q};
+
+                f: func(x: q) -> q;
+            }
+
+            world w {
+                import h;
+                export h;
+            }
+        "#,
+        world: "w",
+    });
+}
+
 mod deeply_nested {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"
