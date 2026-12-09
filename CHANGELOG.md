@@ -125,6 +125,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 * `Sandbox::restore` no longer poisons the sandbox for a snapshot with incompatible MSRs or APIC base.
 * `Sandbox::call` poisons the sandbox when it fails before the guest starts. The sandbox used to stay ready, and the leftover request broke the next call.
+* `host_bindgen!` and `guest_bindgen!` no longer panic when an interface uses a type alias from another interface, as `wasi:http` 0.3 does with `duration`.
 
 ## [v0.20.0] - 2026-12-09
 

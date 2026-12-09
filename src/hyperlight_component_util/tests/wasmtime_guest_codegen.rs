@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hyperlight_component_util::etypes::{
     Defined, ExternDesc, Handleable, ImportExport, IntWidth, TypeBound, Tyvar, Value,
 };
-use hyperlight_component_util::{emit, guest, rtypes, util};
+use hyperlight_component_util::{emit, guest, host, rtypes, util};
 
 static TEMP_WASM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -159,6 +159,56 @@ fn read_wit_type_accepts_inline_wit() {
     );
 
     assert_eq!(kebab_name, "test:inline-bindgen/inline-world");
+}
+
+#[test]
+fn codegen_resolves_alias_chains_across_interfaces() {
+    let source = r#"
+        package test:alias-chain;
+
+        interface types {
+            type duration = u64;
+        }
+
+        interface clock {
+            use types.{duration};
+
+            now: func() -> duration;
+        }
+
+        interface api {
+            use clock.{duration};
+
+            wait: func(how-long: duration) -> duration;
+        }
+
+        world alias-chain {
+            import api;
+            export api;
+        }
+    "#;
+
+    util::read_wit_type(
+        util::WitSource::Inline(source.to_string()),
+        Some("alias-chain".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                host::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+
+    util::read_wit_type(
+        util::WitSource::Inline(source.to_string()),
+        Some("alias-chain".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, false, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                guest::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
 }
 
 #[test]
