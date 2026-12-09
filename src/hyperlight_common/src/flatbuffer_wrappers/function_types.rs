@@ -31,7 +31,7 @@ impl FunctionCallResult {
     /// Encode control data and supply borrowed byte values to `external_values`.
     ///
     /// `transfers` describes the result's readers in their wire order.
-    pub fn encode<'a, 'b, S>(
+    pub(crate) fn encode<'a, 'b, S>(
         &'a self,
         buffer: &'b mut Vec<u8>,
         external_values: &mut S,

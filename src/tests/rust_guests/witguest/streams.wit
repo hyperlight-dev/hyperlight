@@ -82,5 +82,12 @@ interface guest-streams {
     /// Returns `f`. Its payload has the shape of wasi:http trailers.
     forward-trailers: func(f: future<result<option<token>, error-code>>) -> future<result<option<token>, error-code>>;
 
+    /// Returns `x`.
     async-primitive: async func(x: u32) -> u32;
+    /// Returns without a value.
+    async-unit: async func();
+    /// Returns the number of bytes in `s`, which it reads to the end.
+    async-count: async func(s: stream<u8>) -> u32;
+    /// Returns `t`.
+    async-token: async func(t: token) -> token;
 }

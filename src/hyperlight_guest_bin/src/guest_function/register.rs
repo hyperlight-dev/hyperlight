@@ -6,8 +6,6 @@ use alloc::string::String;
 
 use hyperlight_common::func::ValueTuple;
 
-#[cfg(feature = "streams")]
-use super::definition::FutureGuestFunc;
 #[cfg(feature = "async-calls")]
 use super::definition::IntoAsyncGuestFunction;
 use super::definition::{
@@ -85,18 +83,6 @@ pub fn register_function(definition: GuestFunctionDefinition<GuestFunc>) {
         definition.parameter_types,
         definition.return_types,
         GuestHandler::Sync(definition.function_pointer),
-    ));
-}
-
-/// Register a guest function that answers with a future. A call returns at once, and the future
-/// runs as a guest task.
-#[cfg(feature = "streams")]
-pub fn register_function_async(definition: GuestFunctionDefinition<FutureGuestFunc>) {
-    register(GuestFunctionDefinition::new(
-        definition.function_name,
-        definition.parameter_types,
-        definition.return_types,
-        GuestHandler::Future(definition.function_pointer),
     ));
 }
 

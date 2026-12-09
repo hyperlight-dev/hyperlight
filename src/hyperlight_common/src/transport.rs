@@ -326,7 +326,7 @@ impl<'a> ExternalValues<'a> {
     }
 
     /// Iterate over transport chunks in wire order.
-    pub fn chunks(&self) -> impl Iterator<Item = &[u8]> + '_ {
+    fn chunks(&self) -> impl Iterator<Item = &[u8]> + '_ {
         self.chunks.iter().copied()
     }
 
