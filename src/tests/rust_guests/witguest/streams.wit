@@ -57,8 +57,8 @@ interface guest-streams {
     produce: func(data: list<u8>) -> stream<u8>;
     /// Returns `f`.
     forward-future: func(f: future<string>) -> future<string>;
-    /// Returns `f`. A one-element tuple is its element, so both futures carry a `u32`.
-    forward-count: func(f: future<u32>) -> future<tuple<u32>>;
+    /// Returns `f`.
+    forward-count: func(f: future<tuple<u32>>) -> future<tuple<u32>>;
     /// Returns a future without a value.
     ready: func() -> future;
     /// Returns a future of `outcome`.

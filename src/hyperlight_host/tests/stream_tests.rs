@@ -1316,16 +1316,15 @@ fn wit_guest_function_returns_its_future_parameter() {
     );
 }
 
-/// `future<u32>` and `future<tuple<u32>>` both carry a `u32`.
 #[test]
 fn wit_guest_function_returns_a_future_of_a_one_element_tuple() {
     let mut sandbox = wit_sandbox();
     let (input, writer) = future::new();
-    writer.write(7).unwrap();
+    writer.write((7,)).unwrap();
 
     let output = sandbox.guest_streams().forward_count(input).unwrap();
 
-    assert_eq!(poll_once(output.into_future()), Poll::Ready(Ok(7)));
+    assert_eq!(poll_once(output.into_future()), Poll::Ready(Ok((7,))));
 }
 
 #[test]

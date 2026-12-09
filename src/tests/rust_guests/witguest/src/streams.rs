@@ -80,7 +80,7 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
         f
     }
 
-    fn forward_count(&mut self, f: FutureReader<u32>) -> FutureReader<u32> {
+    fn forward_count(&mut self, f: FutureReader<(u32,)>) -> FutureReader<(u32,)> {
         f
     }
 
