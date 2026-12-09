@@ -1250,6 +1250,83 @@ mod params_named_like_generated_locals {
     });
 }
 
+mod world_level_types {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:world-types;
+
+            world w {
+                record r {
+                    x: u32,
+                }
+
+                variant v {
+                    a(r),
+                    b,
+                }
+
+                enum e {
+                    a,
+                    b,
+                }
+
+                flags f {
+                    a,
+                    b,
+                }
+
+                type t = list<v>;
+
+                import g: func(x: r, y: v, z: e, fl: f, xs: t) -> r;
+                export h: func(x: r, y: v, z: e, fl: f, xs: t) -> r;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_use {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:world-use;
+
+            interface types {
+                record r {
+                    x: u32,
+                }
+            }
+
+            world w {
+                use types.{r};
+
+                import f: func(x: r) -> r;
+                export g: func(x: r) -> r;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_resources {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:world-resources;
+
+            world w {
+                resource res {
+                    constructor();
+                    get: func() -> u32;
+                }
+
+                import make: func() -> res;
+                export take: func(x: res) -> u32;
+                export give: func() -> res;
+            }
+        "#,
+        world: "w",
+    });
+}
+
 mod deeply_nested {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"

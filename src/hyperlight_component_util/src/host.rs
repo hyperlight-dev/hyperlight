@@ -423,6 +423,8 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
     let import_id = format_ident!("imports");
 
     let rtsid = format_ident!("{}Resources", r#trait);
+    // rtypes emits world-level types into this helper module.
+    s.cur_helper_mod = Some(kebab_to_namespace(wn.name));
     s.import_param_var = Some(format_ident!("I"));
     s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
     s.colliding_import_names = find_colliding_import_names(&ct.imports);

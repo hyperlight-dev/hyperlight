@@ -376,6 +376,8 @@ fn emit_component<'a, 'b, 'c>(
     let r#trait = kebab_to_type(wn.name);
     let import_trait = kebab_to_imports_name(wn.name);
     let export_trait = kebab_to_exports_name(wn.name);
+    // rtypes emits world-level types into this helper module.
+    s.cur_helper_mod = Some(kebab_to_namespace(wn.name));
     s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
     // We don't set s.self_param_var or s.import_param_var at all
     // here, because they are currently obviated by the (s.is_guest &&
