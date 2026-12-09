@@ -101,10 +101,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             match fnname {
                 FnName::Plain(_) => decl,
                 FnName::Associated(r, _) => {
-                    // if a resource type could depend on another
-                    // tyvar, there might be some complexities
-                    // here, but that is not the case at the
-                    // moment.
+                    // The resource's type export sets the impl's trait arguments.
                     let path = s.resource_trait_path(r);
                     s.root_mod
                         .r#impl(path, format_ident!("Host"))
@@ -123,8 +120,10 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 };
                 let rtid = format_ident!("HostResource{}", noff);
                 let path = s.resource_trait_path(kebab_to_type(ed.kebab_name));
+                let tvs = s.resolve_trait_immut(true, &path).tv_idxs();
+                let tvis = rtypes::emit_tvis(s, rtypes::EmitPositivity::Opposite, tvs);
                 let r#impl = s.root_mod.r#impl(path, format_ident!("Host"));
-                r#impl.0 = quote! { <::hyperlight_common::component::Negative> };
+                r#impl.0 = tvis;
                 r#impl.1.extend(quote! {
                     type T = #rtid;
                 });

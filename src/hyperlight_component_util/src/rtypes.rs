@@ -37,7 +37,7 @@ impl EmitPositivity {
 /// When referring to an instance or resource trait, emit a token
 /// stream that instantiates any types it is parametrized by with our
 /// own best understanding of how to name the relevant type variables
-fn emit_tvis(s: &mut State, ep: EmitPositivity, tvs: Vec<u32>) -> TokenStream {
+pub(crate) fn emit_tvis(s: &mut State, ep: EmitPositivity, tvs: Vec<u32>) -> TokenStream {
     let tvs = tvs
         .iter()
         .map(|tv| emit_var_ref_noff(s, *tv, false))
