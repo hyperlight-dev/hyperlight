@@ -51,6 +51,7 @@ pub fn emit_hl_unmarshal_toplevel_value(
         Value::Record(rfs) => {
             let cursor = format_ident!("{}_cursor", id);
             let inid = format_ident!("{}_field", id);
+            let used = format_ident!("{}_used", id);
             let (decls, uses) = rfs
                 .iter()
                 .map(|rf| {
@@ -60,8 +61,8 @@ pub fn emit_hl_unmarshal_toplevel_value(
                     (
                         quote! {
                             let #inid = &#id[#cursor..];
-                            let (#field_name_var, b) = { #vtun };
-                            #cursor += b;
+                            let (#field_name_var, #used) = { #vtun };
+                            #cursor += #used;
                         },
                         quote! {
                             #field_name: #field_name_var,
@@ -112,6 +113,8 @@ pub fn emit_hl_unmarshal_toplevel_value(
         }
         Value::Variant(vcs) => {
             let inid = format_ident!("{}_body", id);
+            let tag = format_ident!("{}_tag", id);
+            let used = format_ident!("{}_used", id);
             let vcs = vcs.iter().enumerate().map(|(i, vc)| {
                 let case_name = kebab_to_cons(vc.name.name);
                 let i = i as u32;
@@ -121,8 +124,8 @@ pub fn emit_hl_unmarshal_toplevel_value(
                         let vtun = emit_hl_unmarshal_value(s, inid.clone(), ty);
                         quote! {
                             #i => {
-                                let (#case_name_var, b) = { #vtun };
-                                (#tname::#case_name(#case_name_var), b + 4)
+                                let (#case_name_var, #used) = { #vtun };
+                                (#tname::#case_name(#case_name_var), #used + 4)
                             }
                         }
                     }
@@ -132,23 +135,24 @@ pub fn emit_hl_unmarshal_toplevel_value(
                 }
             });
             quote! {
-                let n = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                let #tag = u32::from_le_bytes(#id[0..4].try_into().unwrap());
                 let #inid = &#id[4..];
-                match n {
+                match #tag {
                     #(#vcs,)*
                     _ => panic!("invalid value for variant"),
                 }
             }
         }
         Value::Enum(ns) => {
+            let tag = format_ident!("{}_tag", id);
             let vcs = ns.iter().enumerate().map(|(i, n)| {
                 let case_name = kebab_to_cons(n.name);
                 let i = i as u32;
                 quote! { #i => ( #tname::#case_name, 4) }
             });
             quote! {
-                let n = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                match n {
+                let #tag = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                match #tag {
                     #(#vcs,)*
                     _ => panic!("invalid value for enum"),
                 }
@@ -204,42 +208,53 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             (char::from_u32(u32::from_le_bytes(
                 #id[0..4].try_into().unwrap())).expect("invalid char"), 4)
         },
-        Value::String => quote! {
-            let n = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;
-            let s = ::alloc::string::ToString::to_string(::core::str::from_utf8(&#id[4..4 + n]).unwrap()); // todo: better error handling
-            (s, n + 4)
-        },
+        Value::String => {
+            let len = format_ident!("{}_len", id);
+            let string = format_ident!("{}_string", id);
+            quote! {
+                let #len = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;
+                let #string = ::alloc::string::ToString::to_string(::core::str::from_utf8(&#id[4..4 + #len]).unwrap()); // todo: better error handling
+                (#string, #len + 4)
+            }
+        }
         Value::List(vt) => {
             let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
+            let len = format_ident!("{}_len", id);
+            let cursor = format_ident!("{}_cursor", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             quote! {
-                let n = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;
+                let #len = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;
                 let mut #retid = alloc::vec::Vec::new();
-                let mut cursor = 4;
-                for i in 0..n {
-                    let #inid = &#id[cursor..];
-                    let (x, b) = { #vtun };
-                    cursor += b;
-                    #retid.push(x);
+                let mut #cursor = 4;
+                for _ in 0..#len {
+                    let #inid = &#id[#cursor..];
+                    let (#value, #used) = { #vtun };
+                    #cursor += #used;
+                    #retid.push(#value);
                 }
-                (#retid, cursor)
+                (#retid, #cursor)
             }
         }
         Value::FixList(vt, n) => {
             let inid = format_ident!("{}_elem", id);
+            let cursor = format_ident!("{}_cursor", id);
             let arr = format_ident!("{}_array", id);
             let slot = format_ident!("{}_slot", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             let element = quote! {
-                let #inid = &#id[cursor..];
-                let (x, b) = { #vtun };
-                cursor += b;
-                x
+                let #inid = &#id[#cursor..];
+                let (#value, #used) = { #vtun };
+                #cursor += #used;
+                #value
             };
             let array = if s.is_guest {
                 quote! {
-                    let #arr = ::core::array::from_fn(|_i| { #element });
+                    let #arr = ::core::array::from_fn(|_| { #element });
                 }
             } else {
                 let n = *n as usize;
@@ -252,15 +267,16 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 }
             };
             quote! {
-                let mut cursor = 0;
+                let mut #cursor = 0;
                 #array
-                (#arr, cursor)
+                (#arr, #cursor)
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),
         Value::Tuple(vts) => {
             let inid = format_ident!("{}_elem", id);
             let len = format_ident!("{}_len", id);
+            let used = format_ident!("{}_used", id);
             let (ns, vtuns) = vts
                 .iter()
                 .enumerate()
@@ -270,9 +286,9 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                     (
                         retid.clone(),
                         quote! {
-                            let (#retid, b) = { #vtun };
-                            #len += b;
-                            let #inid = &#inid[b..];
+                            let (#retid, #used) = { #vtun };
+                            #len += #used;
+                            let #inid = &#inid[#used..];
                         },
                     )
                 })
@@ -289,13 +305,16 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         Value::Enum(_) => panic!("enum not at top level of valtype"),
         Value::Option(vt) => {
             let inid = format_ident!("{}_body", id);
+            let tag = format_ident!("{}_tag", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             quote! {
-                let n = u8::from_le_bytes(#id[0..1].try_into().unwrap());
-                if n != 0 {
+                let #tag = u8::from_le_bytes(#id[0..1].try_into().unwrap());
+                if #tag != 0 {
                     let #inid = &#id[1..];
-                    let (x, b) = { #vtun };
-                    (::core::option::Option::Some(x), b + 1)
+                    let (#value, #used) = { #vtun };
+                    (::core::option::Option::Some(#value), #used + 1)
                 } else {
                     (::core::option::Option::None, 1)
                 }
@@ -303,6 +322,9 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         }
         Value::Result(vt1, vt2) => {
             let inid = format_ident!("{}_body", id);
+            let tag = format_ident!("{}_tag", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
             let vtun1 = if let Some(ref vt1) = **vt1 {
                 emit_hl_unmarshal_value(s, inid.clone(), vt1)
             } else {
@@ -314,54 +336,57 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 quote! { ((), 0) }
             };
             quote! {
-                let i = u8::from_le_bytes(#id[0..1].try_into().unwrap());
+                let #tag = u8::from_le_bytes(#id[0..1].try_into().unwrap());
                 let #inid = &#id[1..];
-                if i == 0 {
-                    let (x, b) = { #vtun1 };
-                    (::core::result::Result::Ok(x), b + 1)
+                if #tag == 0 {
+                    let (#value, #used) = { #vtun1 };
+                    (::core::result::Result::Ok(#value), #used + 1)
                 } else {
-                    let (x, b)= { #vtun2 };
-                    (::core::result::Result::Err(x), b +1)
+                    let (#value, #used) = { #vtun2 };
+                    (::core::result::Result::Err(#value), #used + 1)
                 }
             }
         }
         Value::Own(ht) => {
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (1) {:?} {:?}", ht, vi);
+            let index = format_ident!("{}_index", id);
             if s.is_guest {
                 let rid = format_ident!("HostResource{}", vi);
                 if s.is_wasmtime_guest {
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                        (::wasmtime::component::Resource::<#rid>::new_own(i), 4)
+                        let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        (::wasmtime::component::Resource::<#rid>::new_own(#index), 4)
                     }
                 } else {
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                        (#rid { rep: i }, 4)
+                        let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        (#rid { rep: #index }, 4)
                     }
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let value = format_ident!("{}_value", id);
                 quote! {
-                    let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                    let Some(v) = rts.#rid[i as usize].take() else {
+                    let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                    let Some(#value) = rts.#rid[#index as usize].take() else {
                         // todo: better error handling
                         panic!("");
                     };
-                    (v, 4)
+                    (#value, 4)
                 }
             }
         }
         Value::Borrow(ht) => {
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (2) {:?} {:?}", ht, vi);
+            let index = format_ident!("{}_index", id);
             if s.is_guest {
                 let rid = format_ident!("HostResource{}", vi);
                 if s.is_wasmtime_guest {
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                        (::wasmtime::component::Resource::<#rid>::new_borrow(i), 4)
+                        let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        (::wasmtime::component::Resource::<#rid>::new_borrow(#index), 4)
                     }
                 } else {
                     // TODO: When we add the Drop impl (#810), we need
@@ -377,37 +402,44 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                     // AsRef<HostResourceXX> or something in the
                     // future...
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
 
-                        (#rid { rep: i }, 4)
+                        (#rid { rep: #index }, 4)
                     }
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let value = format_ident!("{}_value", id);
                 quote! {
-                    let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                    let Some(v) = rts.#rid[i as usize].borrow() else {
+                    let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                    let Some(#value) = rts.#rid[#index as usize].borrow() else {
                         // todo: better error handling
                         panic!("");
                     };
-                    (v, 4)
+                    (#value, 4)
                 }
             }
         }
-        Value::Stream(_) => quote! {
-            let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-            let Some(r) = hl_readers.get_mut(i as usize).and_then(::core::option::Option::take) else {
-                panic!("invalid stream index {i}");
-            };
-            (r, 4)
-        },
+        Value::Stream(_) => {
+            let index = format_ident!("{}_index", id);
+            let reader = format_ident!("{}_reader", id);
+            quote! {
+                let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                let Some(#reader) = hl_readers.get_mut(#index as usize).and_then(::core::option::Option::take) else {
+                    panic!("invalid stream index {}", #index);
+                };
+                (#reader, 4)
+            }
+        }
         Value::Future(vt) => {
             let decode = emit_future_decode(s, vt.as_ref().as_ref());
             let bytes = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
-            let stream = emit_hl_unmarshal_value(s, id, &bytes);
+            let stream = emit_hl_unmarshal_value(s, id.clone(), &bytes);
+            let reader = format_ident!("{}_reader", id);
+            let used = format_ident!("{}_used", id);
             quote! {
-                let (r, b) = { #stream };
-                (::hyperlight_common::future::FutureReader::from_stream_with(r, #decode), b)
+                let (#reader, #used) = { #stream };
+                (::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode), #used)
             }
         }
         Value::Var(tv, _) => {
@@ -431,7 +463,8 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
 /// cannot be represented inline in a valtype).
 /// - `id`: an ident of a Rust value of the Rust type (as defined by
 ///   the [`crate::rtypes`] module) of the given value type that is
-///   being marshaled from
+///   being marshaled from; also used as the beginning of any other
+///   identifiers that this code declares
 /// - `tv`: the tyvar that we followed to get to this type
 /// - `vt`: the value type that we are marshaling
 ///
@@ -473,6 +506,7 @@ pub fn emit_hl_marshal_toplevel_value(
         }
         Value::Flags(ns) => {
             let bytes = usize::div_ceil(ns.len(), 8);
+            let bytesid = format_ident!("{}_bytes", id);
             let fields = ns
                 .iter()
                 .enumerate()
@@ -487,14 +521,14 @@ pub fn emit_hl_marshal_toplevel_value(
                         quote! { #id.#fieldid }
                     };
                     quote! {
-                        bytes[#byte_offset] |= (if #is_set { 1 } else { 0 }) << #bit_offset;
+                        #bytesid[#byte_offset] |= (if #is_set { 1 } else { 0 }) << #bit_offset;
                     }
                 })
                 .collect::<Vec<_>>();
             quote! {
-                let mut bytes = [0; #bytes];
+                let mut #bytesid = [0; #bytes];
                 #(#fields)*
-                alloc::vec::Vec::from(bytes)
+                alloc::vec::Vec::from(#bytesid)
             }
         }
         Value::Variant(vcs) => {
@@ -553,7 +587,8 @@ pub fn emit_hl_marshal_toplevel_value(
 /// Emit code to marshal a value from an inline-able value type
 /// - `id`: an ident of a Rust value of the Rust type (as defined by
 ///   the [`crate::rtypes`] module) of the given value type that is
-///   being marshaled from
+///   being marshaled from; also used as the beginning of any other
+///   identifiers that this code declares
 /// - `vt`: the value type that we are marshaling
 ///
 /// The token stream produced will be an expression which typechecks
@@ -584,11 +619,12 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
         Value::List(vt) => {
             let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
+            let len = format_ident!("{}_len", id);
             let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
             quote! {
                 let mut #retid = alloc::vec::Vec::new();
-                let n = #id.len();
-                #retid.extend(alloc::vec::Vec::from(u32::to_le_bytes(n as u32)));
+                let #len = #id.len();
+                #retid.extend(alloc::vec::Vec::from(u32::to_le_bytes(#len as u32)));
                 for #inid in #id {
                     #retid.extend({ #vtun })
                 }
@@ -687,10 +723,11 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let index = format_ident!("{}_index", id);
                 quote! {
-                    let i = rts.#rid.len();
+                    let #index = rts.#rid.len();
                     rts.#rid.push_back(::hyperlight_common::resource::ResourceEntry::give(#id));
-                    alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
+                    alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
                 }
             }
         }
@@ -708,26 +745,32 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let index = format_ident!("{}_index", id);
+                let guard = format_ident!("{}_guard", id);
+                let entry = format_ident!("{}_entry", id);
                 quote! {
-                    let i = rts.#rid.len();
-                    let (lrg, re) = unsafe {
+                    let #index = rts.#rid.len();
+                    let (#guard, #entry) = unsafe {
                         // # Safety
                         // The returned resource guard is placed in
                         // the `to_cleanup` list, which is
                         // unconditionally dropped at the end of this function
                         ::hyperlight_common::resource::ResourceEntry::lend(#id)
                     };
-                    to_cleanup.push(Box::new(lrg));
-                    rts.#rid.push_back(re);
-                    alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
+                    to_cleanup.push(Box::new(#guard));
+                    rts.#rid.push_back(#entry);
+                    alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
                 }
             }
         }
-        Value::Stream(_) => quote! {
-            let i = hl_readers.len();
-            hl_readers.push(#id);
-            alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
-        },
+        Value::Stream(_) => {
+            let index = format_ident!("{}_index", id);
+            quote! {
+                let #index = hl_readers.len();
+                hl_readers.push(#id);
+                alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
+            }
+        }
         Value::Future(vt) => {
             let streamid = format_ident!("{}_stream", id);
             let into_stream_with = emit_future_into_stream_with(s, id, vt.as_ref().as_ref());
@@ -906,20 +949,23 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
 
     let table = emit_table_clone(s);
     let lock = emit_table_lock();
+    let encode = format_ident!("{}_encode", id);
 
     quote! {
-        let hl_encode = ::hyperlight_common::future::FutureReader::encoder(
+        let #encode = ::hyperlight_common::future::FutureReader::encoder(
             &#id,
             &*rts,
             |rts, hl_value| ::core::convert::From::from({ #marshal }),
         );
-        #table
         ::hyperlight_common::future::FutureReader::into_stream_split(
             #id,
-            |hl_value| hl_encode(&mut *rts, hl_value),
-            move |hl_value| {
-                #lock
-                hl_encode(&mut *rts, hl_value)
+            |hl_value| #encode(&mut *rts, hl_value),
+            {
+                #table
+                move |hl_value| {
+                    #lock
+                    #encode(&mut *rts, hl_value)
+                }
             },
         )
     }

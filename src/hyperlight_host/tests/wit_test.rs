@@ -1202,6 +1202,54 @@ mod one_element_tuples {
     }
 }
 
+mod params_named_like_generated_locals {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:param-names;
+
+            interface types {
+                record r {
+                    x: u32,
+                }
+
+                variant v {
+                    a(u32),
+                    b,
+                }
+
+                flags f {
+                    a,
+                }
+
+                resource res;
+            }
+
+            interface names {
+                use types.{r, v, f, res};
+
+                record-b: func(b: r);
+                variant-n: func(n: v);
+                flags-bytes: func(bytes: f);
+                string-n: func(n: string);
+                list-n: func(n: list<u32>);
+                list-cursor: func(cursor: list<u32>);
+                list-i: func(i: list<u32>);
+                fix-list-cursor: func(cursor: list<u32, 2>);
+                option-n: func(n: option<u32>);
+                result-i: func(i: result<u32>);
+                own-i: func(i: res);
+                borrow-i: func(i: borrow<res>);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
+    });
+}
+
 mod deeply_nested {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"
