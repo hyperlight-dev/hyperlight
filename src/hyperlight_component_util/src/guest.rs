@@ -13,6 +13,7 @@ use crate::etypes::{Component, Defined, ExternDecl, ExternDesc, Handleable, Inst
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers, emit_hl_marshal_result,
     emit_hl_unmarshal_param, emit_hl_unmarshal_readers, emit_hl_unmarshal_result, has_stream,
+    lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -236,10 +237,11 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     }
                 })
                 .collect::<Vec<_>>();
+            let result = lowered_result(ft);
             let ret = format_ident!("ret");
-            let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+            let marshal_result = emit_hl_marshal_result(s, ret.clone(), &result);
 
-            let (ret_value, ret_types) = if ft.result.as_ref().is_some_and(has_stream) {
+            let (ret_value, ret_types) = if result.as_ref().is_some_and(has_stream) {
                 let marshal_readers = emit_hl_marshal_readers();
 
                 (
@@ -265,54 +267,56 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
             };
 
             let trait_path = s.cur_trait_path();
-            if ft.async_ {
+            let body = if ft.async_ {
+                let args = ft
+                    .params
+                    .iter()
+                    .map(|p| kebab_to_var(p.name.name))
+                    .collect::<Vec<_>>();
+
+                // The call returns the future of the result at once. A guest task runs the
+                // function and writes its result to the future.
                 quote! {
-                    fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::alloc::boxed::Box<dyn ::core::future::Future<Output = ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values>>> {
-                        ::alloc::boxed::Box::new(async move {
-                            #unmarshal_readers
-                            let sh = ::hyperlight_common::access::SyncHandle::new();
-                            #(#pds)*
-                            let mut fut = ::core::pin::pin!(#trait_path::#n(sh.clone(), #(#pus,)*));
-                            let #ret = ::core::future::poll_fn(move |cx| {
-                                <T as Guest>::with_guest_state(|state| {
-                                    #(#get_instance)*
-                                    sh.with(state, || {
-                                        ::core::future::Future::poll(fut.as_mut(), cx)
-                                    })
-                                })
-                            }).await;
-                            ::core::result::Result::Ok(#ret_value)
+                    #(#pds)*
+                    #(let #args = #pus;)*
+                    let #ret = ::hyperlight_guest::future::produce(async move {
+                        let sh = ::hyperlight_common::access::SyncHandle::new();
+                        let mut fut = ::core::pin::pin!(#trait_path::#n(sh.clone(), #(#args,)*));
+                        let hl_value = ::core::future::poll_fn(|cx| {
+                            <T as Guest>::with_guest_state(|state| {
+                                #(#get_instance)*
+                                sh.with(state, || ::core::future::Future::poll(fut.as_mut(), cx))
+                            })
                         })
-                    }
-                    ::hyperlight_guest_bin::guest_function::register::register_function_async(
-                        ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
-                            ::alloc::string::ToString::to_string(#fname),
-                            ::alloc::vec![#(#pts),*],
-                            ::alloc::vec![#ret_types],
-                            #n::<T>
-                        )
-                    );
+                        .await;
+                        ::core::result::Result::Ok::<_, ::core::convert::Infallible>(hl_value)
+                    });
+                    ::core::result::Result::Ok(#ret_value)
                 }
             } else {
                 quote! {
-                    fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
-                        #unmarshal_readers
-                        <T as Guest>::with_guest_state(|state| {
-                            #(#pds)*
-                            #(#get_instance)*
-                            let #ret = #trait_path::#n(state, #(#pus,)*);
-                            ::core::result::Result::Ok(#ret_value)
-                        })
-                    }
-                    ::hyperlight_guest_bin::guest_function::register::register_function(
-                        ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
-                            ::alloc::string::ToString::to_string(#fname),
-                            ::alloc::vec![#(#pts),*],
-                            ::alloc::vec![#ret_types],
-                            #n::<T>
-                        )
-                    );
+                    <T as Guest>::with_guest_state(|state| {
+                        #(#pds)*
+                        #(#get_instance)*
+                        let #ret = #trait_path::#n(state, #(#pus,)*);
+                        ::core::result::Result::Ok(#ret_value)
+                    })
                 }
+            };
+
+            quote! {
+                fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                    #unmarshal_readers
+                    #body
+                }
+                ::hyperlight_guest_bin::guest_function::register::register_function(
+                    ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
+                        ::alloc::string::ToString::to_string(#fname),
+                        ::alloc::vec![#(#pts),*],
+                        ::alloc::vec![#ret_types],
+                        #n::<T>
+                    )
+                );
             }
         }
         ExternDesc::Type(_) => {

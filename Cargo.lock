@@ -1718,7 +1718,6 @@ dependencies = [
 name = "hyperlight-guest-bin"
 version = "0.20.0"
 dependencies = [
- "bytes",
  "hyperlight-common",
  "hyperlight-guest",
  "hyperlight-guest-macro",

@@ -104,12 +104,24 @@ it and takes it out when it decodes it, which can happen after the call.
 * Handles index the table of the first sandbox that the future crosses into.
   The future must not cross into another sandbox.
 
+## Async functions
+
+An `async func(a: A) -> T` crosses as `func(a: A) -> future<T>`, and an
+`async func(a: A)` as `func(a: A) -> future`. The callee decodes the
+parameters and returns the future at once. A guest task runs the function and
+writes its result to the future.
+
+Bindings support async functions that the guest exports. Their results cannot
+hold streams or futures, since future payloads cannot. Borrowed parameters are
+not supported. The C# generator and the hyperlight-wasm guest runtime reject
+async functions.
+
 ## Tests
 
 The Rust and C# host bindings are both tested against
 [`witguest`](../src/tests/rust_guests/witguest), which implements
 [`guest.wit`](../src/tests/rust_guests/witguest/guest.wit). The Rust bindings
-test streams and futures against its
+test streams, futures and async functions against its
 [`streams.wit`](../src/tests/rust_guests/witguest/streams.wit).
 [`edge.wit`](../src/tests/csharp_host/edge.wit) covers C# naming cases. After
 `just guests`, `just test-csharp-bindings` runs the C# tests.

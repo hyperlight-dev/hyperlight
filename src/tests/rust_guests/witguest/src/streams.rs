@@ -9,6 +9,7 @@ use core::future::{Future, IntoFuture};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
+use hyperlight_common::access::SyncHandle;
 use hyperlight_common::component::{Negative, Positive};
 use hyperlight_guest::future::{self, FutureReader};
 use hyperlight_guest::stream::{self, StreamReader};
@@ -138,8 +139,24 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
         f
     }
 
-    async fn async_primitive(_slf: ::hyperlight_common::access::SyncHandle<Self>, x: u32) -> u32 {
+    async fn async_primitive(_slf: SyncHandle<Self>, x: u32) -> u32 {
         x
+    }
+
+    async fn async_unit(_slf: SyncHandle<Self>) {}
+
+    async fn async_count(_slf: SyncHandle<Self>, mut s: StreamReader<u8>) -> u32 {
+        let mut count = 0;
+
+        while let Some(chunk) = s.read_chunk().await.unwrap() {
+            count += chunk.len();
+        }
+
+        count as u32
+    }
+
+    async fn async_token(_slf: SyncHandle<Self>, t: HostToken) -> HostToken {
+        t
     }
 }
 

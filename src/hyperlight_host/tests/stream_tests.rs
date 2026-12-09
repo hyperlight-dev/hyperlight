@@ -1492,3 +1492,48 @@ fn async_primitive() {
     })
     .unwrap()
 }
+
+#[test]
+fn async_function_without_a_result_resolves() {
+    let mut sb = wit_sandbox();
+
+    sb.block_on(|sh| async { GuestStreams::async_unit(sh).await })
+        .unwrap();
+}
+
+/// The data spans several windows, so the guest task reads most of it after the call returns.
+#[test]
+fn async_function_reads_its_stream_after_the_call() {
+    let window = DEFAULT_WINDOW.get() as usize;
+    let data = vec![7; 4 * window + 17];
+    let (input, mut writer) = stream::new();
+    let mut sb = wit_sandbox();
+
+    let count = sb
+        .block_on(|sh| async {
+            let count = GuestStreams::async_count(sh, input);
+            let send = async {
+                writer.write_all(&data).await?;
+                writer.close();
+                anyhow::Ok(())
+            };
+            let (count, ()) = tokio::try_join!(count, send)?;
+
+            anyhow::Ok(count)
+        })
+        .unwrap();
+
+    assert_eq!(count as usize, data.len());
+}
+
+/// The result future carries the owned token back to the host table.
+#[test]
+fn async_function_returns_its_token() {
+    let mut sb = wit_sandbox();
+
+    let token = sb
+        .block_on(|sh| async { GuestStreams::async_token(sh, WitToken(7)).await })
+        .unwrap();
+
+    assert_eq!(token, WitToken(7));
+}

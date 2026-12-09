@@ -13,6 +13,7 @@ use crate::etypes::{Component, ExternDecl, ExternDesc, Instance, Tyvar};
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers, emit_hl_marshal_result,
     emit_hl_unmarshal_param, emit_hl_unmarshal_readers, emit_hl_unmarshal_result, has_stream,
+    lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -28,6 +29,17 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => {
+                    // An async method reaches the wrapper through its `SyncHandle`.
+                    let recv = if ft.async_ {
+                        quote! { slf }
+                    } else {
+                        quote! { self }
+                    };
+                    let mut s = s.clone();
+                    s.rts_arc = Some(quote! { #recv.rt });
+                    let s = &mut s;
+
+                    let result = lowered_result(ft);
                     let param_decls = ft
                         .params
                         .iter()
@@ -41,7 +53,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .iter()
                         .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
                         .collect::<Vec<_>>();
-                    let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
+                    let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &result);
 
                     let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                         marshal.push(quote! { hl_readers });
@@ -50,11 +62,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         TokenStream::new()
                     };
 
-                    let (ret_type, unmarshal_readers) = if ft
-                        .result
-                        .as_ref()
-                        .is_some_and(has_stream)
-                    {
+                    let (ret_type, unmarshal_readers) = if result.as_ref().is_some_and(has_stream) {
                         let unmarshal_readers = emit_hl_unmarshal_readers();
 
                         (
@@ -68,73 +76,44 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         (quote! { ::std::vec::Vec<u8> }, TokenStream::new())
                     };
 
+                    let call = quote! {
+                        let mut to_cleanup = Vec::<Box<dyn Drop>>::new();
+                        let marshalled = {
+                            let mut rts = #recv.rt
+                                .lock()
+                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+                            #marshal_readers
+                            #[allow(clippy::unused_unit)]
+                            (#(#marshal,)*)
+                        };
+                        let #ret = #recv.sb.with_sync(|sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(sb,
+                            #hln,
+                            marshalled,
+                        ))?;
+                        #unmarshal_readers
+                        #[allow(clippy::unused_unit)]
+                        let mut rts = #recv.rt
+                            .lock()
+                            .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+                        #[allow(clippy::unused_unit)]
+                        ::std::result::Result::Ok(#unmarshal)
+                    };
+
                     if ft.async_ {
+                        // The call returns the future of the result at once. The future
+                        // resolves while the wrapper's `block_on` runs the guest.
                         quote! {
                             async fn #n(slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
-                                // to_cleanup doesn't work here, and
-                                // is also only used in the borrow
-                                // case which isn't supported.
-                                let marshalled = slf.get(|slf| {
-                                    let mut rts = slf.rt
-                                        .lock()
-                                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                                    #marshal_readers
-                                    #[allow(clippy::unused_unit)]
-                                    ::std::result::Result::Ok::<_, ::hyperlight_host::error::HyperlightError>((#(#marshal,)*))
+                                let hl_future = slf.get(|slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                                    #call
                                 })?;
-                                let fut_stream = slf.get(|slf| slf.sb.with_sync(|sb| ::hyperlight_host::sandbox::Callable::call::<::hyperlight_common::stream::StreamReader<u8>>(sb, #hln, marshalled)))?;
-                                let fut = hyperlight_common::future::FutureReader::from_stream_with(
-                                    fut_stream,
-                                    |bytes| {
-                                        ::core::option::Option::Some((|| {
-                                            let ext_n = u64::from_ne_bytes(bytes[0..8].try_into()?) as usize;
-                                            let mut ext = ::hyperlight_common::virtq::Segments::single(bytes.slice(8..8+ext_n));
-                                            let mut mux = ::hyperlight_common::stream::Mux::new(
-                                                ::hyperlight_common::stream::Side::Host,
-                                                const { ::core::num::NonZeroU32::new(1).unwrap() },
-                                            );
-                                            let fcr = ::hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult::decode(&bytes[8+ext_n..], &mut ext, &mut mux)?;
-                                            let ret = fcr
-                                                .into_inner()
-                                            .map_err(|::hyperlight_common::flatbuffer_wrappers::guest_error::GuestError { code, message }| ::hyperlight_host::error::HyperlightError::GuestError(code, message))?;
-                                            (::core::result::Result::Ok::<_, ::hyperlight_host::error::HyperlightError>(<::alloc::vec::Vec::<u8> as ::hyperlight_common::func::ValueTuple>::from_value(ret)?))
-                                        })())
-                                    }
-                                );
-                                let #ret = fut.await??;
-                                slf.get(|slf| {
-                                    #[allow(clippy::unused_unit)]
-                                    let mut rts = slf.rt
-                                        .lock()
-                                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                                    #[allow(clippy::unused_unit)]
-                                    ::std::result::Result::Ok(#unmarshal)
-                                })
+                                ::std::result::Result::Ok(hl_future.await?)
                             }
                         }
                     } else {
                         quote! {
                             fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                                let mut to_cleanup = Vec::<Box<dyn Drop>>::new();
-                                let marshalled = {
-                                    let mut rts = self.rt
-                                        .lock()
-                                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                                    #marshal_readers
-                                    #[allow(clippy::unused_unit)]
-                                    (#(#marshal,)*)
-                                };
-                                let #ret = self.sb.with_sync(|sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(sb,
-                                    #hln,
-                                    marshalled,
-                                ))?;
-                                #unmarshal_readers
-                                #[allow(clippy::unused_unit)]
-                                let mut rts = self.rt
-                                    .lock()
-                                    .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                                #[allow(clippy::unused_unit)]
-                                ::std::result::Result::Ok(#unmarshal)
+                                #call
                             }
                         }
                     }
@@ -482,7 +461,6 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
     // in emit.rs
     s.self_param_var =
         Some(quote! { <Self as #ns::#export_trait<I, ::hyperlight_common::component::Negative>> });
-    s.rts_arc = Some(quote! { self.rt });
 
     let exports = ct
         .instance

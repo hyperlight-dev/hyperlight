@@ -5,7 +5,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{ResolvedBoundVar, State, kebab_to_cons, kebab_to_flags_const, kebab_to_var};
-use crate::etypes::{self, Defined, Handleable, IntWidth, Tyvar, Value};
+use crate::etypes::{self, Defined, Func, Handleable, IntWidth, Tyvar, Value};
 use crate::rtypes;
 
 /// Construct the string that identifies a function on the wire
@@ -818,6 +818,17 @@ pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> 
             let toks = emit_hl_marshal_value(s, id, vt);
             quote! { { #toks } }
         }
+    }
+}
+
+/// The result of `ft` as a call returns it.
+///
+/// An async call returns a future at once, and the callee writes the result to it.
+pub fn lowered_result<'a>(ft: &Func<'a>) -> etypes::Result<'a> {
+    if ft.async_ {
+        Some(Value::Future(Box::new(ft.result.clone())))
+    } else {
+        ft.result.clone()
     }
 }
 

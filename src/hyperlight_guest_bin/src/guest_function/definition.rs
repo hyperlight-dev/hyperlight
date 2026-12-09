@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,9 +14,6 @@ use hyperlight_guest::error::{HyperlightGuestError, Result};
 
 /// The function pointer type for Rust guest functions.
 pub type GuestFunc = fn(FunctionCall) -> Result<Values>;
-
-/// The function pointer type for async Rust guest functions.
-pub type AsyncGuestFunc = fn(FunctionCall) -> Box<dyn Future<Output = Result<Values>>>;
 
 /// The definition of a function exposed from the guest to the host.
 ///
@@ -174,16 +170,6 @@ impl<F: Copy> GuestFunctionDefinition<F> {
         Output: ValueTuple,
     {
         function.as_guest_function_definition(function_name)
-    }
-
-    /// Convert the function pointer with `f`, keeping the name and signature.
-    pub(crate) fn map<G: Copy>(self, f: impl FnOnce(F) -> G) -> GuestFunctionDefinition<G> {
-        GuestFunctionDefinition {
-            function_name: self.function_name,
-            parameter_types: self.parameter_types,
-            return_types: self.return_types,
-            function_pointer: f(self.function_pointer),
-        }
     }
 
     /// Verify that `self` has same signature as the provided `parameter_types`.

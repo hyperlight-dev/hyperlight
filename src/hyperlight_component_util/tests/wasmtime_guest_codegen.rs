@@ -401,3 +401,48 @@ fn wasmtime_guest_codegen_rejects_futures() {
         },
     );
 }
+
+#[test]
+#[should_panic(expected = "async function results cannot hold streams or futures")]
+fn rtypes_rejects_async_stream_results() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: async func() -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "async functions are not supported in wasmtime guest bindings")]
+fn wasmtime_guest_codegen_rejects_async_functions() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                world calls {
+                    export add-one: async func(x: u32) -> u32;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                guest::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+}
