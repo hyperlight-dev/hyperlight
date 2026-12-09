@@ -1170,6 +1170,10 @@ impl Sandbox {
     /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
     /// streams and buffers, and need not be `Send`.
     ///
+    /// [`InterruptHandle::kill()`] ends the drive with
+    /// [`HyperlightError::ExecutionCanceledByHost`]. It poisons the sandbox only when it
+    /// interrupts the guest. A drive nested in this one keeps the kill.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -1197,7 +1201,9 @@ impl Sandbox {
     /// sandbox while `work` is polled.
     ///
     /// `work` can call guest functions through the handle between awaits, for example to get a
-    /// stream from the guest and then read it.
+    /// stream from the guest and then read it. After a kill, such a call fails with
+    /// [`HyperlightError::ExecutionCanceledByHost`] before it enters the guest, so the sandbox
+    /// stays ready.
     ///
     /// # Examples
     ///
@@ -1493,10 +1499,21 @@ impl Sandbox {
     ) -> Result<Values> {
         self.check_ready()?;
 
+        #[cfg(async_driver)]
+        let drive_depth = self.vm.drive_depth();
+        #[cfg(not(async_driver))]
+        let drive_depth = 0;
+
         // ===== KILL() TIMING POINT 1 =====
         // Cancellation set before this reset is ignored for this call.
         // Cancellation during request preparation must reach the VM.
-        self.vm.clear_cancel();
+        // A call inside a drive keeps the drive's cancellation. It fails before it posts its
+        // request, so the sandbox stays ready.
+        if drive_depth == 0 {
+            self.vm.clear_cancel();
+        } else if self.vm.is_cancelled() {
+            return Err(HyperlightError::ExecutionCanceledByHost());
+        }
 
         // The guest must consume a staged batch before a new request can lead the queue.
         #[cfg(async_driver)]
@@ -1580,7 +1597,8 @@ impl Sandbox {
     }
 
     /// Run `op`, which enters the guest. Then clear partial abort bytes, and poison the sandbox
-    /// on a poisoning error. Callers clear cancellation, so a drive's turns share one scope.
+    /// on a poisoning error. Callers clear cancellation outside a drive, so a drive's turns and
+    /// calls share one scope.
     fn with_guest_execution<T>(
         &mut self,
         op: impl FnOnce(&mut Self) -> std::result::Result<T, GuestExecutionError>,
