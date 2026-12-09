@@ -622,6 +622,18 @@ impl HyperlightVm {
         self.interrupt_handle.state().clear_cancel();
     }
 
+    /// Whether cancellation is requested.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.interrupt_handle.state().is_cancelled()
+    }
+
+    /// The nesting depth of running [`Sandbox::block_on`](crate::Sandbox::block_on) drives. Zero
+    /// outside any drive.
+    #[cfg(feature = "streams")]
+    pub(crate) fn drive_depth(&self) -> usize {
+        self.interrupt_handle.state().drive_depth()
+    }
+
     pub(super) fn run(
         &mut self,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,

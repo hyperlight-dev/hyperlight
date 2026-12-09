@@ -445,6 +445,90 @@ fn block_on_kill_between_turns_keeps_streams_usable() {
     });
 }
 
+/// A guest call inside a drive keeps an earlier kill, and fails before it enters the guest.
+#[test]
+fn block_on_call_keeps_an_earlier_kill() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+
+        let result = sandbox.block_on_with_self_access(|sb| async move {
+            assert!(!handle.kill());
+
+            let call = sb.get(|sandbox| sandbox.call::<i32>("EchoI32", 7));
+            assert_matches!(call, Err(HyperlightError::ExecutionCanceledByHost()));
+
+            tokio::task::yield_now().await;
+            Ok::<_, HyperlightError>(())
+        });
+
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+
+        // A call outside a drive ignores the earlier kill.
+        assert_eq!(sandbox.call::<i32>("EchoI32", 7).unwrap(), 7);
+    });
+}
+
+/// A nested drive keeps a kill of the drive it runs in.
+#[test]
+fn nested_block_on_keeps_an_outer_kill() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+
+        let result = sandbox.block_on_with_self_access(|sb| async move {
+            assert!(!handle.kill());
+
+            sb.get(|sandbox| sandbox.block_on(async { Ok::<_, HyperlightError>(()) }))?;
+
+            tokio::task::yield_now().await;
+            Ok::<_, HyperlightError>(())
+        });
+
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+    });
+}
+
+/// After a nested drive ends, a kill on another thread still wakes the parked outer drive.
+#[test]
+fn block_on_wakes_for_a_kill_after_a_nested_block_on() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+        let (wake_tx, wake_rx) = mpsc::channel::<Waker>();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let killer = thread::spawn(move || {
+            let fallback = wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(10));
+
+            // The guest is not running, so the kill interrupts no vCPU.
+            assert!(!handle.kill());
+
+            if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                fallback.wake();
+                panic!("kill did not wake the outer driver");
+            }
+        });
+
+        let result = sandbox.block_on_with_self_access(|sb| async move {
+            sb.get(|sandbox| sandbox.block_on(async { Ok::<_, HyperlightError>(()) }))?;
+
+            poll_fn(|cx| {
+                wake_tx.send(cx.waker().clone()).unwrap();
+                Poll::Ready(())
+            })
+            .await;
+
+            pending::<Result<(), HyperlightError>>().await
+        });
+
+        done_tx.send(()).unwrap();
+        killer.join().unwrap();
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+    });
+}
+
 /// Entries 1 and 2 of the `hello` example. Capture fails until entry 2.
 #[test]
 fn guest_function_returns_a_written_stream() {

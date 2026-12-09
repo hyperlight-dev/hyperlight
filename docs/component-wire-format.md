@@ -107,7 +107,8 @@ it and takes it out when it decodes it, which can happen after the call.
 An `async func(a: A) -> T` crosses as `func(a: A) -> future<T>`, and an
 `async func(a: A)` as `func(a: A) -> future`. The callee decodes the
 parameters and returns the future at once. A guest task runs the function and
-writes its result to the future.
+writes its result to the future. Dropping the future leaves the task running,
+and drops its result.
 
 Bindings support async functions that the guest exports. Their results cannot
 hold streams or futures, since future payloads cannot. Borrowed parameters are
