@@ -95,21 +95,25 @@ fn emit_resource_ref(s: &mut State, n: u32, path: Vec<ImportExport>) -> TokenStr
 
     // Deal specially with being in the local instance, where there is
     // no instance type & so it is not easy to resolve the
-    // path-from-the-root to the resource type trait in question
+    // path-from-the-root to the resource type trait in question.
+    // A resource imported at the component level belongs to the
+    // imports, which have the opposite positivity.
     if path.len() == 1 {
         let helper = s.cur_helper_mod.clone().unwrap();
         let rtrait = kebab_to_type(path[0].name());
-        let trait_ref = trait_ref(
-            s,
-            EmitPositivity::Same,
-            false,
-            &[helper.clone(), rtrait.clone()],
-        );
-        let mut sv = quote! { Self };
-        if let Some(s) = &s.self_param_var {
-            sv = quote! { #s };
+
+        let (sv, ep) = match (&s.import_param_var, path[0].imported()) {
+            (Some(iv), true) => (quote! { #iv }, EmitPositivity::Opposite),
+            _ => {
+                let sv = s.self_param_var.clone().unwrap_or(quote! { Self });
+                (sv, EmitPositivity::Same)
+            }
         };
-        return quote! { <#sv as #trait_ref>::T };
+
+        let t = s.resolve_trait_immut(false, &[helper, rtrait.clone()]);
+        let tvis = emit_tvis(s, ep, t.tv_idxs());
+        let hp = s.helper_path();
+        return quote! { <#sv as #hp #rtrait #tvis>::T };
     };
 
     // Generally speaking, the structure that we expect to see in
@@ -873,6 +877,30 @@ fn emit_extern_decl<'a, 'b, 'c>(
     }
 }
 
+/// Instantiate the supertraits of the current trait with the type
+/// variables they are parametrized by. Run it after emitting the
+/// trait's items, because emitting a resource type adds its trait as
+/// a supertrait through [`State::add_helper_supertrait`].
+fn instantiate_supertraits(s: &mut State) {
+    let mut stvs = BTreeMap::new();
+    let _ = s.cur_trait(); // make sure it exists
+
+    for ti in s.cur_trait_immut().supertraits.keys() {
+        let t = s.resolve_trait_immut(false, ti);
+        stvs.insert(ti.clone(), t.tv_idxs());
+    }
+
+    let mut stis = BTreeMap::new();
+
+    for (id, tvs) in stvs.into_iter() {
+        stis.insert(id, emit_tvis(s, EmitPositivity::Same, tvs));
+    }
+
+    for (id, ts) in stis.into_iter() {
+        s.cur_trait().supertraits.get_mut(&id).unwrap().extend(ts);
+    }
+}
+
 /// Emit (via mutating `s`) a Rust trait declaration corresponding to
 /// this instance type
 fn emit_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &'c Instance<'b>) {
@@ -928,25 +956,10 @@ fn emit_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &'c Inst
             .map(|ed| emit_extern_decl(true, &mut sv, ed))
             .collect::<Vec<_>>();
 
-        // instantiations for the supertraits
-
-        let mut stvs = BTreeMap::new();
-        let _ = sv.cur_trait(); // make sure it exists
-        let t = sv.cur_trait_immut();
-        for ti in t.supertraits.keys() {
-            let t = sv.resolve_trait_immut(false, ti);
-            stvs.insert(ti.clone(), t.tv_idxs());
-        }
         // hack to make the local-definedness check work properly, since
         // it usually should ignore the last origin component
         sv.origin.push(ImportExport::Export("self"));
-        let mut stis = BTreeMap::new();
-        for (id, tvs) in stvs.into_iter() {
-            stis.insert(id, emit_tvis(&mut sv, EmitPositivity::Same, tvs));
-        }
-        for (id, ts) in stis.into_iter() {
-            sv.cur_trait().supertraits.get_mut(&id).unwrap().extend(ts);
-        }
+        instantiate_supertraits(&mut sv);
 
         drop(sv);
         tracing::debug!("after exports, ncur_needs_vars is {:?}", needs_vars);
@@ -985,6 +998,9 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .iter()
         .map(|ed| emit_extern_decl(false, &mut s, ed))
         .collect::<Vec<TokenStream>>();
+
+    // World-level resources are supertraits of the imports trait.
+    instantiate_supertraits(&mut s);
     s.cur_trait().items.extend(quote! { #(#imports)* });
 
     s.adjust_vars(ct.instance.evars.len() as u32);
