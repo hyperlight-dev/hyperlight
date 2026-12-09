@@ -26,6 +26,8 @@ pub(crate) mod crashdump;
 pub(crate) mod hyperlight_vm;
 
 use std::fmt::Debug;
+#[cfg(feature = "streams")]
+use std::sync::atomic::AtomicUsize;
 #[cfg(any(kvm, mshv3))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -40,10 +42,13 @@ use std::time::Duration;
 pub(crate) struct InterruptHandleStateMachine {
     /// The running, cancel, and debug interrupt bits.
     flags: AtomicU8,
-    /// The waker of the [`Sandbox::block_on`](crate::Sandbox::block_on) drive,
+    /// The waker of the innermost [`Sandbox::block_on`](crate::Sandbox::block_on) drive,
     /// which cancellation wakes.
     #[cfg(feature = "streams")]
     waker: Mutex<Option<Waker>>,
+    /// The nesting depth of running drives.
+    #[cfg(feature = "streams")]
+    drive_depth: AtomicUsize,
 }
 
 impl InterruptHandleStateMachine {
@@ -57,6 +62,8 @@ impl InterruptHandleStateMachine {
             flags: AtomicU8::new(0),
             #[cfg(feature = "streams")]
             waker: Mutex::new(None),
+            #[cfg(feature = "streams")]
+            drive_depth: AtomicUsize::new(0),
         }
     }
 
@@ -107,14 +114,19 @@ impl InterruptHandleStateMachine {
         self.flags.fetch_and(!Self::CANCEL_BIT, Ordering::Release);
     }
 
-    /// Replace the drive's waker.
+    /// Replace the drive's waker, and return the replaced one.
     #[cfg(feature = "streams")]
-    fn set_waker(&self, waker: Option<Waker>) {
+    fn set_waker(&self, waker: Option<Waker>) -> Option<Waker> {
         let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
-        let _replaced = std::mem::replace(&mut *guard, waker);
 
-        // Drop the replaced waker outside the lock.
-        drop(guard);
+        // The caller drops the replaced waker outside the lock.
+        std::mem::replace(&mut *guard, waker)
+    }
+
+    /// The nesting depth of running drives. Zero outside any drive.
+    #[cfg(feature = "streams")]
+    pub(crate) fn drive_depth(&self) -> usize {
+        self.drive_depth.load(Ordering::Relaxed)
     }
 
     /// Check if debug interrupt was requested (always returns false when gdb feature is disabled)
@@ -158,33 +170,47 @@ impl InterruptHandleStateMachine {
 
 /// The cancellation scope of one [`Sandbox::block_on`](crate::Sandbox::block_on) drive.
 ///
-/// Starting it clears cancellation. Until it drops, cancellation wakes the drive.
+/// The outermost scope clears cancellation when it starts, so a nested drive keeps a kill of the
+/// drive it runs in. Until a scope drops, cancellation wakes its drive. Dropping it gives the
+/// waker back to the drive it runs in.
 #[cfg(feature = "streams")]
-pub(crate) struct CancelScope(Arc<dyn InterruptHandle>);
+pub(crate) struct CancelScope {
+    /// The interrupt handle of the sandbox this scope runs in.
+    handle: Arc<dyn InterruptHandle>,
+    /// The waker of the drive this one runs in.
+    outer: Option<Waker>,
+}
 
 #[cfg(feature = "streams")]
 impl CancelScope {
-    /// Clear cancellation, then register `waker` for cancellation to wake.
+    /// Clear cancellation unless a drive is running, then register `waker` for cancellation to
+    /// wake.
     pub(crate) fn start(handle: Arc<dyn InterruptHandle>, waker: &Waker) -> Self {
         let state = handle.state();
 
         // Clear first, so a kill between the two steps stays set for the drive to see.
-        state.clear_cancel();
-        state.set_waker(Some(waker.clone()));
+        if state.drive_depth.fetch_add(1, Ordering::Relaxed) == 0 {
+            state.clear_cancel();
+        }
 
-        Self(handle)
+        let outer = state.set_waker(Some(waker.clone()));
+
+        Self { handle, outer }
     }
 
-    /// Whether cancellation was requested since the drive started.
+    /// Whether cancellation was requested since the outermost drive started.
     pub(crate) fn is_requested(&self) -> bool {
-        self.0.state().is_cancelled()
+        self.handle.state().is_cancelled()
     }
 }
 
 #[cfg(feature = "streams")]
 impl Drop for CancelScope {
     fn drop(&mut self) {
-        self.0.state().set_waker(None);
+        let state = self.handle.state();
+        let _inner = state.set_waker(self.outer.take());
+
+        state.drive_depth.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
