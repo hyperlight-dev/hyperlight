@@ -126,6 +126,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `Sandbox::restore` no longer poisons the sandbox for a snapshot with incompatible MSRs or APIC base.
 * `Sandbox::call` poisons the sandbox when it fails before the guest starts. The sandbox used to stay ready, and the leftover request broke the next call.
 * `host_bindgen!` and `guest_bindgen!` no longer panic when an interface uses a type alias from another interface, as `wasi:http` 0.3 does with `duration`.
+* `host_bindgen!` and `guest_bindgen!` no longer generate invalid Rust for one-element WIT tuples. A `tuple<u16>` maps to `(u16,)`.
 
 ## [v0.20.0] - 2026-12-09
 
