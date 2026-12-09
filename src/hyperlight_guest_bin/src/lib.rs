@@ -345,7 +345,7 @@ pub mod __private {
     pub use alloc::vec::Vec;
 
     pub use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-    pub use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+    pub use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     pub use hyperlight_common::func::ResultType;
     pub use hyperlight_guest::error::HyperlightGuestError;
     pub use linkme;
@@ -360,9 +360,9 @@ pub mod __private {
 
     use alloc::string::String;
 
-    use hyperlight_common::func::TupleElement;
+    use hyperlight_common::func::SupportedType;
     use hyperlight_common::future::{FutureReader, FutureValue};
-    use hyperlight_common::{for_each_return_type, for_each_tuple};
+    use hyperlight_common::{for_each_tuple, for_each_value_type};
 
     macro_rules! impl_maybe_unwrap {
         ($ty:ty, $enum:ident) => {
@@ -384,7 +384,7 @@ pub mod __private {
         };
     }
 
-    for_each_return_type!(impl_maybe_unwrap);
+    for_each_value_type!(impl_maybe_unwrap);
 
     impl<T: FutureValue> FromResult for FutureReader<T> {
         type Output = Self;
@@ -403,10 +403,8 @@ pub mod __private {
     }
 
     macro_rules! impl_maybe_unwrap_tuple {
-        ([$count:expr] ()) => {};
-        ([$count:expr] ($name:ident: $ty:ident)) => {};
         ([$count:expr] ($($name:ident: $ty:ident),*)) => {
-            impl<$($ty: TupleElement),*> FromResult for ($($ty,)*) {
+            impl<$($ty: SupportedType),*> FromResult for ($($ty,)*) {
                 type Output = Self;
                 fn from_result(res: Result<Self::Output, HyperlightGuestError>) -> Self {
                     // Unwrapping here is fine as this would only run in a guest
@@ -415,7 +413,7 @@ pub mod __private {
                 }
             }
 
-            impl<$($ty: TupleElement),*> FromResult for Result<($($ty,)*), HyperlightGuestError> {
+            impl<$($ty: SupportedType),*> FromResult for Result<($($ty,)*), HyperlightGuestError> {
                 type Output = ($($ty,)*);
                 fn from_result(res: Result<Self::Output, HyperlightGuestError>) -> Self {
                     res

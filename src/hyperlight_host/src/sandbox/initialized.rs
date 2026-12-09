@@ -16,10 +16,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    ParameterValue, ReturnType, ReturnValue,
-};
-use hyperlight_common::func::check_return_type;
+use hyperlight_common::flatbuffer_wrappers::function_types::{ValueType, Values};
 use hyperlight_common::stream::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -28,7 +25,7 @@ use super::Callable;
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{Snapshot, SnapshotOptions};
-use crate::func::{ParameterTuple, SupportedReturnType};
+use crate::func::ValueTuple;
 #[cfg(feature = "streams")]
 use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
@@ -987,10 +984,10 @@ impl Sandbox {
         note = "Deprecated in favour of call and snapshot/restore."
     )]
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call_guest_function_by_name<Output: SupportedReturnType>(
+    pub fn call_guest_function_by_name<Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ParameterTuple,
+        args: impl ValueTuple,
     ) -> Result<Output> {
         self.check_ready()?;
         let snapshot = self.snapshot()?;
@@ -1070,20 +1067,21 @@ impl Sandbox {
     /// # }
     /// ```
     #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call<Output: SupportedReturnType>(
+    pub fn call<Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ParameterTuple,
+        args: impl ValueTuple,
     ) -> Result<Output> {
         self.check_ready()?;
-        check_return_type::<Output>()?;
+        // A rejected call leaves the guest unchanged and its cached snapshot valid.
+        FunctionCall::check_return_types(Output::TYPES)?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
             let ret = self.call_guest_function_by_name_no_reset(
                 func_name,
-                Output::TYPE,
                 args.into_value(),
+                Output::TYPES,
             );
             // Use the ? operator to allow converting any hyperlight_common::func::Error
             // returned by from_value into a HyperlightError
@@ -1279,23 +1277,26 @@ impl Sandbox {
     pub fn call_type_erased_guest_function_by_name(
         &mut self,
         func_name: &str,
-        ret_type: ReturnType,
-        args: Vec<ParameterValue>,
-    ) -> Result<ReturnValue> {
+        args: Values,
+        return_types: &[ValueType],
+    ) -> Result<Values> {
         self.check_ready()?;
+        // A rejected call leaves the guest unchanged and its cached snapshot valid.
+        FunctionCall::check_return_types(return_types)?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
+
         maybe_time_and_emit_guest_call(func_name, || {
-            self.call_guest_function_by_name_no_reset(func_name, ret_type, args)
+            self.call_guest_function_by_name_no_reset(func_name, args, return_types)
         })
     }
 
     fn call_guest_function_by_name_no_reset(
         &mut self,
         function_name: &str,
-        return_type: ReturnType,
-        args: Vec<ParameterValue>,
-    ) -> Result<ReturnValue> {
+        args: Values,
+        return_types: &[ValueType],
+    ) -> Result<Values> {
         self.check_ready()?;
 
         // ===== KILL() TIMING POINT 1 =====
@@ -1312,9 +1313,9 @@ impl Sandbox {
         let result = self.with_guest_execution(|sbox| {
             let fc = FunctionCall::new(
                 function_name.to_string(),
-                Some(args),
+                args,
                 FunctionCallType::Guest,
-                return_type,
+                return_types,
             );
 
             let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
@@ -1555,10 +1556,10 @@ impl Sandbox {
 }
 
 impl Callable for Sandbox {
-    fn call<Output: SupportedReturnType>(
+    fn call<Output: ValueTuple>(
         &mut self,
         func_name: &str,
-        args: impl ParameterTuple,
+        args: impl ValueTuple,
     ) -> Result<Output> {
         self.check_ready()?;
         self.call(func_name, args)
@@ -1644,9 +1645,10 @@ mod tests {
 
     use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
     #[cfg(feature = "streams")]
-    use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, ReturnValue};
+    use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
+    use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-    use hyperlight_common::func::{Bytes, SupportedReturnType};
+    use hyperlight_common::func::{Bytes, ValueTuple};
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, DEFAULT_WINDOW, Mux, Side, StatusFlags};
     #[cfg(feature = "streams")]
@@ -1707,7 +1709,7 @@ mod tests {
     /// Exercise reader transfers without entering the guest.
     #[cfg(feature = "streams")]
     fn transfer_reader(from: &mut Mux, to: &mut Mux, reader: StreamReader<u8>) -> StreamReader<u8> {
-        let result = FunctionCallResult::new(Ok(ReturnValue::StreamReader(reader)));
+        let result = FunctionCallResult::new(Ok(reader.into_value()));
         let pending = PendingMessage::new_result(result, 1, from).unwrap();
         let mut buffer = Vec::new();
 
@@ -2320,6 +2322,28 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_host_return_is_a_guest_error() {
+        let path = simple_guest_as_pathbuf();
+        let mut sandbox = SandboxBuilder::from_file(path)
+            .host_function("HostI32", || -> Result<i32> { Ok(1) })
+            .build()
+            .unwrap();
+
+        let result = sandbox
+            .call::<i64>(
+                "CallGivenParamlessHostFuncThatReturnsI64",
+                "HostI32".to_string(),
+            )
+            .unwrap_err();
+
+        assert_matches!(
+            result,
+            HyperlightError::GuestError(ErrorCode::GuestError, msg)
+                if msg.starts_with("G2H: host return value type mismatch")
+        );
+    }
+
+    #[test]
     fn call_host_func_expect_error() {
         let path = simple_guest_as_pathbuf();
         let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
@@ -2905,8 +2929,12 @@ mod tests {
 
         let error = sandbox
             .with_guest_execution(|sandbox| {
-                let call =
-                    FunctionCall::new("GetStatic".into(), None, FunctionCallType::Guest, i32::TYPE);
+                let call = FunctionCall::new(
+                    "GetStatic".into(),
+                    Values::new(),
+                    FunctionCallType::Guest,
+                    i32::TYPES,
+                );
                 sandbox.mem_mgr.write_guest_function_call(call)?;
                 assert!(!sandbox.interrupt_handle().kill());
                 sandbox.dispatch_turn(DispatchKind::Call)

@@ -276,12 +276,12 @@ int guest_function(const char *from_host) {
   int len = strlen(from_host);
   strncat(guest_message, from_host, len);
 
-  hl_Parameter params = {.tag = hl_ParameterType_String,
+  hl_Parameter params = {.tag = hl_ValueType_String,
                          .value = {.String = guest_message}};
   const hl_FunctionCall host_call = {.function_name = "HostMethod1",
                                      .parameters = &params,
                                      .parameters_len = 1,
-                                     .return_type = hl_ReturnType_Int};
+                                     .return_type = hl_ValueType_Int};
   hl_call_host_function(&host_call);
   hl_get_host_return_value_as_Int();
 
@@ -291,16 +291,16 @@ int guest_function(const char *from_host) {
 bool guest_fn_checks_if_host_returns_bool_value(int32_t a, int32_t b) {
   hl_Parameter params[2];
 
-  params[0].tag = hl_ParameterType_Int;
+  params[0].tag = hl_ValueType_Int;
   params[0].value.Int = a;
 
-  params[1].tag = hl_ParameterType_Int;
+  params[1].tag = hl_ValueType_Int;
   params[1].value.Int = b;
 
   const hl_FunctionCall host_call = {.function_name = "HostBool",
                                      .parameters = params,
                                      .parameters_len = 2,
-                                     .return_type = hl_ReturnType_Bool
+                                     .return_type = hl_ValueType_Bool
                                     };
   hl_call_host_function(&host_call);                                 
   return hl_get_host_return_value_as_Bool();
@@ -309,16 +309,16 @@ bool guest_fn_checks_if_host_returns_bool_value(int32_t a, int32_t b) {
 float guest_fn_checks_if_host_returns_float_value(float a, float b) {
   hl_Parameter params[2];
 
-  params[0].tag = hl_ParameterType_Float;
+  params[0].tag = hl_ValueType_Float;
   params[0].value.Float = a;
 
-  params[1].tag = hl_ParameterType_Float;
+  params[1].tag = hl_ValueType_Float;
   params[1].value.Float = b;
 
   const hl_FunctionCall host_call = {.function_name = "HostAddFloat",
                                      .parameters = params,
                                      .parameters_len = 2,
-                                     .return_type = hl_ReturnType_Float
+                                     .return_type = hl_ValueType_Float
                                     };
   hl_call_host_function(&host_call); 
   return hl_get_host_return_value_as_Float();
@@ -327,16 +327,16 @@ float guest_fn_checks_if_host_returns_float_value(float a, float b) {
 double guest_fn_checks_if_host_returns_double_value(double a, double b) {
   hl_Parameter params[2];
 
-  params[0].tag = hl_ParameterType_Double;
+  params[0].tag = hl_ValueType_Double;
   params[0].value.Double = a;
 
-  params[1].tag = hl_ParameterType_Double;
+  params[1].tag = hl_ValueType_Double;
   params[1].value.Double = b;
 
   const hl_FunctionCall host_call = {.function_name = "HostAddDouble",
                                      .parameters = params,
                                      .parameters_len = 2,
-                                     .return_type = hl_ReturnType_Double
+                                     .return_type = hl_ValueType_Double
                                     };
   hl_call_host_function(&host_call); 
   return hl_get_host_return_value_as_Double();
@@ -346,13 +346,13 @@ const char* guest_fn_checks_if_host_returns_string_value() {
   char guest_message[256] = "Guest Function";
   hl_Parameter params;
 
-  params.tag = hl_ParameterType_String;
+  params.tag = hl_ValueType_String;
   params.value.String = guest_message;
 
   const hl_FunctionCall host_call = {.function_name = "HostAddStrings",
                                      .parameters = &params,
                                      .parameters_len = 1,
-                                     .return_type = hl_ReturnType_String
+                                     .return_type = hl_ValueType_String
                                     };
   hl_call_host_function(&host_call); 
   return hl_get_host_return_value_as_String();
@@ -367,7 +367,7 @@ hl_ReturnValue *round_trip_host_byte_chunks(const hl_FunctionCall *params) {
   }
 
   hl_Parameter host_param = {
-      .tag = hl_ParameterType_ByteChunks,
+      .tag = hl_ValueType_ByteChunks,
       .value = {.ByteChunks = input},
   };
 
@@ -375,7 +375,7 @@ hl_ReturnValue *round_trip_host_byte_chunks(const hl_FunctionCall *params) {
       .function_name = "HostEchoByteChunks",
       .parameters = &host_param,
       .parameters_len = 1,
-      .return_type = hl_ReturnType_ByteChunks,
+      .return_type = hl_ValueType_ByteChunks,
   };
   hl_call_host_function(&host_call);
 
@@ -409,7 +409,7 @@ hl_ReturnValue *retain_host_byte_chunks(const hl_FunctionCall *params) {
       .function_name = "HostEchoByteChunks",
       .parameters = params->parameters,
       .parameters_len = 1,
-      .return_type = hl_ReturnType_ByteChunks,
+      .return_type = hl_ValueType_ByteChunks,
   };
   hl_call_host_function(&host_call);
 
@@ -461,7 +461,7 @@ hl_ReturnValue *stash_host_return_and_error(const hl_FunctionCall *params) {
       .function_name = "HostInt",
       .parameters = NULL,
       .parameters_len = 0,
-      .return_type = hl_ReturnType_Int,
+      .return_type = hl_ValueType_Int,
   };
   hl_call_host_function(&host_call);
   hl_set_error(hl_ErrorCode_GuestError, "C dispatch error");
@@ -520,7 +520,7 @@ void hyperlight_main(void)
     HYPERLIGHT_REGISTER_FUNCTION("Echo", echo);
     // HYPERLIGHT_REGISTER_FUNCTION macro does not work for functions that return VecBytes,
     // so we use hl_register_function_definition directly
-    hl_register_function_definition("SetByteArrayToZero", set_byte_array_to_zero, 1, (hl_ParameterType[]){hl_ParameterType_VecBytes}, hl_ReturnType_VecBytes);
+    hl_register_function_definition("SetByteArrayToZero", set_byte_array_to_zero, 1, (hl_ValueType[]){hl_ValueType_VecBytes}, hl_ValueType_VecBytes);
     HYPERLIGHT_REGISTER_FUNCTION("GuestMethod1", guest_function);
     HYPERLIGHT_REGISTER_FUNCTION("PrintOutput", print_output);
     HYPERLIGHT_REGISTER_FUNCTION("CheckLibcStubs", check_libc_stubs);
@@ -548,22 +548,22 @@ void hyperlight_main(void)
     HYPERLIGHT_REGISTER_FUNCTION("SetStatic", set_static);
     // HYPERLIGHT_REGISTER_FUNCTION macro does not work for functions that return VecBytes,
     // so we use hl_register_function_definition directly
-    hl_register_function_definition("GetSizePrefixedBuffer", get_size_prefixed_buffer, 1, (hl_ParameterType[]){hl_ParameterType_VecBytes}, hl_ReturnType_VecBytes);
+    hl_register_function_definition("GetSizePrefixedBuffer", get_size_prefixed_buffer, 1, (hl_ValueType[]){hl_ValueType_VecBytes}, hl_ValueType_VecBytes);
     HYPERLIGHT_REGISTER_FUNCTION("GuestAbortWithCode", guest_abort_with_code);
     HYPERLIGHT_REGISTER_FUNCTION("GuestAbortWithMessage", guest_abort_with_msg);
     HYPERLIGHT_REGISTER_FUNCTION("ExecuteOnStack", execute_on_stack);
     HYPERLIGHT_REGISTER_FUNCTION("LogMessage", log_message);
     // HYPERLIGHT_REGISTER_FUNCTION macro does not work for functions that return VecBytes,
     // so we use hl_register_function_definition directly
-    hl_register_function_definition("24K_in_8K_out", twenty_four_k_in_eight_k_out, 1, (hl_ParameterType[]){hl_ParameterType_VecBytes}, hl_ReturnType_VecBytes);
-    hl_register_function_definition("RoundTripHostByteChunks", round_trip_host_byte_chunks, 1, (hl_ParameterType[]){hl_ParameterType_ByteChunks}, hl_ReturnType_ByteChunks);
-    hl_register_function_definition("RetainHostByteChunks", retain_host_byte_chunks, 1, (hl_ParameterType[]){hl_ParameterType_ByteChunks}, hl_ReturnType_Int);
-    hl_register_function_definition("ReadRetainedHostByteChunks", read_retained_host_byte_chunks, 0, (hl_ParameterType[]){0}, hl_ReturnType_ByteChunks);
-    hl_register_function_definition("ReleaseHostByteChunks", release_host_byte_chunks, 0, (hl_ParameterType[]){0}, hl_ReturnType_Int);
-    hl_register_function_definition("ReturnNull", return_null, 0, (hl_ParameterType[]){0}, hl_ReturnType_Void);
-    hl_register_function_definition("ReturnNullWithError", return_null_with_error, 0, (hl_ParameterType[]){0}, hl_ReturnType_Void);
-    hl_register_function_definition("ReturnValueWithError", return_value_with_error, 0, (hl_ParameterType[]){0}, hl_ReturnType_VecBytes);
-    hl_register_function_definition("StashHostReturnAndError", stash_host_return_and_error, 0, (hl_ParameterType[]){0}, hl_ReturnType_Void);
+    hl_register_function_definition("24K_in_8K_out", twenty_four_k_in_eight_k_out, 1, (hl_ValueType[]){hl_ValueType_VecBytes}, hl_ValueType_VecBytes);
+    hl_register_function_definition("RoundTripHostByteChunks", round_trip_host_byte_chunks, 1, (hl_ValueType[]){hl_ValueType_ByteChunks}, hl_ValueType_ByteChunks);
+    hl_register_function_definition("RetainHostByteChunks", retain_host_byte_chunks, 1, (hl_ValueType[]){hl_ValueType_ByteChunks}, hl_ValueType_Int);
+    hl_register_function_definition("ReadRetainedHostByteChunks", read_retained_host_byte_chunks, 0, (hl_ValueType[]){0}, hl_ValueType_ByteChunks);
+    hl_register_function_definition("ReleaseHostByteChunks", release_host_byte_chunks, 0, (hl_ValueType[]){0}, hl_ValueType_Int);
+    hl_register_function_definition("ReturnNull", return_null, 0, (hl_ValueType[]){0}, hl_ValueType_Void);
+    hl_register_function_definition("ReturnNullWithError", return_null_with_error, 0, (hl_ValueType[]){0}, hl_ValueType_Void);
+    hl_register_function_definition("ReturnValueWithError", return_value_with_error, 0, (hl_ValueType[]){0}, hl_ValueType_VecBytes);
+    hl_register_function_definition("StashHostReturnAndError", stash_host_return_and_error, 0, (hl_ValueType[]){0}, hl_ValueType_Void);
     HYPERLIGHT_REGISTER_FUNCTION("ReadStashedHostReturn", read_stashed_host_return);
 }
 

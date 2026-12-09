@@ -66,8 +66,9 @@ must be regenerated.
 ABI 13 requires config v7. Regenerate earlier snapshots. The guest ABI and
 memory-layer encoding are unchanged.
 
-ABI 14 requires config v8. Regenerate earlier snapshots. The guest ABI and
-memory-layer encoding are unchanged.
+ABI 14 requires config v8. A call lists its return types in order, and a
+result lists its values. Rebuild guests and regenerate earlier snapshots. The
+memory-layer encoding is unchanged.
 
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.

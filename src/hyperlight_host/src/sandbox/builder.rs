@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hyperlight_common::func::{ParameterTuple, SupportedReturnType};
+use hyperlight_common::func::ValueTuple;
 use tracing_core::LevelFilter;
 
 use crate::func::HostFunction;
@@ -272,7 +272,7 @@ impl SandboxBuilder {
     ///
     /// Note: registering under the name `HostPrint` overrides guest printing.
     /// Prefer [`Self::host_print`], which checks the signature at compile time.
-    pub fn host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+    pub fn host_function<Args: ValueTuple, Output: ValueTuple>(
         mut self,
         name: impl AsRef<str>,
         host_func: impl Into<HostFunction<Output, Args>>,
@@ -282,7 +282,7 @@ impl SandboxBuilder {
 
         let entry = FunctionEntry {
             function: func,
-            parameter_types: Args::TYPE,
+            parameter_types: Args::TYPES,
             return_types: Output::TYPES,
         };
 

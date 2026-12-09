@@ -13,5 +13,8 @@ pub use parameter::*;
 mod return_value;
 pub use return_value::*;
 
+mod value;
+pub use value::*;
+
 mod vec;
 pub use vec::*;

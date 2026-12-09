@@ -161,12 +161,12 @@ fn zeroed_vec(length: usize, what: &str) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::PendingMessage;
     use hyperlight_common::virtq::{BufferChainBuilder, MemOps, RingProducer};
 
     use super::*;
+    use crate::func::ValueTuple;
     use crate::mem::virtq::tests::TestCase;
 
     /// Submit `message` as readable descriptors of `lens` bytes and poll it.
@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn result() -> FunctionCallResult {
-        FunctionCallResult::new(Ok(ReturnValue::UInt(17)))
+        FunctionCallResult::new(Ok(17u32.into_value()))
     }
 
     #[test]
@@ -369,7 +369,7 @@ mod tests {
         let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
         let mut buffer = Vec::new();
         let (reader, mut writer) = stream::new();
-        let result = FunctionCallResult::new(Ok(ReturnValue::StreamReader(reader)));
+        let result = FunctionCallResult::new(Ok(reader.into_value()));
         let pending = PendingMessage::new_result(result, 7, &mut mux).unwrap();
 
         assert!(try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());

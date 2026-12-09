@@ -2,9 +2,9 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use super::utils::for_each_tuple;
-use super::{Error, ParameterTuple, ResultType, SupportedReturnType};
+use super::{Error, ResultType, ValueTuple};
 
-pub trait Function<Output: SupportedReturnType, Args: ParameterTuple, E: From<Error>> {
+pub trait Function<Output: ValueTuple, Args: ValueTuple, E: From<Error>> {
     fn call(&self, args: Args) -> Result<Output, E>;
 }
 
@@ -13,7 +13,7 @@ macro_rules! impl_function {
         impl<F, R, E, $($P),*> Function<R::ReturnType, ($($P,)*), E> for F
         where
             F: Fn($($P),*) -> R,
-            ($($P,)*): ParameterTuple,
+            ($($P,)*): ValueTuple,
             R: ResultType<E>,
             E: From<Error> + core::fmt::Debug,
         {

@@ -379,7 +379,7 @@ enum PendingBody {
 impl<'a> PendingMessage<'a> {
     /// Own `call` and prepare its reader transfers for publication as `cid`.
     pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        call.expected_return_type.check_supported()?;
+        FunctionCall::check_return_types(&call.return_types)?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
         let body = PendingBody::Call { call, cid, xfers };

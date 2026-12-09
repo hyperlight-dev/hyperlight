@@ -37,7 +37,7 @@ impl Parse for NameArg {
 ///
 /// The function arguments must be supported parameter types, and the return type must be
 /// a supported return type or a `Result<T, HyperlightGuestError>` with T being a supported
-/// return type. Guest functions take at most 32 parameters, the limit `ParameterTuple` sets.
+/// return type. Guest functions take at most 32 parameters, the limit `ValueTuple` sets.
 ///
 /// # Note
 /// The function will be registered with the host at program initialization regardless of
@@ -191,12 +191,12 @@ pub fn main(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// use hyperlight_guest::error::Result;
 /// use hyperlight_guest::bail;
 /// use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-/// use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+/// use hyperlight_common::flatbuffer_wrappers::function_types::{Value, Values, smallvec};
 /// #[dispatch]
-/// fn dispatch(fc: FunctionCall) -> Result<ReturnValue> {
+/// fn dispatch(fc: FunctionCall) -> Result<Values> {
 ///     let name = &fc.function_name;
 ///     if name == "greet" {
-///         return Ok(ReturnValue::String("Hello, world!".into()));
+///         return Ok(smallvec![Value::String("Hello, world!".into())]);
 ///     }
 ///     bail!("Unknown function: {name}");
 /// }
@@ -228,9 +228,9 @@ pub fn dispatch(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
         const _: () = {
             mod wrapper {
-                use #crate_name::__private::{FunctionCall, HyperlightGuestError, ReturnValue};
+                use #crate_name::__private::{FunctionCall, HyperlightGuestError, Values};
                 #[unsafe(no_mangle)]
-                pub fn guest_dispatch_function(function_call: FunctionCall) -> ::core::result::Result<ReturnValue, HyperlightGuestError> {
+                pub fn guest_dispatch_function(function_call: FunctionCall) -> ::core::result::Result<Values, HyperlightGuestError> {
                     super::#ident(function_call)
                 }
             }

@@ -9,7 +9,7 @@ use core::result;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
-    FunctionCallResult, ParameterValue, ReturnType, ReturnValue, max_result_len,
+    FunctionCallResult, ValueType, Values, max_result_len,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::layout::scratch_transport_end_gva;
@@ -89,7 +89,7 @@ enum ReplyCapacity {
 
 impl ReplyCapacity {
     /// Select reply capacity for a host function returning values of `types` in order.
-    fn for_return_types(types: &[ReturnType]) -> Self {
+    fn for_return_types(types: &[ValueType]) -> Self {
         match max_result_len(types) {
             Some(len) => Self::Bounded((MsgHeader::SIZE + len).max(G2H_LOWER_SLOT_SIZE)),
             None => Self::Available,
@@ -178,8 +178,8 @@ impl GuestContext {
     /// Call a host function via the G2H virtqueue.
     ///
     /// `return_types` lists the type of each returned value in order, as
-    /// [`SupportedReturnType::TYPES`] does. They declare the return type and
-    /// size the reply. A lone `Tuple` declares a tuple of unknown elements.
+    /// [`ValueTuple::TYPES`] does. They declare the returned values and size
+    /// the reply.
     ///
     /// Slot-aligned external values use a separate readable region. The same
     /// chain carries bounded writable buffers for the response.
@@ -189,24 +189,18 @@ impl GuestContext {
     /// Returns an error when encoding, queue submission, host dispatch,
     /// or response validation fails.
     ///
-    /// [`SupportedReturnType::TYPES`]: hyperlight_common::func::SupportedReturnType::TYPES
+    /// [`ValueTuple::TYPES`]: hyperlight_common::func::ValueTuple::TYPES
     pub fn call_host_function(
         &mut self,
         function_name: &str,
-        parameters: Option<Vec<ParameterValue>>,
-        return_types: &[ReturnType],
-    ) -> Result<ReturnValue> {
-        let return_type = match return_types {
-            [] => ReturnType::Void,
-            [ty] => *ty,
-            _ => ReturnType::Tuple,
-        };
-
+        parameters: Values,
+        return_types: &[ValueType],
+    ) -> Result<Values> {
         let fc = FunctionCall::new(
             function_name.into(),
             parameters,
             FunctionCallType::Host,
-            return_type,
+            return_types,
         );
 
         let cid = self.allocate_cid();
@@ -844,20 +838,20 @@ mod tests {
 
     #[test]
     fn small_scalar_tuple_reply_fits_a_lower_slot() {
-        let cap = ReplyCapacity::for_return_types(&[ReturnType::UInt, ReturnType::Bool]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::UInt, ValueType::Bool]);
         assert_matches!(cap, ReplyCapacity::Bounded(G2H_LOWER_SLOT_SIZE));
     }
 
     #[test]
     fn large_scalar_tuple_reply_reserves_its_largest_encoding() {
         // The header, the result tag, the count, then 32 tags and 10-byte varints.
-        let cap = ReplyCapacity::for_return_types(&[ReturnType::ULong; 32]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::ULong; 32]);
         assert_matches!(cap, ReplyCapacity::Bounded(370));
     }
 
     #[test]
     fn tuple_reply_with_bytes_takes_available_capacity() {
-        let cap = ReplyCapacity::for_return_types(&[ReturnType::VecBytes, ReturnType::UInt]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::VecBytes, ValueType::UInt]);
         assert_matches!(cap, ReplyCapacity::Available);
     }
 }

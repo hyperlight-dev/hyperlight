@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
-    FunctionCallResult, ParameterType, ReturnValue,
+    FunctionCallResult, ValueType, Values,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
@@ -23,13 +23,13 @@ core::arch::global_asm!(
 );
 
 #[tracing::instrument(skip_all, parent = tracing::Span::current(), level= "Trace")]
-fn guest_dispatch_function_default(function_call: FunctionCall) -> Result<ReturnValue> {
+fn guest_dispatch_function_default(function_call: FunctionCall) -> Result<Values> {
     let name = &function_call.function_name;
     bail!(ErrorCode::GuestFunctionNotFound => "No handler found for function call: {name:#?}");
 }
 
 #[instrument(skip_all, level = "Info")]
-pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<ReturnValue> {
+pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<Values> {
     // Validate this is a Guest Function Call
     if function_call.function_call_type() != FunctionCallType::Guest {
         return Err(HyperlightGuestError::new(
@@ -48,12 +48,8 @@ pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<ReturnV
     if let Some(registered_function_definition) =
         unsafe { (*(&raw const REGISTERED_GUEST_FUNCTIONS)).get(&function_call.function_name) }
     {
-        let function_call_parameter_types: Vec<ParameterType> = function_call
-            .parameters
-            .iter()
-            .flatten()
-            .map(|p| p.into())
-            .collect();
+        let function_call_parameter_types: Vec<ValueType> =
+            function_call.parameters.iter().map(|p| p.into()).collect();
 
         // Verify that the function call has the correct parameter types and length.
         registered_function_definition.verify_parameters(&function_call_parameter_types)?;
@@ -63,7 +59,7 @@ pub(crate) fn call_guest_function(function_call: FunctionCall) -> Result<ReturnV
         // The given function is not registered. The guest should implement a function called
         // guest_dispatch_function to handle this.
         unsafe extern "Rust" {
-            fn guest_dispatch_function(function_call: FunctionCall) -> Result<ReturnValue>;
+            fn guest_dispatch_function(function_call: FunctionCall) -> Result<Values>;
         }
 
         unsafe { guest_dispatch_function(function_call) }

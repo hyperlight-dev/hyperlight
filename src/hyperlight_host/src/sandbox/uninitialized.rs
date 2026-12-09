@@ -12,8 +12,8 @@ use tracing_core::LevelFilter;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::Snapshot;
 use super::uninitialized_evolve::initialize_sandbox;
+use crate::func::ValueTuple;
 use crate::func::host_functions::{HostFunction, register_host_function};
-use crate::func::{ParameterTuple, SupportedReturnType};
 #[cfg(feature = "build-metadata")]
 use crate::log_build_details;
 use crate::mem::mgr::SandboxMemoryManager;
@@ -235,7 +235,7 @@ impl UninitializedSandbox {
     }
 
     /// Registers a host function that the guest can call.
-    pub fn register<Args: ParameterTuple, Output: SupportedReturnType>(
+    pub fn register<Args: ValueTuple, Output: ValueTuple>(
         &mut self,
         name: impl AsRef<str>,
         host_func: impl Into<HostFunction<Output, Args>>,
@@ -288,9 +288,10 @@ mod tests {
     use std::{fs, thread};
 
     use crossbeam_queue::ArrayQueue;
-    use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnValue};
+    use hyperlight_common::flatbuffer_wrappers::function_types::{Value, Values};
     use hyperlight_testing::simple_guest_as_pathbuf;
 
+    use crate::func::ValueTuple;
     use crate::sandbox::SandboxConfiguration;
     use crate::sandbox::uninitialized::GuestBinary;
     use crate::{Result, Sandbox, UninitializedSandbox, new_error};
@@ -390,10 +391,10 @@ mod tests {
 
             let res = host_funcs
                 .unwrap()
-                .call_host_function("test0", vec![ParameterValue::Int(1)])
+                .call_host_function("test0", 1i32.into_value())
                 .unwrap();
 
-            assert_eq!(res, ReturnValue::Int(2));
+            assert_eq!(res.as_slice(), [Value::Int(2)]);
         }
 
         // multiple parameters register + call
@@ -415,13 +416,10 @@ mod tests {
 
             let res = host_funcs
                 .unwrap()
-                .call_host_function(
-                    "test1",
-                    vec![ParameterValue::Int(1), ParameterValue::Int(2)],
-                )
+                .call_host_function("test1", (1i32, 2i32).into_value())
                 .unwrap();
 
-            assert_eq!(res, ReturnValue::Int(3));
+            assert_eq!(res.as_slice(), [Value::Int(3)]);
         }
 
         // incorrect arguments register + call
@@ -446,7 +444,9 @@ mod tests {
 
             assert!(host_funcs.is_ok());
 
-            let res = host_funcs.unwrap().call_host_function("test2", vec![]);
+            let res = host_funcs
+                .unwrap()
+                .call_host_function("test2", Values::new());
             assert!(res.is_err());
         }
 
@@ -464,7 +464,9 @@ mod tests {
 
             assert!(host_funcs.is_ok());
 
-            let res = host_funcs.unwrap().call_host_function("test4", vec![]);
+            let res = host_funcs
+                .unwrap()
+                .call_host_function("test4", Values::new());
             assert!(res.is_err());
         }
     }
@@ -1098,13 +1100,10 @@ mod tests {
                 .expect("Failed to lock host funcs");
 
             let result = host_funcs
-                .call_host_function(
-                    "CustomAdd",
-                    vec![ParameterValue::Int(10), ParameterValue::Int(20)],
-                )
+                .call_host_function("CustomAdd", (10i32, 20i32).into_value())
                 .expect("Failed to call CustomAdd");
 
-            assert_eq!(result, ReturnValue::Int(30));
+            assert_eq!(result.as_slice(), [Value::Int(30)]);
         }
 
         // Test 8: Create snapshot from existing sandbox
