@@ -1621,6 +1621,20 @@ fn async_function_returns_its_token() {
     assert_eq!(token, WitToken(7));
 }
 
+#[test]
+fn exports_wrapper_runs_async_calls_on_another_thread() {
+    let mut sb = wit_sandbox();
+
+    let ret = std::thread::spawn(move || {
+        sb.block_on(|sh| async { GuestStreams::async_primitive(sh, 5).await })
+    })
+    .join()
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(ret, 5);
+}
+
 mod stream_params_named_like_generated_locals {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"
