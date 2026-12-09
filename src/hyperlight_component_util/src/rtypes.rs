@@ -335,7 +335,7 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
         Value::Record(_) => panic!("record not at top level of valtype"),
         Value::Tuple(vts) => {
             let vts = vts.iter().map(|vt| emit_value(s, vt)).collect::<Vec<_>>();
-            quote! { (#(#vts),*) }
+            quote! { (#(#vts,)*) }
         }
         Value::Flags(_) => panic!("flags not at top level of valtype"),
         Value::Variant(_) => panic!("flags not at top level of valtype"),

@@ -281,7 +281,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 let #inid = &#id[0..];
                 let mut #len = 0;
                 #(#vtuns)*
-                ((#(#ns),*), #len)
+                ((#(#ns,)*), #len)
             }
         }
         Value::Flags(_) => panic!("flags not at top level of valtype"),
@@ -608,8 +608,6 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),
-        // rtypes emits a one-element tuple as `(T)`, which is `T`.
-        Value::Tuple(vts) if vts.len() == 1 => emit_hl_marshal_value(s, id, &vts[0]),
         Value::Tuple(vts) => {
             let retid = format_ident!("{}_tuple", id);
             let inid = format_ident!("{}_elem", id);
@@ -1017,12 +1015,10 @@ fn is_future_value(vt: &Value) -> bool {
     }
 }
 
-/// Look through the aliases and one-element tuples around `vt`, which have the Rust type of the
-/// value that they hold.
+/// Look through the aliases around `vt`, which have the Rust type of the value that they hold.
 fn unwrap_value<'v, 'a>(vt: &'v Value<'a>) -> &'v Value<'a> {
     match vt {
         Value::Var(_, vt) => unwrap_value(vt),
-        Value::Tuple(vts) if vts.len() == 1 => unwrap_value(&vts[0]),
         vt => vt,
     }
 }

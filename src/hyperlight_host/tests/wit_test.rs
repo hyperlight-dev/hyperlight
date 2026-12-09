@@ -1173,6 +1173,35 @@ mod alias_used_across_interfaces {
     });
 }
 
+mod one_element_tuples {
+    use super::Negative;
+
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:one-element-tuple;
+
+            interface single {
+                f: func(x: tuple<u16>) -> tuple<u16>;
+            }
+
+            world w {
+                import single;
+                export single;
+            }
+        "#,
+        world: "w",
+    });
+
+    #[allow(dead_code)]
+    struct Host;
+
+    impl test::one_element_tuple::Single<Negative> for Host {
+        fn f(&mut self, x: (u16,)) -> (u16,) {
+            x
+        }
+    }
+}
+
 mod deeply_nested {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"

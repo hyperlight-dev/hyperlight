@@ -86,8 +86,6 @@ encoded value and ends the stream. A `future` without a payload carries `()`.
 | `list<u8>` | The bytes |
 | Other types | The encoding in [Values](#values) |
 
-A one-element tuple payload encodes as its element.
-
 The first three encodings match `FutureValue`. A value is at most `MAX_VALUE`
 bytes. Bytes that do not encode exactly one value fail the read. Payloads cannot
 hold borrows, streams or futures. The C# generator and the hyperlight-wasm
