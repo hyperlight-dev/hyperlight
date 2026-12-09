@@ -720,6 +720,17 @@ fn emit_extern_decl<'a, 'b, 'c>(
     match &ed.desc {
         ExternDesc::CoreModule(_) => panic!("core module (im/ex)ports are not supported"),
         ExternDesc::Func(ft) => {
+            if ft.async_ {
+                if s.is_wasmtime_guest {
+                    panic!("async functions are not supported in wasmtime guest bindings");
+                }
+
+                // An async call returns a future of its result, whose payload cannot carry readers.
+                if ft.result.as_ref().is_some_and(crate::hl::has_stream) {
+                    panic!("async function results cannot hold streams or futures");
+                }
+            }
+
             let mut s = s.push_origin(origin_was_export, ed.kebab_name);
             let make_future_if_async = |toks| {
                 if ft.async_ {
