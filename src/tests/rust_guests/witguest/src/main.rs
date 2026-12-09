@@ -426,3 +426,34 @@ mod world_level_resources {
         world: "w",
     });
 }
+
+mod imported_resources_using_other_types {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:resource-args;
+
+            interface clock {
+                type duration = u64;
+            }
+
+            interface types {
+                use clock.{duration};
+
+                resource fields {
+                    constructor();
+                }
+
+                resource request {
+                    constructor(headers: fields);
+                    headers: func() -> fields;
+                    timeout: func() -> duration;
+                }
+            }
+
+            world w {
+                import types;
+            }
+        "#,
+        world: "w",
+    });
+}
