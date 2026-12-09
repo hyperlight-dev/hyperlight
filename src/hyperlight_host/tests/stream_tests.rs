@@ -1536,3 +1536,29 @@ fn async_function_returns_its_token() {
 
     assert_eq!(token, WitToken(7));
 }
+
+mod stream_params_named_like_generated_locals {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:stream-param-names;
+
+            interface types {
+                resource res;
+            }
+
+            interface names {
+                use types.{res};
+
+                stream-i: func(i: stream<u8>);
+                future-hl-encode: func(hl-encode: future<res>);
+                future-hl-table: func(hl-table: future<res>);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
+    });
+}
