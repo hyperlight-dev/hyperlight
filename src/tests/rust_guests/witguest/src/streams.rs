@@ -193,6 +193,11 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
         let value = <Host as HostStreams<Negative>>::wait_gate(SyncHandle::new());
         future::produce(async move { Ok::<_, Infallible>(value.await) })
     }
+
+    fn async_make_token_on_host(&mut self, value: u32) -> FutureReader<HostToken> {
+        let token = <Host as HostStreams<Negative>>::async_make_token(SyncHandle::new(), value);
+        future::produce(async move { Ok::<_, Infallible>(token.await) })
+    }
 }
 
 #[allow(refining_impl_trait)]
