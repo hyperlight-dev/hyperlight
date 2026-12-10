@@ -733,6 +733,14 @@ fn emit_extern_decl<'a, 'b, 'c>(
                 if ft.result.as_ref().is_some_and(crate::hl::has_stream) {
                     panic!("async function results cannot hold streams or futures");
                 }
+
+                // A lend ends when the call returns its future, but the task that runs the
+                // function outlives the call.
+                if ft.params.iter().any(|p| crate::hl::has_borrow(&p.ty)) {
+                    panic!(
+                        "async function parameters cannot hold borrows, including a method's self"
+                    );
+                }
             }
 
             let mut s = s.push_origin(origin_was_export, ed.kebab_name);
