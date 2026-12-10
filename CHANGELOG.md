@@ -56,6 +56,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 
+### Fixed
+* Fix undefined behavior when a guest passes an invalid `char` to a host function from the component bindings. The host function panics instead, as on other malformed input.
+
 ## [v0.20.0] - 2026-12-09
 
 ### Added
