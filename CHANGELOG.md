@@ -6,7 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 * Add guest libc `getentropy` backed by `RDRAND` on x86-64 and `RNDR` on
-  AArch64. Unavailable hardware entropy returns `ENOSYS`.
+  AArch64, with an opt-in host OS cryptographic RNG fallback through
+  `HostGetEntropy`.
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.

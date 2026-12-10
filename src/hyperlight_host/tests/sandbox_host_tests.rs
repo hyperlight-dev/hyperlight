@@ -9,7 +9,7 @@ use hyperlight_common::func::Bytes;
 #[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
 use hyperlight_host::{HyperlightError, Result, Sandbox, SandboxBuilder, new_error};
-use hyperlight_testing::simple_guest_as_pathbuf;
+use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
 
 pub mod common; // pub to disable dead_code warning
 use crate::common::{
@@ -28,9 +28,59 @@ fn libc_stubs_handle_empty_writes_and_clock_outputs() {
 #[test]
 fn guest_getentropy_fills_buffer() {
     with_c_sandbox(|mut sandbox| {
-        let supported: bool = sandbox.call("CheckGetentropy", ()).unwrap();
-        assert!(supported, "Guest hardware RNG is unavailable");
+        let filled: bool = sandbox.call("CheckGetentropy", ()).unwrap();
+        assert!(filled, "Guest entropy is unavailable");
     });
+}
+
+#[test]
+fn guest_host_entropy_fills_buffer() {
+    with_c_sandbox_from(
+        |builder| builder.host_getentropy(),
+        |mut sandbox| {
+            let result: i32 = sandbox.call("CheckHostGetentropy", true).unwrap();
+            assert_eq!(result, 0);
+        },
+    );
+}
+
+#[test]
+fn guest_host_entropy_is_not_registered_by_default() {
+    let mut sandbox = SandboxBuilder::from_file(c_simple_guest_as_pathbuf())
+        .build()
+        .unwrap();
+    let result: i32 = sandbox.call("CheckHostGetentropy", false).unwrap();
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn guest_host_entropy_failure_preserves_buffer() {
+    with_c_sandbox_from(
+        |builder| {
+            builder.host_function("HostGetEntropy", |_len: i32| -> Result<Vec<u8>> {
+                Err(new_error!("entropy source unavailable"))
+            })
+        },
+        |mut sandbox| {
+            let result: i32 = sandbox.call("CheckHostGetentropy", false).unwrap();
+            assert_eq!(result, 0);
+        },
+    );
+}
+
+#[test]
+fn guest_host_entropy_rejects_bad_response_lengths() {
+    for len in [0, 255, 257] {
+        with_c_sandbox_from(
+            |builder| {
+                builder.host_function("HostGetEntropy", move |_requested: i32| vec![0x42u8; len])
+            },
+            |mut sandbox| {
+                let result: i32 = sandbox.call("CheckHostGetentropy", false).unwrap();
+                assert_eq!(result, 0);
+            },
+        );
+    }
 }
 
 #[test]
