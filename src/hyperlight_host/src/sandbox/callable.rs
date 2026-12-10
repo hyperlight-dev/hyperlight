@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::Context;
+use std::task::{Context, Waker};
 use std::{mem, ptr};
 
 use hyperlight_common::access::SyncHandle;
@@ -47,32 +47,59 @@ type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// tasks after its own future. A plain [`BlockOn::block_on`] does not poll them.
 #[derive(Clone, Default)]
 pub struct HostTasks {
-    tasks: Arc<Mutex<Vec<Task>>>,
+    queue: Arc<Mutex<Queue>>,
+}
+
+/// The tasks of a [`HostTasks`], and the waker of its last poll.
+#[derive(Default)]
+struct Queue {
+    tasks: Vec<Task>,
+    waker: Option<Waker>,
 }
 
 impl HostTasks {
-    /// Add `task`, which the next [`poll`](Self::poll) polls.
+    /// Add `task`, which the next [`poll`](Self::poll) polls, and wake the last poll's waker.
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.lock().push(Box::pin(task));
+        let mut queue = self.lock();
+        queue.tasks.push(Box::pin(task));
+        let waker = queue.waker.take();
+        drop(queue);
+
+        // A waker can reenter, so it wakes after the lock.
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Poll each task once, and drop the tasks that complete.
     ///
-    /// The tasks run without the lock held, so a task can spawn another. The next poll polls it.
+    /// The next [`spawn`](Self::spawn) wakes the waker of `cx`. The tasks run without the lock
+    /// held, so a task can spawn another. The next poll polls it.
     pub fn poll(&self, cx: &mut Context<'_>) {
-        let mut tasks = mem::take(&mut *self.lock());
+        let mut queue = self.lock();
+
+        let replaced = match &mut queue.waker {
+            Some(waker) if waker.will_wake(cx.waker()) => None,
+            slot => slot.replace(cx.waker().clone()),
+        };
+
+        let mut tasks = mem::take(&mut queue.tasks);
+        drop(queue);
+
+        // A waker can reenter when it drops, so the replaced one drops after the lock.
+        drop(replaced);
 
         tasks.retain_mut(|task| task.as_mut().poll(cx).is_pending());
 
         // Tasks spawned during the polls follow the older ones.
-        let mut spawned = self.lock();
-        tasks.append(&mut spawned);
-        *spawned = tasks;
+        let mut queue = self.lock();
+        tasks.append(&mut queue.tasks);
+        queue.tasks = tasks;
     }
 
-    /// Lock the task list. A poisoned lock stays usable, since a panic leaves the list valid.
-    fn lock(&self) -> MutexGuard<'_, Vec<Task>> {
-        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Lock the queue. A poisoned lock stays usable, since a panic leaves the queue valid.
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -130,7 +157,7 @@ pub fn lock_table<T>(table: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 mod tests {
     use std::future::pending;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::Waker;
+    use std::task::Wake;
     use std::thread;
 
     use super::*;
@@ -140,6 +167,16 @@ mod tests {
         Context::from_waker(Waker::noop())
     }
 
+    /// A waker that records that it woke.
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn poll_drops_complete_tasks() {
         let tasks = HostTasks::default();
@@ -147,7 +184,7 @@ mod tests {
 
         tasks.poll(&mut noop_context());
 
-        assert!(tasks.lock().is_empty());
+        assert!(tasks.lock().tasks.is_empty());
     }
 
     #[test]
@@ -157,7 +194,7 @@ mod tests {
 
         tasks.poll(&mut noop_context());
 
-        assert_eq!(tasks.lock().len(), 1);
+        assert_eq!(tasks.lock().tasks.len(), 1);
     }
 
     #[test]
@@ -176,7 +213,32 @@ mod tests {
 
         tasks.poll(&mut noop_context());
         assert!(ran.load(Ordering::Relaxed));
-        assert!(tasks.lock().is_empty());
+        assert!(tasks.lock().tasks.is_empty());
+    }
+
+    #[test]
+    fn a_task_spawned_during_a_poll_wakes_the_poll() {
+        let tasks = HostTasks::default();
+        let spawner = tasks.clone();
+        tasks.spawn(async move { spawner.spawn(async {}) });
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+
+        tasks.poll(&mut Context::from_waker(&waker));
+
+        assert!(flag.0.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_task_spawned_after_a_poll_wakes_the_poll() {
+        let tasks = HostTasks::default();
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        tasks.poll(&mut Context::from_waker(&waker));
+
+        tasks.spawn(async {});
+
+        assert!(flag.0.load(Ordering::Relaxed));
     }
 
     #[test]
