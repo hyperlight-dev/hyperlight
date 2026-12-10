@@ -3,11 +3,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnValue};
+use hyperlight_common::flatbuffer_wrappers::function_types::Values;
 use hyperlight_common::for_each_tuple;
 use hyperlight_common::func::{Error as FuncError, Function, ResultType};
 
-use super::{ParameterTuple, SupportedReturnType};
+use super::ValueTuple;
 #[allow(deprecated)]
 use crate::sandbox::UninitializedSandbox;
 use crate::sandbox::host_funcs::FunctionEntry;
@@ -17,7 +17,7 @@ use crate::{HyperlightError, Result, new_error};
 ///
 pub trait Registerable {
     /// Register a primitive host function
-    fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+    fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
@@ -25,7 +25,7 @@ pub trait Registerable {
 }
 #[allow(deprecated)]
 impl Registerable for UninitializedSandbox {
-    fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+    fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
@@ -37,8 +37,8 @@ impl Registerable for UninitializedSandbox {
 
         let entry = FunctionEntry {
             function: hf.into().into(),
-            parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            parameter_types: Args::TYPES,
+            return_types: Output::TYPES,
         };
 
         (*hfs).register_host_function(name.to_string(), entry);
@@ -66,7 +66,7 @@ impl Registerable for UninitializedSandbox {
 /// semantically safe as long as the first host-function invocation
 /// happens after registration completes.
 impl Registerable for crate::Sandbox {
-    fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+    fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
@@ -78,8 +78,8 @@ impl Registerable for crate::Sandbox {
 
         let entry = FunctionEntry {
             function: hf.into().into(),
-            parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            parameter_types: Args::TYPES,
+            return_types: Output::TYPES,
         };
 
         (*hfs).register_host_function(name.to_string(), entry);
@@ -93,15 +93,15 @@ impl Registerable for crate::Sandbox {
 }
 
 impl Registerable for crate::HostFunctions {
-    fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+    fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> Result<()> {
         let entry = FunctionEntry {
             function: hf.into().into(),
-            parameter_types: Args::TYPE,
-            return_type: Output::TYPE,
+            parameter_types: Args::TYPES,
+            return_types: Output::TYPES,
         };
 
         self.inner_mut()
@@ -115,8 +115,8 @@ impl Registerable for crate::HostFunctions {
 #[derive(Clone)]
 pub struct HostFunction<Output, Args>
 where
-    Args: ParameterTuple,
-    Output: SupportedReturnType,
+    Args: ValueTuple,
+    Output: ValueTuple,
 {
     // This is a thin wrapper around a `Function<Output, Args, HyperlightError>`.
     // But unlike `Function<..>` which is a trait, this is a concrete type.
@@ -146,13 +146,13 @@ where
 }
 
 pub(crate) struct TypeErasedHostFunction {
-    func: Box<dyn Fn(Vec<ParameterValue>) -> Result<ReturnValue> + Send + Sync + 'static>,
+    func: Box<dyn Fn(Values) -> Result<Values> + Send + Sync + 'static>,
 }
 
 impl<Args, Output> HostFunction<Output, Args>
 where
-    Args: ParameterTuple,
-    Output: SupportedReturnType,
+    Args: ValueTuple,
+    Output: ValueTuple,
 {
     /// Call the host function with the given arguments.
     pub fn call(&self, args: Args) -> Result<Output> {
@@ -161,7 +161,7 @@ where
 }
 
 impl TypeErasedHostFunction {
-    pub(crate) fn call(&self, args: Vec<ParameterValue>) -> Result<ReturnValue> {
+    pub(crate) fn call(&self, args: Values) -> Result<Values> {
         (self.func)(args)
     }
 }
@@ -169,20 +169,11 @@ impl TypeErasedHostFunction {
 impl From<FuncError> for HyperlightError {
     fn from(e: FuncError) -> Self {
         match e {
-            FuncError::ParameterValueConversionFailure(from, to) => {
-                HyperlightError::ParameterValueConversionFailure(from, to)
+            FuncError::UnexpectedNoOfValues(got, expected) => {
+                HyperlightError::UnexpectedNoOfValues(got, expected)
             }
-            FuncError::ReturnValueConversionFailure(from, to) => {
-                HyperlightError::ReturnValueConversionFailure(from, to)
-            }
-            FuncError::UnexpectedNoOfArguments(got, expected) => {
-                HyperlightError::UnexpectedNoOfArguments(got, expected)
-            }
-            FuncError::UnexpectedParameterValueType(got, expected) => {
-                HyperlightError::UnexpectedParameterValueType(got, expected)
-            }
-            FuncError::UnexpectedReturnValueType(got, expected) => {
-                HyperlightError::UnexpectedReturnValueType(got, expected)
+            FuncError::ValueConversionFailure(from, to) => {
+                HyperlightError::ValueConversionFailure(from, to)
             }
         }
     }
@@ -190,12 +181,12 @@ impl From<FuncError> for HyperlightError {
 
 impl<Args, Output> From<HostFunction<Output, Args>> for TypeErasedHostFunction
 where
-    Args: ParameterTuple,
-    Output: SupportedReturnType,
+    Args: ValueTuple,
+    Output: ValueTuple,
 {
     fn from(func: HostFunction<Output, Args>) -> TypeErasedHostFunction {
         TypeErasedHostFunction {
-            func: Box::new(move |args: Vec<ParameterValue>| {
+            func: Box::new(move |args: Values| {
                 let args = Args::from_value(args)?;
                 Ok(func.call(args)?.into_value())
             }),
@@ -215,7 +206,7 @@ macro_rules! impl_host_function {
         impl<F, R, $($P),*> From<F> for HostFunction<R::ReturnType, ($($P,)*)>
         where
             F: FnMut($($P),*) -> R + Send + 'static,
-            ($($P,)*): ParameterTuple,
+            ($($P,)*): ValueTuple,
             R: ResultType<HyperlightError>,
         {
             fn from(func: F) -> HostFunction<R::ReturnType, ($($P,)*)> {
@@ -234,7 +225,7 @@ macro_rules! impl_host_function {
 for_each_tuple!(impl_host_function);
 
 #[allow(deprecated)]
-pub(crate) fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+pub(crate) fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
     func: impl Into<HostFunction<Output, Args>>,
     sandbox: &mut UninitializedSandbox,
     name: &str,
@@ -243,8 +234,8 @@ pub(crate) fn register_host_function<Args: ParameterTuple, Output: SupportedRetu
 
     let entry = FunctionEntry {
         function: func,
-        parameter_types: Args::TYPE,
-        return_type: Output::TYPE,
+        parameter_types: Args::TYPES,
+        return_types: Output::TYPES,
     };
 
     sandbox

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    ParameterType, ParameterValue, ReturnType, ReturnValue,
-};
+use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::host_function_definition::HostFunctionDefinition;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
 use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
@@ -99,8 +98,8 @@ impl From<&FunctionRegistry> for HostFunctionDetails {
             .iter()
             .map(|(name, entry)| HostFunctionDefinition {
                 function_name: name.clone(),
-                parameter_types: Some(entry.parameter_types.to_vec()),
-                return_type: entry.return_type,
+                parameter_types: Cow::Borrowed(entry.parameter_types),
+                return_types: Cow::Borrowed(entry.return_types),
             })
             .collect();
 
@@ -112,8 +111,8 @@ impl From<&FunctionRegistry> for HostFunctionDetails {
 
 pub struct FunctionEntry {
     pub function: TypeErasedHostFunction,
-    pub parameter_types: &'static [ParameterType],
-    pub return_type: ReturnType,
+    pub parameter_types: &'static [ValueType],
+    pub return_types: &'static [ValueType],
 }
 
 impl FunctionRegistry {
@@ -127,24 +126,24 @@ impl FunctionRegistry {
     pub(crate) fn function_signature(
         &self,
         name: &str,
-    ) -> Option<(&'static [ParameterType], ReturnType)> {
+    ) -> Option<(&'static [ValueType], &'static [ValueType])> {
         self.functions_map
             .get(name)
-            .map(|entry| (entry.parameter_types, entry.return_type))
+            .map(|entry| (entry.parameter_types, entry.return_types))
     }
 
     /// Create a `FunctionRegistry` pre-populated with the default
     /// `HostPrint` function (writes to stdout with green text).
     pub(crate) fn with_default_host_print() -> Self {
+        use crate::func::ValueTuple;
         use crate::func::host_functions::HostFunction;
-        use crate::func::{ParameterTuple, SupportedReturnType};
 
         let mut registry = Self::default();
         let hf: HostFunction<i32, (String,)> = default_writer_func.into();
         let entry = FunctionEntry {
             function: hf.into(),
-            parameter_types: <(String,)>::TYPE,
-            return_type: <i32 as SupportedReturnType>::TYPE,
+            parameter_types: <(String,)>::TYPES,
+            return_types: <i32 as ValueTuple>::TYPES,
         };
         registry.register_host_function("HostPrint".to_string(), entry);
         registry
@@ -158,9 +157,10 @@ impl FunctionRegistry {
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     #[allow(dead_code)]
     pub(super) fn host_print(&mut self, msg: String) -> Result<i32> {
-        let res = self.call_host_func_impl("HostPrint", vec![ParameterValue::String(msg)])?;
-        res.try_into()
-            .map_err(|_| HostFunctionNotFound("HostPrint".to_string()))
+        use crate::func::ValueTuple;
+
+        let res = self.call_host_func_impl("HostPrint", smallvec![Value::String(msg)])?;
+        i32::from_value(res).map_err(|_| HostFunctionNotFound("HostPrint".to_string()))
     }
     /// From the set of registered host functions, attempt to get the one
     /// named `name`. If it exists, call it with the given arguments list
@@ -170,20 +170,16 @@ impl FunctionRegistry {
     /// its parameter list doesn't match `args`, or there was another error
     /// getting, configuring or calling the function.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
-    pub(super) fn call_host_function(
-        &self,
-        name: &str,
-        args: Vec<ParameterValue>,
-    ) -> Result<ReturnValue> {
+    pub(super) fn call_host_function(&self, name: &str, args: Values) -> Result<Values> {
         self.call_host_func_impl(name, args)
     }
 
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
-    fn call_host_func_impl(&self, name: &str, args: Vec<ParameterValue>) -> Result<ReturnValue> {
+    fn call_host_func_impl(&self, name: &str, args: Values) -> Result<Values> {
         let FunctionEntry {
             function,
             parameter_types: _,
-            return_type: _,
+            return_types: _,
         } = self
             .functions_map
             .get(name)

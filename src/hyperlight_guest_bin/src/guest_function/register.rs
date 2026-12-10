@@ -4,7 +4,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
-use hyperlight_common::func::{ParameterTuple, SupportedReturnType};
+use hyperlight_common::func::ValueTuple;
 
 use super::definition::{GuestFunc, GuestFunctionDefinition};
 use crate::REGISTERED_GUEST_FUNCTIONS;
@@ -57,8 +57,8 @@ impl GuestFunctionRegister<GuestFunc> {
         name: impl Into<String>,
         f: impl AsGuestFunctionDefinition<Output, Args>,
     ) where
-        Args: ParameterTuple,
-        Output: SupportedReturnType,
+        Args: ValueTuple,
+        Output: ValueTuple,
     {
         let gfd = f.as_guest_function_definition(name);
         self.register(gfd);
@@ -79,8 +79,8 @@ pub fn register_fn<Output, Args>(
     name: impl Into<String>,
     f: impl AsGuestFunctionDefinition<Output, Args>,
 ) where
-    Args: ParameterTuple,
-    Output: SupportedReturnType,
+    Args: ValueTuple,
+    Output: ValueTuple,
 {
     unsafe {
         // This is currently safe, because we are single threaded, but we

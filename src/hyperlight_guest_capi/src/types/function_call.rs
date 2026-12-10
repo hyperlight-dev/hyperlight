@@ -9,10 +9,11 @@ use alloc::vec::Vec;
 use core::ffi::{CStr, c_char};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
+use hyperlight_common::flatbuffer_wrappers::function_types::Values;
+use hyperlight_guest::bail;
 use hyperlight_guest::error::Result;
 
-use crate::types::{FfiParameter, OwnedFfiParameter};
+use crate::types::{FfiParameter, FfiValueType, OwnedFfiParameter};
 
 /// An FFI version of `FunctionCall`
 #[repr(C)]
@@ -20,7 +21,7 @@ pub struct FfiFunctionCall {
     function_name: *const c_char,
     parameters: *const FfiParameter,
     parameters_len: usize,
-    return_type: ReturnType,
+    return_type: FfiValueType,
 }
 
 pub(crate) struct OwnedFfiFunctionCall {
@@ -36,7 +37,6 @@ impl OwnedFfiFunctionCall {
             .expect("Failed to convert function name to CString");
         let parameter_owners = value
             .parameters
-            .unwrap_or_default()
             .into_iter()
             .map(OwnedFfiParameter::from_parameter_value)
             .collect::<Result<Vec<_>>>()?;
@@ -51,11 +51,18 @@ impl OwnedFfiFunctionCall {
         } else {
             parameters.as_ptr()
         };
+
+        let return_type = match value.return_types[..] {
+            [] => FfiValueType::Void,
+            [ty] => FfiValueType::from(ty),
+            _ => bail!("C guest functions return at most one value"),
+        };
+
         let ffi = FfiFunctionCall {
             function_name: function_name.as_ptr(),
             parameters: parameters_ptr,
             parameters_len,
-            return_type: value.expected_return_type,
+            return_type,
         };
 
         Ok(Self {
@@ -72,11 +79,11 @@ impl OwnedFfiFunctionCall {
 }
 
 impl FfiFunctionCall {
-    /// Copies the parameters of `self` into a new `Vec<ParameterValue>`.
+    /// Copies the parameters of `self` into a new [`Values`].
     /// # Safety
     /// Every pointer in `self` must reference a live value of the declared
     /// length.
-    pub unsafe fn copy_parameters(&self) -> Vec<ParameterValue> {
+    pub unsafe fn copy_parameters(&self) -> Values {
         let slice = if self.parameters_len == 0 {
             &[]
         } else {
@@ -100,10 +107,10 @@ impl FfiFunctionCall {
         }
     }
 
-    /// Copies the return type of `self` into a new `ReturnType`.
+    /// Copies the return type of `self` into a new `FfiValueType`.
     /// # Safety
-    /// `return_type` must contain a valid [`ReturnType`] discriminant.
-    pub unsafe fn copy_return_type(&self) -> ReturnType {
+    /// `return_type` must contain a valid [`FfiValueType`] discriminant.
+    pub unsafe fn copy_return_type(&self) -> FfiValueType {
         self.return_type
     }
 }

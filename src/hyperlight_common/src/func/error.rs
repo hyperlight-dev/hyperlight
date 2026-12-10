@@ -1,32 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use alloc::string::String;
-
 use thiserror::Error;
 
-use crate::func::{ParameterValue, ReturnValue};
+use crate::func::Value;
 
 /// The error type for Hyperlight operations
 #[derive(Error, Debug)]
 pub enum Error {
-    /// Failed to get value from parameter value
-    #[error("Failed To Convert Parameter Value {0:?} to {1:?}")]
-    ParameterValueConversionFailure(ParameterValue, &'static str),
+    /// A function took or returned an incorrect number of values
+    #[error("The number of values is wrong: got {0:?} expected {1:?}")]
+    UnexpectedNoOfValues(usize, usize),
 
-    /// Failed to get value from return value
-    #[error("Failed To Convert Return Value {0:?} to {1:?}")]
-    ReturnValueConversionFailure(ReturnValue, &'static str),
-
-    /// A function was called with an incorrect number of arguments
-    #[error("The number of arguments to the function is wrong: got {0:?} expected {1:?}")]
-    UnexpectedNoOfArguments(usize, usize),
-
-    /// The parameter value type is unexpected
-    #[error("The parameter value type is unexpected got {0:?} expected {1:?}")]
-    UnexpectedParameterValueType(ParameterValue, String),
-
-    /// The return value type is unexpected
-    #[error("The return value type is unexpected got {0:?} expected {1:?}")]
-    UnexpectedReturnValueType(ReturnValue, String),
+    /// Failed to get a value of the expected type
+    #[error("Failed To Convert Value {0:?} to {1:?}")]
+    ValueConversionFailure(Value, &'static str),
 }

@@ -19,8 +19,8 @@ use super::file::{
     MT_CONFIG_CURRENT, MT_SNAPSHOT_CURRENT, OCI_LAYOUT_VERSION, SNAPSHOT_ABI_VERSION,
 };
 
-const EXPECTED_ABI_VERSION: u32 = 13;
-const EXPECTED_MT_CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v7+json";
+const EXPECTED_ABI_VERSION: u32 = 14;
+const EXPECTED_MT_CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v8+json";
 const EXPECTED_MT_SNAPSHOT: &str = "application/vnd.hyperlight.snapshot.memory.v2";
 const EXPECTED_OCI_LAYOUT_VERSION: &str = "1.0.0";
 

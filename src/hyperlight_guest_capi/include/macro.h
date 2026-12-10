@@ -7,14 +7,14 @@
 // unwraps the argument from the hl_FunctionCall struct then calls the function
 //
 // Parameters: 1. A function name
-//             2. The return type of the function. This must be one of the variant names in hl_ReturnType
+//             2. The return type of the function. This must be one of the variant names in hl_ValueType
 //                  Note: This macro does not work for functions that return VecBytes or ByteChunks. Instead,
 //                  use `hl_register_function_definition` directly. You'll also need to return
 //                  an hl_ReturnValue* using the hl_result_from_* functions.
 //                  See c_simpleguest/main.c for an example.
 //             3. The number of parameters the function takes
 //             4+ The types of the parameters the function takes. The must be one of the variant names
-//                in hl_ParameterType, for example i32, f64, boolean, string, vecbytes
+//                in hl_ValueType, for example i32, f64, boolean, string, vecbytes
 #define HYPERLIGHT_WRAP_FUNCTION(function, return_type, paramsc, ... ) HYPERLIGHT_WRAP_FUNCTION_##paramsc(function, return_type, __VA_ARGS__)
 
 #define HYPERLIGHT_WRAP_FUNCTION_0(function, return_type, ...) \
@@ -24,8 +24,8 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     ); \
 } \
 uintptr_t _##function##_parameter_count = 0; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { 0 }; \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { 0 }; \
 
 
 #define HYPERLIGHT_WRAP_FUNCTION_1(function, return_type, arg1) \
@@ -36,8 +36,8 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 1; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1 }; \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_2(function, return_type, arg1, arg2) \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
@@ -48,9 +48,9 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 2; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2 \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2 \
 }; \
 
 
@@ -64,10 +64,10 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 3; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
 }; \
 
 
@@ -82,11 +82,11 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 4; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_5(function, return_type, arg1, arg2, arg3, arg4, arg5) \
@@ -101,12 +101,12 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 5; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_6(function, return_type, arg1, arg2, arg3, arg4, arg5, arg6) \
@@ -122,13 +122,13 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 6; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
-    hl_ParameterType_##arg6, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
+    hl_ValueType_##arg6, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_7(function, return_type, arg1, arg2, arg3, arg4, arg5, arg6, arg7) \
@@ -145,14 +145,14 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 7; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
-    hl_ParameterType_##arg6, \
-    hl_ParameterType_##arg7, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
+    hl_ValueType_##arg6, \
+    hl_ValueType_##arg7, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_8(function, return_type, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) \
@@ -170,15 +170,15 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 8; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
-    hl_ParameterType_##arg6, \
-    hl_ParameterType_##arg7, \
-    hl_ParameterType_##arg8, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
+    hl_ValueType_##arg6, \
+    hl_ValueType_##arg7, \
+    hl_ValueType_##arg8, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_9(function, return_type, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) \
@@ -197,16 +197,16 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 9; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
-    hl_ParameterType_##arg6, \
-    hl_ParameterType_##arg7, \
-    hl_ParameterType_##arg8, \
-    hl_ParameterType_##arg9, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
+    hl_ValueType_##arg6, \
+    hl_ValueType_##arg7, \
+    hl_ValueType_##arg8, \
+    hl_ValueType_##arg9, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_10(function, return_type, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10) \
@@ -226,17 +226,17 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 10; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
-    hl_ParameterType_##arg6, \
-    hl_ParameterType_##arg7, \
-    hl_ParameterType_##arg8, \
-    hl_ParameterType_##arg9, \
-    hl_ParameterType_##arg10, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
+    hl_ValueType_##arg6, \
+    hl_ValueType_##arg7, \
+    hl_ValueType_##arg8, \
+    hl_ValueType_##arg9, \
+    hl_ValueType_##arg10, \
 }; \
 
 #define HYPERLIGHT_WRAP_FUNCTION_11(function, return_type, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11) \
@@ -257,18 +257,18 @@ hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 11; \
-hl_ReturnType _##function##_return_type = hl_ReturnType_##return_type; \
-hl_ParameterType _##function##_parameter_types[] = { hl_ParameterType_##arg1, \
-    hl_ParameterType_##arg2, \
-    hl_ParameterType_##arg3, \
-    hl_ParameterType_##arg4, \
-    hl_ParameterType_##arg5, \
-    hl_ParameterType_##arg6, \
-    hl_ParameterType_##arg7, \
-    hl_ParameterType_##arg8, \
-    hl_ParameterType_##arg9, \
-    hl_ParameterType_##arg10, \
-    hl_ParameterType_##arg11, \
+hl_ValueType _##function##_return_type = hl_ValueType_##return_type; \
+hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
+    hl_ValueType_##arg2, \
+    hl_ValueType_##arg3, \
+    hl_ValueType_##arg4, \
+    hl_ValueType_##arg5, \
+    hl_ValueType_##arg6, \
+    hl_ValueType_##arg7, \
+    hl_ValueType_##arg8, \
+    hl_ValueType_##arg9, \
+    hl_ValueType_##arg10, \
+    hl_ValueType_##arg11, \
 }; \
 
 // Registers a guest function.

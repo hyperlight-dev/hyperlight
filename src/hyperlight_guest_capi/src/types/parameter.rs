@@ -3,40 +3,21 @@
 
 use alloc::ffi::CString;
 use alloc::vec::Vec;
-use core::ffi::{CStr, c_char};
+use core::ffi::CStr;
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterType, ParameterValue};
+use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 
-use crate::types::{FfiByteChunks, FfiByteChunksOwner, FfiVec};
+use crate::types::{FfiByteChunksOwner, FfiValue, FfiValueType, FfiVec};
 
-/// A union of the value stored in a ParameterValue, used for FFI.
-/// On it's own, this union has no way to know which value type is stored
-/// which is why it's used in conjunction with `ParameterType` in `FfiParameter`.
-#[repr(C)]
-#[derive(Copy, Clone)]
-#[allow(non_camel_case_types, non_snake_case)]
-pub union FfiParameterValue {
-    pub Int: i32,
-    pub UInt: u32,
-    pub Long: i64,
-    pub ULong: u64,
-    pub Float: f32,
-    pub Double: f64,
-    pub Bool: bool,
-    pub String: *mut c_char,
-    pub VecBytes: FfiVec,
-    pub ByteChunks: FfiByteChunks,
-}
-
-/// An FFI view of a [`ParameterValue`].
+/// An FFI view of a [`Value`].
 #[repr(C)]
 #[derive(Clone)]
 #[allow(non_camel_case_types)]
 pub struct FfiParameter {
-    tag: ParameterType,
-    value: FfiParameterValue,
+    tag: FfiValueType,
+    value: FfiValue,
 }
 
 enum FfiParameterOwner {
@@ -52,71 +33,71 @@ pub(crate) struct OwnedFfiParameter {
 }
 
 impl OwnedFfiParameter {
-    pub(crate) fn from_parameter_value(value: ParameterValue) -> Result<Self> {
+    pub(crate) fn from_parameter_value(value: Value) -> Result<Self> {
         let (tag, union, owner) = match value {
-            ParameterValue::Int(v) => (
-                ParameterType::Int,
-                FfiParameterValue { Int: v },
+            Value::Int(v) => (
+                FfiValueType::Int,
+                FfiValue { Int: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::UInt(v) => (
-                ParameterType::UInt,
-                FfiParameterValue { UInt: v },
+            Value::UInt(v) => (
+                FfiValueType::UInt,
+                FfiValue { UInt: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::Long(v) => (
-                ParameterType::Long,
-                FfiParameterValue { Long: v },
+            Value::Long(v) => (
+                FfiValueType::Long,
+                FfiValue { Long: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::ULong(v) => (
-                ParameterType::ULong,
-                FfiParameterValue { ULong: v },
+            Value::ULong(v) => (
+                FfiValueType::ULong,
+                FfiValue { ULong: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::Float(v) => (
-                ParameterType::Float,
-                FfiParameterValue { Float: v },
+            Value::Float(v) => (
+                FfiValueType::Float,
+                FfiValue { Float: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::Double(v) => (
-                ParameterType::Double,
-                FfiParameterValue { Double: v },
+            Value::Double(v) => (
+                FfiValueType::Double,
+                FfiValue { Double: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::Bool(v) => (
-                ParameterType::Bool,
-                FfiParameterValue { Bool: v },
+            Value::Bool(v) => (
+                FfiValueType::Bool,
+                FfiValue { Bool: v },
                 FfiParameterOwner::None,
             ),
-            ParameterValue::String(v) => {
+            Value::String(v) => {
                 let value = CString::new(v.as_str()).expect("Unable to make CString from String");
                 let ptr = value.as_ptr().cast_mut();
                 (
-                    ParameterType::String,
-                    FfiParameterValue { String: ptr },
+                    FfiValueType::String,
+                    FfiValue { String: ptr },
                     FfiParameterOwner::String { _value: value },
                 )
             }
-            ParameterValue::VecBytes(mut v) => {
+            Value::VecBytes(mut v) => {
                 let view = FfiVec::from_mut_slice(&mut v);
                 (
-                    ParameterType::VecBytes,
-                    FfiParameterValue { VecBytes: view },
+                    FfiValueType::VecBytes,
+                    FfiValue { VecBytes: view },
                     FfiParameterOwner::VecBytes { _value: v },
                 )
             }
-            ParameterValue::ByteChunks(v) => {
+            Value::ByteChunks(v) => {
                 let owner = FfiByteChunksOwner::new(v);
                 (
-                    ParameterType::ByteChunks,
-                    FfiParameterValue {
+                    FfiValueType::ByteChunks,
+                    FfiValue {
                         ByteChunks: owner.view(),
                     },
                     FfiParameterOwner::ByteChunks { _value: owner },
                 )
             }
-            ParameterValue::StreamReader(_) => {
+            Value::StreamReader(_) => {
                 return Err(HyperlightGuestError::new(
                     ErrorCode::UnsupportedParameterType,
                     "C guest functions cannot receive stream readers".into(),
@@ -135,32 +116,31 @@ impl OwnedFfiParameter {
 }
 
 impl FfiParameter {
-    /// Copies self into a new `ParameterValue`.
+    /// Copies self into a new `Value`.
     /// # Safety
     /// Every pointer selected by `tag` must reference a live value of the
     /// declared length.
-    pub unsafe fn copy_to_parameter_value(&self) -> ParameterValue {
+    pub unsafe fn copy_to_parameter_value(&self) -> Value {
         match self.tag {
-            ParameterType::Int => ParameterValue::Int(unsafe { self.value.Int }),
-            ParameterType::UInt => ParameterValue::UInt(unsafe { self.value.UInt }),
-            ParameterType::Long => ParameterValue::Long(unsafe { self.value.Long }),
-            ParameterType::ULong => ParameterValue::ULong(unsafe { self.value.ULong }),
-            ParameterType::Float => ParameterValue::Float(unsafe { self.value.Float }),
-            ParameterType::Double => ParameterValue::Double(unsafe { self.value.Double }),
-            ParameterType::Bool => ParameterValue::Bool(unsafe { self.value.Bool }),
-            ParameterType::String => ParameterValue::String(
+            FfiValueType::Int => Value::Int(unsafe { self.value.Int }),
+            FfiValueType::UInt => Value::UInt(unsafe { self.value.UInt }),
+            FfiValueType::Long => Value::Long(unsafe { self.value.Long }),
+            FfiValueType::ULong => Value::ULong(unsafe { self.value.ULong }),
+            FfiValueType::Float => Value::Float(unsafe { self.value.Float }),
+            FfiValueType::Double => Value::Double(unsafe { self.value.Double }),
+            FfiValueType::Bool => Value::Bool(unsafe { self.value.Bool }),
+            FfiValueType::String => Value::String(
                 unsafe { CStr::from_ptr(self.value.String) }
                     .to_string_lossy()
                     .into_owned(),
             ),
-            ParameterType::VecBytes => {
-                ParameterValue::VecBytes(unsafe { self.value.VecBytes.copy_to_vec() })
-            }
-            ParameterType::ByteChunks => {
+            FfiValueType::VecBytes => Value::VecBytes(unsafe { self.value.VecBytes.copy_to_vec() }),
+            FfiValueType::ByteChunks => {
                 // SAFETY: required by the caller.
-                ParameterValue::ByteChunks(unsafe { self.value.ByteChunks.copy_to_bytes() })
+                Value::ByteChunks(unsafe { self.value.ByteChunks.copy_to_bytes() })
             }
-            ParameterType::StreamReader => panic!("C guests cannot send stream readers"),
+            FfiValueType::Void => panic!("C guests cannot send void parameters"),
+            FfiValueType::StreamReader => panic!("C guests cannot send stream readers"),
         }
     }
 }
@@ -177,8 +157,7 @@ mod tests {
     fn byte_chunks_parameter_is_borrowed_without_copying() {
         let chunks = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
         let addresses = chunks.iter().map(Bytes::as_ptr).collect::<Vec<_>>();
-        let parameter =
-            OwnedFfiParameter::from_parameter_value(ParameterValue::ByteChunks(chunks)).unwrap();
+        let parameter = OwnedFfiParameter::from_parameter_value(Value::ByteChunks(chunks)).unwrap();
         let ffi = parameter.ffi();
 
         // SAFETY: `parameter` keeps its descriptor array and chunks alive.
@@ -191,7 +170,7 @@ mod tests {
         let copied = unsafe { ffi.copy_to_parameter_value() };
         assert_eq!(
             copied,
-            ParameterValue::ByteChunks(vec![
+            Value::ByteChunks(vec![
                 Bytes::from_static(b"first"),
                 Bytes::from_static(b"second")
             ])

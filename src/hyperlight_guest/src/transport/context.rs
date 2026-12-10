@@ -9,7 +9,7 @@ use core::result;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
-    FunctionCallResult, ParameterValue, ReturnType, ReturnValue,
+    FunctionCallResult, ValueType, Values, max_result_len,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::layout::scratch_transport_end_gva;
@@ -77,7 +77,7 @@ pub struct QueueConfig {
 }
 
 /// Writable capacity reserved on a G2H request chain.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ReplyCapacity {
     /// The chain carries no reply.
     None,
@@ -88,11 +88,11 @@ enum ReplyCapacity {
 }
 
 impl ReplyCapacity {
-    /// Select reply capacity for one host function return type.
-    fn for_return_type(return_type: ReturnType) -> Self {
-        match return_type {
-            ReturnType::String | ReturnType::VecBytes | ReturnType::ByteChunks => Self::Available,
-            _ => Self::Bounded(G2H_LOWER_SLOT_SIZE),
+    /// Select reply capacity for a host function returning values of `types` in order.
+    fn for_return_types(types: &[ValueType]) -> Self {
+        match max_result_len(types) {
+            Some(len) => Self::Bounded((MsgHeader::SIZE + len).max(G2H_LOWER_SLOT_SIZE)),
+            None => Self::Available,
         }
     }
 }
@@ -177,6 +177,10 @@ impl GuestContext {
 
     /// Call a host function via the G2H virtqueue.
     ///
+    /// `return_types` lists the type of each returned value in order, as
+    /// [`ValueTuple::TYPES`] does. They declare the returned values and size
+    /// the reply.
+    ///
     /// Slot-aligned external values use a separate readable region. The same
     /// chain carries bounded writable buffers for the response.
     ///
@@ -184,17 +188,19 @@ impl GuestContext {
     ///
     /// Returns an error when encoding, queue submission, host dispatch,
     /// or response validation fails.
+    ///
+    /// [`ValueTuple::TYPES`]: hyperlight_common::func::ValueTuple::TYPES
     pub fn call_host_function(
         &mut self,
         function_name: &str,
-        parameters: Option<Vec<ParameterValue>>,
-        return_type: ReturnType,
-    ) -> Result<ReturnValue> {
+        parameters: Values,
+        return_types: &[ValueType],
+    ) -> Result<Values> {
         let fc = FunctionCall::new(
             function_name.into(),
             parameters,
             FunctionCallType::Host,
-            return_type,
+            return_types,
         );
 
         let cid = self.allocate_cid();
@@ -204,7 +210,7 @@ impl GuestContext {
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode host function call")?;
 
-        let reply_cap = ReplyCapacity::for_return_type(return_type);
+        let reply_cap = ReplyCapacity::for_return_types(return_types);
 
         // Submit once more after forcing the host to drain on backpressure.
         let mut res = Self::try_send(&mut self.g2h_producer, &message, reply_cap);
@@ -376,7 +382,7 @@ impl GuestContext {
     /// Publish a result, or return the admission error to send to the host.
     fn send_result(&mut self, cid: u32, result: FunctionCallResult) -> Result<Option<String>> {
         // Committing a reader transfer can change STATUS.
-        let moves_reader = result.reader().is_some();
+        let moves_reader = result.readers().next().is_some();
 
         let pending = match PendingMessage::new_result(result, cid, &mut self.mux) {
             Ok(pending) => pending,
@@ -782,6 +788,8 @@ fn g2h_pool(base: u64, pages: usize, upper_size: usize) -> result::Result<SlotPo
 
 #[cfg(test)]
 mod tests {
+    use core::assert_matches;
+
     use hyperlight_common::flatbuffer_wrappers::ExternalValueSink;
 
     use super::*;
@@ -826,5 +834,24 @@ mod tests {
         let message = encoded_message(&unaligned);
         let regions = message_region_lengths(&message, 4096).collect::<Vec<_>>();
         assert_eq!(regions, [message.total_len()]);
+    }
+
+    #[test]
+    fn small_scalar_tuple_reply_fits_a_lower_slot() {
+        let cap = ReplyCapacity::for_return_types(&[ValueType::UInt, ValueType::Bool]);
+        assert_matches!(cap, ReplyCapacity::Bounded(G2H_LOWER_SLOT_SIZE));
+    }
+
+    #[test]
+    fn large_scalar_tuple_reply_reserves_its_largest_encoding() {
+        // The header, the result tag, the count, then 32 tags and 10-byte varints.
+        let cap = ReplyCapacity::for_return_types(&[ValueType::ULong; 32]);
+        assert_matches!(cap, ReplyCapacity::Bounded(370));
+    }
+
+    #[test]
+    fn tuple_reply_with_bytes_takes_available_capacity() {
+        let cap = ReplyCapacity::for_return_types(&[ValueType::VecBytes, ValueType::UInt]);
+        assert_matches!(cap, ReplyCapacity::Available);
     }
 }

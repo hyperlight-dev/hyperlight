@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterType, ReturnType};
+use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
 use hyperlight_common::flatbuffer_wrappers::host_function_definition::HostFunctionDefinition;
 use hyperlight_common::vmem::PAGE_SIZE;
 use serde::{Deserialize, Serialize};
@@ -163,7 +163,7 @@ impl CpuVendor {
 
 /// Top-level Hyperlight snapshot config JSON. Lives at
 /// `blobs/sha256/<config-digest>` with media type
-/// `application/vnd.hyperlight.snapshot.config.v7+json`.
+/// `application/vnd.hyperlight.snapshot.config.v8+json`.
 ///
 /// In OCI terms this is the "image config" blob that the manifest's
 /// `config` descriptor points to. It describes the accompanying
@@ -272,18 +272,18 @@ impl From<&Arc<SnapshotBlob>> for OciSnapshotLayer {
 #[serde(deny_unknown_fields)]
 pub(super) struct HostFunction {
     function_name: String,
-    parameter_types: Vec<ParameterTypeRepr>,
-    return_type: ReturnTypeRepr,
+    parameter_types: Vec<ValueTypeRepr>,
+    return_types: Vec<ValueTypeRepr>,
 }
 
 /// JSON-friendly mirror of
-/// [`hyperlight_common::flatbuffer_wrappers::function_types::ParameterType`].
+/// [`hyperlight_common::flatbuffer_wrappers::function_types::ValueType`].
 /// Kept local so we don't have to plumb serde through `hyperlight_common`.
 /// The `match`es below are exhaustive: any new variant upstream forces
 /// an explicit decision here.
 #[derive(Serialize, Deserialize, Copy, Clone)]
 #[serde(rename_all = "snake_case")]
-enum ParameterTypeRepr {
+enum ValueTypeRepr {
     Int,
     UInt,
     Long,
@@ -297,110 +297,48 @@ enum ParameterTypeRepr {
     StreamReader,
 }
 
-/// JSON-friendly mirror of
-/// [`hyperlight_common::flatbuffer_wrappers::function_types::ReturnType`].
-#[derive(Serialize, Deserialize, Copy, Clone)]
-#[serde(rename_all = "snake_case")]
-enum ReturnTypeRepr {
-    Int,
-    UInt,
-    Long,
-    ULong,
-    Float,
-    Double,
-    String,
-    Bool,
-    Void,
-    VecBytes,
-    ByteChunks,
-    StreamReader,
-}
-
-impl From<&ParameterType> for ParameterTypeRepr {
-    fn from(p: &ParameterType) -> Self {
-        match p {
-            ParameterType::Int => Self::Int,
-            ParameterType::UInt => Self::UInt,
-            ParameterType::Long => Self::Long,
-            ParameterType::ULong => Self::ULong,
-            ParameterType::Float => Self::Float,
-            ParameterType::Double => Self::Double,
-            ParameterType::String => Self::String,
-            ParameterType::Bool => Self::Bool,
-            ParameterType::VecBytes => Self::VecBytes,
-            ParameterType::ByteChunks => Self::ByteChunks,
-            ParameterType::StreamReader => Self::StreamReader,
+impl From<&ValueType> for ValueTypeRepr {
+    fn from(ty: &ValueType) -> Self {
+        match ty {
+            ValueType::Int => Self::Int,
+            ValueType::UInt => Self::UInt,
+            ValueType::Long => Self::Long,
+            ValueType::ULong => Self::ULong,
+            ValueType::Float => Self::Float,
+            ValueType::Double => Self::Double,
+            ValueType::String => Self::String,
+            ValueType::Bool => Self::Bool,
+            ValueType::VecBytes => Self::VecBytes,
+            ValueType::ByteChunks => Self::ByteChunks,
+            ValueType::StreamReader => Self::StreamReader,
         }
     }
 }
 
-impl From<ParameterTypeRepr> for ParameterType {
-    fn from(r: ParameterTypeRepr) -> Self {
+impl From<ValueTypeRepr> for ValueType {
+    fn from(r: ValueTypeRepr) -> Self {
         match r {
-            ParameterTypeRepr::Int => Self::Int,
-            ParameterTypeRepr::UInt => Self::UInt,
-            ParameterTypeRepr::Long => Self::Long,
-            ParameterTypeRepr::ULong => Self::ULong,
-            ParameterTypeRepr::Float => Self::Float,
-            ParameterTypeRepr::Double => Self::Double,
-            ParameterTypeRepr::String => Self::String,
-            ParameterTypeRepr::Bool => Self::Bool,
-            ParameterTypeRepr::VecBytes => Self::VecBytes,
-            ParameterTypeRepr::ByteChunks => Self::ByteChunks,
-            ParameterTypeRepr::StreamReader => Self::StreamReader,
-        }
-    }
-}
-
-impl From<&ReturnType> for ReturnTypeRepr {
-    fn from(r: &ReturnType) -> Self {
-        match r {
-            ReturnType::Int => Self::Int,
-            ReturnType::UInt => Self::UInt,
-            ReturnType::Long => Self::Long,
-            ReturnType::ULong => Self::ULong,
-            ReturnType::Float => Self::Float,
-            ReturnType::Double => Self::Double,
-            ReturnType::String => Self::String,
-            ReturnType::Bool => Self::Bool,
-            ReturnType::Void => Self::Void,
-            ReturnType::VecBytes => Self::VecBytes,
-            ReturnType::ByteChunks => Self::ByteChunks,
-            ReturnType::StreamReader => Self::StreamReader,
-        }
-    }
-}
-
-impl From<ReturnTypeRepr> for ReturnType {
-    fn from(r: ReturnTypeRepr) -> Self {
-        match r {
-            ReturnTypeRepr::Int => Self::Int,
-            ReturnTypeRepr::UInt => Self::UInt,
-            ReturnTypeRepr::Long => Self::Long,
-            ReturnTypeRepr::ULong => Self::ULong,
-            ReturnTypeRepr::Float => Self::Float,
-            ReturnTypeRepr::Double => Self::Double,
-            ReturnTypeRepr::String => Self::String,
-            ReturnTypeRepr::Bool => Self::Bool,
-            ReturnTypeRepr::Void => Self::Void,
-            ReturnTypeRepr::VecBytes => Self::VecBytes,
-            ReturnTypeRepr::ByteChunks => Self::ByteChunks,
-            ReturnTypeRepr::StreamReader => Self::StreamReader,
+            ValueTypeRepr::Int => Self::Int,
+            ValueTypeRepr::UInt => Self::UInt,
+            ValueTypeRepr::Long => Self::Long,
+            ValueTypeRepr::ULong => Self::ULong,
+            ValueTypeRepr::Float => Self::Float,
+            ValueTypeRepr::Double => Self::Double,
+            ValueTypeRepr::String => Self::String,
+            ValueTypeRepr::Bool => Self::Bool,
+            ValueTypeRepr::VecBytes => Self::VecBytes,
+            ValueTypeRepr::ByteChunks => Self::ByteChunks,
+            ValueTypeRepr::StreamReader => Self::StreamReader,
         }
     }
 }
 
 impl From<&HostFunctionDefinition> for HostFunction {
     fn from(d: &HostFunctionDefinition) -> Self {
-        let parameter_types = d
-            .parameter_types
-            .as_ref()
-            .map(|v| v.iter().map(ParameterTypeRepr::from).collect())
-            .unwrap_or_default();
         Self {
             function_name: d.function_name.clone(),
-            parameter_types,
-            return_type: ReturnTypeRepr::from(&d.return_type),
+            parameter_types: d.parameter_types.iter().map(ValueTypeRepr::from).collect(),
+            return_types: d.return_types.iter().map(ValueTypeRepr::from).collect(),
         }
     }
 }
@@ -409,8 +347,8 @@ impl From<HostFunction> for HostFunctionDefinition {
     fn from(r: HostFunction) -> Self {
         Self {
             function_name: r.function_name,
-            parameter_types: Some(r.parameter_types.into_iter().map(Into::into).collect()),
-            return_type: r.return_type.into(),
+            parameter_types: r.parameter_types.into_iter().map(Into::into).collect(),
+            return_types: r.return_types.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -614,8 +552,6 @@ impl OciSnapshotConfig {
 
 #[cfg(test)]
 mod tests {
-    use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterType, ReturnType};
-
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::hypervisor::regs::{CommonSegmentRegister, CommonTableRegister};
@@ -747,50 +683,26 @@ mod tests {
         assert!(err.contains("missing field `msrs`"), "got: {err}");
     }
 
-    /// Every `ParameterType` survives the round-trip through its serde
+    /// Every `ValueType` survives the round-trip through its serde
     /// mirror, guarding against a transposed variant in either match.
     #[test]
-    fn parameter_type_repr_round_trips_every_variant() {
+    fn value_type_repr_round_trips_every_variant() {
         let variants = [
-            ParameterType::Int,
-            ParameterType::UInt,
-            ParameterType::Long,
-            ParameterType::ULong,
-            ParameterType::Float,
-            ParameterType::Double,
-            ParameterType::String,
-            ParameterType::Bool,
-            ParameterType::VecBytes,
-            ParameterType::ByteChunks,
-            ParameterType::StreamReader,
+            ValueType::Int,
+            ValueType::UInt,
+            ValueType::Long,
+            ValueType::ULong,
+            ValueType::Float,
+            ValueType::Double,
+            ValueType::String,
+            ValueType::Bool,
+            ValueType::VecBytes,
+            ValueType::ByteChunks,
+            ValueType::StreamReader,
         ];
-        for p in variants {
-            let back: ParameterType = ParameterTypeRepr::from(&p).into();
-            assert_eq!(back, p, "parameter type {:?} did not round-trip", p);
-        }
-    }
-
-    /// Every `ReturnType` survives the round-trip through its serde
-    /// mirror, guarding against a transposed variant in either match.
-    #[test]
-    fn return_type_repr_round_trips_every_variant() {
-        let variants = [
-            ReturnType::Int,
-            ReturnType::UInt,
-            ReturnType::Long,
-            ReturnType::ULong,
-            ReturnType::Float,
-            ReturnType::Double,
-            ReturnType::String,
-            ReturnType::Bool,
-            ReturnType::Void,
-            ReturnType::VecBytes,
-            ReturnType::ByteChunks,
-            ReturnType::StreamReader,
-        ];
-        for r in variants {
-            let back: ReturnType = ReturnTypeRepr::from(&r).into();
-            assert_eq!(back, r, "return type {:?} did not round-trip", r);
+        for ty in variants {
+            let back: ValueType = ValueTypeRepr::from(&ty).into();
+            assert_eq!(back, ty, "value type {:?} did not round-trip", ty);
         }
     }
 
@@ -1135,7 +1047,15 @@ mod schema_pin {
       "parameter_types": [
         "bool"
       ],
-      "return_type": "void"
+      "return_types": []
+    },
+    {
+      "function_name": "fn_pair",
+      "parameter_types": [],
+      "return_types": [
+        "u_int",
+        "bool"
+      ]
     }
   ],
   "snapshot_generation": 42,
@@ -1187,7 +1107,15 @@ mod schema_pin {
       "parameter_types": [
         "bool"
       ],
-      "return_type": "void"
+      "return_types": []
+    },
+    {
+      "function_name": "fn_pair",
+      "parameter_types": [],
+      "return_types": [
+        "u_int",
+        "bool"
+      ]
     }
   ],
   "snapshot_generation": 42,

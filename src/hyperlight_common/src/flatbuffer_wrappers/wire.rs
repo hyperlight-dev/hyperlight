@@ -5,19 +5,23 @@
 //!
 //! Control data is one postcard call or result. The message header records its
 //! length. Byte values travel as external values, and control data carries their
-//! length. A stream reader carries its stream ID and consumed position.
+//! length. A stream reader carries its stream ID and consumed position. A
+//! successful result carries its values as a sequence, like call parameters.
 
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use anyhow::{Result, anyhow, bail};
 use postcard::ser_flavors::Size;
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
+use smallvec::SmallVec;
 
 use super::codec::ExternalValueSource;
-use super::function_types::{ParameterValue, ReturnType, ReturnValue, decode_parameter_value};
+use super::function_types::{Value, ValueType, ValueTypes, Values, decode_wire_value};
+use super::guest_error::GuestError;
 use super::util::byte_chunks_len;
-use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, Transfer};
+use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, StreamReader, Transfer};
 
 /// One control value. Variant order is the wire tag.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -30,7 +34,6 @@ pub(super) enum WireValue<'a> {
     Double(f64),
     String(&'a str),
     Bool(bool),
-    Void,
     ExternalBytes { length: u64, chunked: bool },
     StreamReader(Transfer),
 }
@@ -39,75 +42,47 @@ impl<'a> WireValue<'a> {
     /// Encode `value` with the next prepared transfer for a reader.
     ///
     /// Byte lengths must have been checked by the caller.
-    pub(super) fn from_parameter(
-        value: &'a ParameterValue,
+    pub(super) fn from_value(
+        value: &'a Value,
         xfers: &mut impl Iterator<Item = Transfer>,
     ) -> Result<Self> {
         Ok(match value {
-            ParameterValue::Int(v) => Self::Int(*v),
-            ParameterValue::UInt(v) => Self::UInt(*v),
-            ParameterValue::Long(v) => Self::Long(*v),
-            ParameterValue::ULong(v) => Self::ULong(*v),
-            ParameterValue::Float(v) => Self::Float(*v),
-            ParameterValue::Double(v) => Self::Double(*v),
-            ParameterValue::String(v) => Self::String(v),
-            ParameterValue::Bool(v) => Self::Bool(*v),
-            ParameterValue::VecBytes(v) => Self::ExternalBytes {
+            Value::Int(v) => Self::Int(*v),
+            Value::UInt(v) => Self::UInt(*v),
+            Value::Long(v) => Self::Long(*v),
+            Value::ULong(v) => Self::ULong(*v),
+            Value::Float(v) => Self::Float(*v),
+            Value::Double(v) => Self::Double(*v),
+            Value::String(v) => Self::String(v),
+            Value::Bool(v) => Self::Bool(*v),
+            Value::VecBytes(v) => Self::ExternalBytes {
                 length: v.len() as u64,
                 chunked: false,
             },
-            ParameterValue::ByteChunks(v) => Self::ExternalBytes {
+            Value::ByteChunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
                 chunked: true,
             },
-            ParameterValue::StreamReader(_) => {
+            Value::StreamReader(_) => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
             }
         })
     }
-
-    /// Encode `value` with its prepared transfer when it is a reader.
-    ///
-    /// Byte lengths must have been checked by the caller.
-    pub(super) fn from_return(value: &'a ReturnValue, xfer: Option<Transfer>) -> Result<Self> {
-        Ok(match value {
-            ReturnValue::Int(v) => Self::Int(*v),
-            ReturnValue::UInt(v) => Self::UInt(*v),
-            ReturnValue::Long(v) => Self::Long(*v),
-            ReturnValue::ULong(v) => Self::ULong(*v),
-            ReturnValue::Float(v) => Self::Float(*v),
-            ReturnValue::Double(v) => Self::Double(*v),
-            ReturnValue::String(v) => Self::String(v),
-            ReturnValue::Bool(v) => Self::Bool(*v),
-            ReturnValue::Void(()) => Self::Void,
-            ReturnValue::VecBytes(v) => Self::ExternalBytes {
-                length: v.len() as u64,
-                chunked: false,
-            },
-            ReturnValue::ByteChunks(v) => Self::ExternalBytes {
-                length: byte_chunks_len(v) as u64,
-                chunked: true,
-            },
-            ReturnValue::StreamReader(_) => {
-                Self::StreamReader(xfer.ok_or_else(|| anyhow!("Missing transfer"))?)
-            }
-        })
-    }
 }
 
-/// Serializes parameters as a sequence without collecting them first.
-pub(super) struct ParamsOut<'a> {
-    pub(super) values: &'a [ParameterValue],
+/// Serializes values as a sequence without collecting them first.
+pub(super) struct ValuesOut<'a> {
+    pub(super) values: &'a [Value],
     pub(super) xfers: &'a [Transfer],
 }
 
-impl Serialize for ParamsOut<'_> {
+impl Serialize for ValuesOut<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.values.len()))?;
         let mut xfers = self.xfers.iter().copied();
 
         for val in self.values {
-            let val = WireValue::from_parameter(val, &mut xfers).map_err(S::Error::custom)?;
+            let val = WireValue::from_value(val, &mut xfers).map_err(S::Error::custom)?;
             seq.serialize_element(&val)?;
         }
 
@@ -115,35 +90,90 @@ impl Serialize for ParamsOut<'_> {
     }
 }
 
-/// Function call fields before its parameters. Parameters follow as a
-/// sequence so decoding can convert each one as it is read.
+/// The most values a result holds, as the largest tuple implementing [`ValueTuple`] does.
+///
+/// [`ValueTuple`]: crate::func::ValueTuple
+const MAX_RESULT_VALUES: usize = 32;
+
+/// Check that a call returns at most [`MAX_RESULT_VALUES`] values.
+pub(crate) fn check_return_count(count: usize) -> Result<()> {
+    if count > MAX_RESULT_VALUES {
+        bail!("A call returns at most {MAX_RESULT_VALUES} values, not {count}");
+    }
+
+    Ok(())
+}
+
+/// The most payload bytes a successful result holding values of `types` takes, or `None` when a
+/// string or bytes make it unbounded.
+///
+/// `types` lists the values in order, as [`ValueTuple::TYPES`] does.
+///
+/// [`ValueTuple::TYPES`]: crate::func::ValueTuple::TYPES
+pub fn max_result_len(types: &[ValueType]) -> Option<usize> {
+    // The result tag and a count of at most 32 take one byte each.
+    types
+        .iter()
+        .try_fold(2, |len, ty| Some(len + max_value_len(*ty)?))
+}
+
+/// The most payload bytes a returned value of `ty` takes, or `None` when it is unbounded.
+fn max_value_len(ty: ValueType) -> Option<usize> {
+    // Varints take up to 5 bytes for 32 bits and 10 for 64 bits.
+    let payload = match ty {
+        ValueType::Int | ValueType::UInt => 5,
+        ValueType::Long | ValueType::ULong => 10,
+        ValueType::Float => 4,
+        ValueType::Double => 8,
+        ValueType::Bool => 1,
+        // A transfer's stream ID and position.
+        ValueType::StreamReader => 20,
+        ValueType::String | ValueType::VecBytes | ValueType::ByteChunks => return None,
+    };
+
+    // The tag takes one byte.
+    Some(1 + payload)
+}
+
+/// Function call fields before its return types and parameters. Both follow as sequences so
+/// decoding can check each return type and convert each parameter as it is read.
 #[derive(Serialize, Deserialize)]
 pub(super) struct CallHead<'a> {
     pub(super) name: &'a str,
     pub(super) host: bool,
-    pub(super) return_type: ReturnType,
 }
 
 /// Decode a call and convert each parameter as it is read.
 ///
-/// External byte values are taken from `externals` in parameter order. Readers receive their
-/// transfers through `streams` in parameter order. A message moves at most [`MAX_TRANSFERS`]
-/// readers, so the reader past it fails before its transfer is received.
+/// The return type count is checked before any type is read. External byte values are taken
+/// from `externals` in parameter order. Readers receive their transfers through `streams` in
+/// parameter order. A message moves at most [`MAX_TRANSFERS`] readers, so the reader past it
+/// fails before its transfer is received.
 pub(super) fn decode_call<'a, S>(
     value: &'a [u8],
     externals: &mut S,
     streams: &mut Mux,
-) -> Result<(CallHead<'a>, Vec<ParameterValue>)>
+) -> Result<(CallHead<'a>, ValueTypes, Values)>
 where
     S: ExternalValueSource + ?Sized,
 {
     let mut deserializer = postcard::Deserializer::from_bytes(value);
     let head = CallHead::deserialize(&mut deserializer)?;
-    head.return_type.check_supported()?;
+
+    let count = usize::deserialize(&mut deserializer)?;
+    check_return_count(count)?;
+    let mut return_types = ValueTypes::new();
+
+    for _ in 0..count {
+        let ty = ValueType::deserialize(&mut deserializer)?;
+        ty.check_supported()?;
+        return_types.push(ty);
+    }
+
     let count = usize::deserialize(&mut deserializer)?;
 
     // Each value takes at least one byte.
-    let mut params = Vec::with_capacity(count.min(value.len()));
+    let mut params = Values::with_capacity(count.min(value.len()));
     let mut reader_cnt = 0;
 
     for _ in 0..count {
@@ -157,25 +187,111 @@ where
             reader_cnt += 1;
         }
 
-        params.push(decode_parameter_value(value, externals, streams)?);
+        params.push(decode_wire_value(value, externals, streams)?);
     }
 
     let rest = deserializer.finalize()?;
     if !rest.is_empty() {
         bail!("Control data has {} trailing bytes", rest.len());
     }
-    Ok((head, params))
+    Ok((head, return_types, params))
 }
 
-/// A function call result.
+/// A function call result. Variant order is the wire tag.
+///
+/// Encoding writes the values through [`ValuesOut`]. Decoding reads only the value count as
+/// `usize`, and the values follow it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(super) enum WireResult<'a> {
-    #[serde(borrow)]
-    Ok(WireValue<'a>),
-    Err {
-        code: u64,
-        message: &'a str,
-    },
+pub(super) enum WireResult<'a, T> {
+    Ok(T),
+    Err { code: u64, message: &'a str },
+}
+
+/// A returned value as read from control data, or the reader its transfer gave.
+enum Element<'a> {
+    Wire(WireValue<'a>),
+    Reader(StreamReader<u8>),
+}
+
+/// Decode a result and convert its values.
+///
+/// A count above 32 fails before any value is read. A message moves at most [`MAX_TRANSFERS`]
+/// readers, so the reader past it fails before any transfer is received.
+pub(super) fn decode_result<S>(
+    control: &[u8],
+    externals: &mut S,
+    streams: &mut Mux,
+) -> Result<core::result::Result<Values, GuestError>>
+where
+    S: ExternalValueSource + ?Sized,
+{
+    let mut elems = SmallVec::<[Element<'_>; 2]>::new();
+    let mut deserializer = postcard::Deserializer::from_bytes(control);
+    let head = WireResult::<usize>::deserialize(&mut deserializer)?;
+
+    if let WireResult::Ok(count) = head {
+        check_return_count(count)?;
+        elems.reserve_exact(count);
+        let mut reader_cnt = 0;
+
+        for _ in 0..count {
+            let value = WireValue::deserialize(&mut deserializer)?;
+
+            if matches!(value, WireValue::StreamReader(_)) {
+                reader_cnt += 1;
+            }
+
+            if reader_cnt > MAX_TRANSFERS {
+                return Err(ProtocolError::Transfer.into());
+            }
+
+            elems.push(Element::Wire(value));
+        }
+    }
+
+    let rest = deserializer.finalize()?;
+
+    if !rest.is_empty() {
+        bail!("Control data has {} trailing bytes", rest.len());
+    }
+
+    Ok(match head {
+        WireResult::Ok(_) => Ok(decode_values(elems, externals, streams)?),
+        WireResult::Err { code, message } => Err(GuestError::new(code.into(), message.to_string())),
+    })
+}
+
+/// Convert returned values in order.
+///
+/// Every transfer is received before any external value is taken. A short external value then
+/// leaves no transfer unreceived, and the failure closes every received reader. A rejected
+/// transfer fails `streams`, since the earlier transfers moved readers and the later ones stay
+/// unreceived.
+fn decode_values<S>(
+    mut elems: SmallVec<[Element<'_>; 2]>,
+    externals: &mut S,
+    streams: &mut Mux,
+) -> Result<Values>
+where
+    S: ExternalValueSource + ?Sized,
+{
+    for element in &mut elems {
+        if let Element::Wire(WireValue::StreamReader(xfer)) = *element {
+            let reader = streams
+                .recv_transfer(xfer)
+                .inspect_err(|_| streams.fail())?;
+
+            *element = Element::Reader(reader);
+        }
+    }
+
+    elems
+        .into_iter()
+        .map(|element| match element {
+            Element::Wire(value) => decode_wire_value(value, externals, streams),
+            Element::Reader(reader) => Ok(Value::StreamReader(reader)),
+        })
+        .collect()
 }
 
 /// Write `value` as control data into `buffer`.
@@ -224,6 +340,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::stream::StreamId;
 
     #[test]
     fn decoding_rejects_truncated_and_trailing_bytes() {
@@ -251,5 +368,57 @@ mod tests {
         encode_capped(&value, &mut buffer, 6).unwrap();
         assert_eq!(buffer, [6, 4, b't', b'e', b'x', b't']);
         assert!(encode_capped(&value, &mut buffer, 5).is_err());
+    }
+
+    #[test]
+    fn max_result_len_is_the_longest_values_encoding() {
+        let sid = StreamId::from_raw(u64::MAX).unwrap();
+        let values = [
+            WireValue::Int(i32::MIN),
+            WireValue::UInt(u32::MAX),
+            WireValue::Long(i64::MIN),
+            WireValue::ULong(u64::MAX),
+            WireValue::Float(f32::MAX),
+            WireValue::Double(f64::MAX),
+            WireValue::Bool(true),
+            WireValue::StreamReader(Transfer {
+                sid,
+                position: u64::MAX,
+            }),
+        ];
+        let types = [
+            ValueType::Int,
+            ValueType::UInt,
+            ValueType::Long,
+            ValueType::ULong,
+            ValueType::Float,
+            ValueType::Double,
+            ValueType::Bool,
+            ValueType::StreamReader,
+        ];
+
+        let mut buffer = Vec::new();
+        let result = WireResult::Ok(values.as_slice());
+        let encoded = encode_value(&result, &mut buffer).unwrap();
+
+        assert_eq!(max_result_len(&types), Some(encoded.len()));
+    }
+
+    #[test]
+    fn max_result_len_is_the_longest_value_encoding() {
+        let mut buffer = Vec::new();
+        let result = WireResult::Ok([WireValue::ULong(u64::MAX)].as_slice());
+        let encoded = encode_value(&result, &mut buffer).unwrap();
+
+        assert_eq!(max_result_len(&[ValueType::ULong]), Some(encoded.len()));
+    }
+
+    #[test]
+    fn max_result_len_is_the_empty_encoding() {
+        let mut buffer = Vec::new();
+        let result = WireResult::Ok([].as_slice() as &[WireValue<'_>]);
+        let encoded = encode_value(&result, &mut buffer).unwrap();
+
+        assert_eq!(max_result_len(&[]), Some(encoded.len()));
     }
 }

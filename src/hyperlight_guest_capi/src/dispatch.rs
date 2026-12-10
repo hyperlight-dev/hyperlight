@@ -8,21 +8,20 @@ use core::ffi::{CStr, c_char};
 use core::ptr::NonNull;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    ParameterType, ReturnType, ReturnValue,
-};
+use hyperlight_common::flatbuffer_wrappers::function_types::{ValueType, Values};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
+use hyperlight_common::func::ValueTuple;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition;
 use hyperlight_guest_bin::guest_function::register::GuestFunctionRegister;
 use hyperlight_guest_bin::host_comm::call_host_function;
 
 use crate::error::take_guest_error;
-use crate::types::{FfiFunctionCall, FfiReturnValue, OwnedFfiFunctionCall};
+use crate::types::{FfiFunctionCall, FfiReturnValue, FfiValueType, OwnedFfiFunctionCall};
 
 static mut REGISTERED_C_GUEST_FUNCTIONS: GuestFunctionRegister<CGuestFunc> =
     GuestFunctionRegister::new();
-static mut LAST_HOST_RESULT: Option<Result<ReturnValue>> = None;
+static mut LAST_HOST_RESULT: Option<Result<Values>> = None;
 
 type CGuestFunc = extern "C" fn(&FfiFunctionCall) -> *mut FfiReturnValue;
 
@@ -45,7 +44,7 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-pub fn guest_dispatch_function(function_call: FunctionCall) -> Result<ReturnValue> {
+pub fn guest_dispatch_function(function_call: FunctionCall) -> Result<Values> {
     // Discard an error left by guest code outside the current dispatch.
     let _ = take_guest_error();
 
@@ -53,12 +52,8 @@ pub fn guest_dispatch_function(function_call: FunctionCall) -> Result<ReturnValu
     // SAFETY: Guest execution is serialized. The registry borrow ends before C runs.
     let registered_func =
         if let Some(definition) = unsafe { (&*registry).get(&function_call.function_name) } {
-            let function_call_parameter_types: Vec<ParameterType> = function_call
-                .parameters
-                .iter()
-                .flatten()
-                .map(|p| p.into())
-                .collect();
+            let function_call_parameter_types: Vec<ValueType> =
+                function_call.parameters.iter().map(|p| p.into()).collect();
             definition.verify_parameters(&function_call_parameter_types)?;
             Some(definition.function_pointer)
         } else {
@@ -94,7 +89,8 @@ pub fn guest_dispatch_function(function_call: FunctionCall) -> Result<ReturnValu
     };
 
     // SAFETY: C callbacks return values created by hl_result_from_*.
-    Ok(unsafe { (*function_result).into_return_value() })
+    let value = unsafe { (*function_result).into_return_value() };
+    Ok(value.into_iter().collect())
 }
 
 #[unsafe(no_mangle)]
@@ -102,14 +98,25 @@ pub extern "C" fn hl_register_function_definition(
     function_name: *const c_char,
     func_ptr: CGuestFunc,
     param_no: usize,
-    params_type: *const ParameterType,
-    return_type: ReturnType,
+    params_type: *const FfiValueType,
+    return_type: FfiValueType,
 ) {
     let func_name = unsafe { CStr::from_ptr(function_name).to_string_lossy().into_owned() };
 
-    let func_params = unsafe { slice::from_raw_parts(params_type, param_no).to_vec() };
+    let func_params = unsafe { slice::from_raw_parts(params_type, param_no) }
+        .iter()
+        .map(|ty| {
+            ty.value_type()
+                .expect("C guest functions cannot take void parameters")
+        })
+        .collect();
 
-    let func_def = GuestFunctionDefinition::new(func_name, func_params, return_type, func_ptr);
+    let func_def = GuestFunctionDefinition::new(
+        func_name,
+        func_params,
+        return_type.value_type().into_iter().collect(),
+        func_ptr,
+    );
 
     let registry = &raw mut REGISTERED_C_GUEST_FUNCTIONS;
     // SAFETY: Single vCPU guest execution serializes registry access.
@@ -124,7 +131,7 @@ pub extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
     let func_name = unsafe { function_call.copy_function_name() };
     let return_type = unsafe { function_call.copy_return_type() };
 
-    let result = call_host_function::<ReturnValue>(&func_name, Some(parameters), return_type);
+    let result = call_host_function(&func_name, parameters, return_type.value_type().as_slice());
     // SAFETY: Single vCPU guest execution serializes access to this slot.
     let _ = unsafe { (&raw mut LAST_HOST_RESULT).replace(Some(result)) };
 }
@@ -132,13 +139,13 @@ pub extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
 /// Retrieve the return value stashed by the last `hl_call_host_function`.
 ///
 /// Panics if no value was stashed, the host returned an error, or the type differs.
-pub(crate) fn take_last_host_return<T: TryFrom<ReturnValue>>() -> T {
+pub(crate) fn take_last_host_return<T: ValueTuple>() -> T {
     // SAFETY: Single vCPU guest execution serializes access to this slot.
-    let value = unsafe { (&raw mut LAST_HOST_RESULT).replace(None) }
+    let values = unsafe { (&raw mut LAST_HOST_RESULT).replace(None) }
         .expect("No host return value available")
         .expect("Host function returned an error");
 
-    match T::try_from(value) {
+    match T::from_value(values) {
         Ok(value) => value,
         Err(_) => panic!("Host return value type mismatch"),
     }

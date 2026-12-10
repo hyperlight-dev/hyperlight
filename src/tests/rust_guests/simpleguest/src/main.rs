@@ -28,21 +28,24 @@ use core::task::{Poll, Waker};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
-    Bytes, ParameterType, ParameterValue, ReturnType, ReturnValue,
+    Bytes, Value, ValueType, Values, smallvec,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
+use hyperlight_common::func::{Error as FuncError, SupportedType};
 use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::vmem::{BasicMapping, MappingKind, PAGE_SIZE};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::exit::{abort_with_code, abort_with_code_and_message};
 use hyperlight_guest::future::{self, FutureReader};
-use hyperlight_guest::stream::{self, StreamError, StreamReader};
+use hyperlight_guest::stream::{self, StreamError, StreamReader, StreamWriter};
 #[cfg(target_arch = "x86_64")]
 use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
 use hyperlight_guest_bin::guest_function::register::register_function;
-use hyperlight_guest_bin::host_comm::{call_host_function, print_output_with_host_print};
+use hyperlight_guest_bin::host_comm::{
+    call_host, call_host_function, print_output_with_host_print,
+};
 use hyperlight_guest_bin::memory::malloc;
 use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
 // `log` is intentionally kept here: the LogMessage guest function exercises the
@@ -546,24 +549,30 @@ fn stream_panic() -> StreamReader<u8> {
     })
 }
 
-/// Return a reader of `len` bytes. Byte `i` is `i % 251`, so windows do not repeat the pattern.
-/// The producer builds a chunk at a time, so guest memory stays bounded for any `len`.
-#[guest_function("StreamPattern")]
-fn stream_pattern(len: u32) -> StreamReader<u8> {
+/// Write `len` bytes to `writer`. Byte `i` is `i % 251`, so windows do not repeat the pattern.
+/// It builds a chunk at a time, so guest memory stays bounded for any `len`.
+async fn write_pattern(
+    writer: &mut StreamWriter<u8>,
+    len: u32,
+) -> core::result::Result<(), StreamError> {
     const CHUNK_LEN: u32 = 4096;
 
-    stream::produce(async move |writer| {
-        let mut start = 0;
+    let mut start = 0;
 
-        while start < len {
-            let end = len.min(start.saturating_add(CHUNK_LEN));
-            let chunk: Vec<u8> = (start..end).map(|i| (i % 251) as u8).collect();
-            writer.write_chunk(chunk.into()).await?;
-            start = end;
-        }
+    while start < len {
+        let end = len.min(start.saturating_add(CHUNK_LEN));
+        let chunk: Vec<u8> = (start..end).map(|i| (i % 251) as u8).collect();
+        writer.write_chunk(chunk.into()).await?;
+        start = end;
+    }
 
-        Ok::<_, StreamError>(())
-    })
+    Ok(())
+}
+
+/// Return a reader of [`write_pattern`]'s `len` bytes.
+#[guest_function("StreamPattern")]
+fn stream_pattern(len: u32) -> StreamReader<u8> {
+    stream::produce(async move |writer| write_pattern(writer, len).await)
 }
 
 /// The `StreamThenWait` producers that have not dropped.
@@ -750,6 +759,29 @@ fn send_stream(data: Vec<u8>) -> Result<FutureReader<()>> {
     }))
 }
 
+/// Return a reader of [`write_pattern`]'s `len` bytes and a future of its producer's outcome, as
+/// WASI's `tuple<stream<u8>, future<result<_, error-code>>>` does.
+#[guest_function("StreamWithOutcome")]
+fn stream_with_outcome(len: u32) -> (StreamReader<u8>, FutureReader<()>) {
+    let (reader, mut writer) = stream::new();
+    let outcome = future::produce(async move {
+        write_pattern(&mut writer, len).await?;
+        writer.close();
+        Ok::<_, StreamError>(())
+    });
+
+    (reader, outcome)
+}
+
+#[host_function("HostTuple")]
+fn host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<String>)>;
+
+/// Return the tuple that the host function `HostTuple` returns.
+#[guest_function("ForwardHostTuple")]
+fn forward_host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<String>)> {
+    host_tuple()
+}
+
 #[guest_function("EchoI32")]
 fn echo_i32(v: i32) -> i32 {
     v
@@ -823,21 +855,22 @@ fn round_trip_host_i32(v: i32) -> Result<i32> {
 fn convert_host_return_with_host_call(value: i32) -> Result<i32> {
     struct Converted(i32);
 
-    impl TryFrom<ReturnValue> for Converted {
-        type Error = HyperlightGuestError;
+    impl SupportedType for Converted {
+        const TYPE: ValueType = ValueType::Int;
 
-        fn try_from(value: ReturnValue) -> Result<Self> {
-            let value = i32::try_from(value)?;
-            host_noop()?;
+        fn into_value(self) -> Value {
+            Value::Int(self.0)
+        }
+
+        fn from_value(value: Value) -> core::result::Result<Self, FuncError> {
+            let value = i32::from_value(value)?;
+            host_noop()
+                .map_err(|_| FuncError::ValueConversionFailure(Value::Int(value), "Converted"))?;
             Ok(Self(value))
         }
     }
 
-    let value: Converted = call_host_function(
-        "HostEchoI32",
-        Some(vec![ParameterValue::Int(value)]),
-        ReturnType::Int,
-    )?;
+    let value = call_host::<Converted>("HostEchoI32", (value,))?;
     Ok(value.0)
 }
 
@@ -1329,7 +1362,7 @@ fn twenty_four_k_in_eight_k_out(input: Vec<u8>) -> Vec<u8> {
 
 #[guest_function("CallGivenParamlessHostFuncThatReturnsI64")]
 fn call_given_paramless_hostfunc_that_returns_i64(hostfuncname: String) -> Result<i64> {
-    call_host_function::<i64>(&hostfuncname, None, ReturnType::Long)
+    call_host::<i64>(&hostfuncname, ())
 }
 
 #[guest_function("UseSSE2Registers")]
@@ -1600,7 +1633,7 @@ fn exec_mapped_buffer(base: u64, len: u64) -> bool {
 
 #[guest_function("CallHostExpectError")]
 fn call_host_expect_error(hostfuncname: String) -> Result<()> {
-    let res = call_host_function::<i32>(&hostfuncname, None, ReturnType::Int);
+    let res = call_host::<i32>(&hostfuncname, ());
 
     let Err(e) = res else {
         return Err(HyperlightGuestError::new(
@@ -1960,8 +1993,8 @@ fn execute_vmlaunch() {
 fn main() {
     let print_output_def = GuestFunctionDefinition::<GuestFunc>::new(
         "PrintOutputWithHostPrint".to_string(),
-        Vec::from(&[ParameterType::String]),
-        ReturnType::Int,
+        Vec::from(&[ValueType::String]),
+        Vec::from(&[ValueType::Int]),
         print_output_with_host_print,
     );
     register_function(print_output_def);
@@ -2044,14 +2077,14 @@ fn call_host_spin() -> Result<()> {
 #[guest_function("HostCallLoop")]
 fn host_call_loop(host_func_name: String) -> Result<Vec<u8>> {
     loop {
-        call_host_function::<()>(&host_func_name, None, ReturnType::Void).unwrap();
+        call_host::<()>(&host_func_name, ()).unwrap();
     }
 }
 
 // Calls the given host function (no param, no return value) and then spins indefinitely.
 #[guest_function("CallHostThenSpin")]
 fn call_host_then_spin(host_func_name: String) -> Result<()> {
-    call_host_function::<()>(&host_func_name, None, ReturnType::Void)?;
+    call_host::<()>(&host_func_name, ())?;
     #[expect(
         clippy::empty_loop,
         reason = "This function is used to keep the CPU busy"
@@ -2076,13 +2109,13 @@ fn fuzz_guest_trace(max_depth: u32, msg: String) -> u32 {
 }
 
 // Interprets the given guest function call as a host function call and dispatches it to the host.
-fn fuzz_host_function(func: FunctionCall) -> Result<ReturnValue> {
-    let mut params = func.parameters.unwrap();
+fn fuzz_host_function(func: FunctionCall) -> Result<Values> {
+    let mut params = func.parameters;
     // first parameter must be string (the name of the host function to call)
     let host_func_name = match params.remove(0) {
         // TODO use `swap_remove` instead of `remove` if performance is an issue, but left out
         // to avoid confusion for replicating failure cases
-        ParameterValue::String(name) => name,
+        Value::String(name) => name,
         _ => {
             return Err(HyperlightGuestError::new(
                 ErrorCode::GuestFunctionParameterTypeMismatch,
@@ -2091,12 +2124,12 @@ fn fuzz_host_function(func: FunctionCall) -> Result<ReturnValue> {
         }
     };
 
-    call_host_function::<ReturnValue>(&host_func_name, Some(params), func.expected_return_type)
+    call_host_function(&host_func_name, params, &func.return_types)
 }
 
 #[hyperlight_guest_bin::dispatch]
 #[instrument(skip_all, parent = Span::current(), level= "Trace")]
-fn dispatch(function_call: FunctionCall) -> Result<ReturnValue> {
+fn dispatch(function_call: FunctionCall) -> Result<Values> {
     if function_call.function_name == "FuzzHostFunc" {
         return fuzz_host_function(function_call);
     }
@@ -2112,13 +2145,9 @@ fn dispatch(function_call: FunctionCall) -> Result<ReturnValue> {
         1,
     );
 
-    let result = call_host_function::<i32>(
-        "HostPrint",
-        Some(vec![ParameterValue::String(message.to_string())]),
-        ReturnType::Int,
-    )?;
+    let result = call_host::<i32>("HostPrint", (message.to_string(),))?;
     let function_name = function_call.function_name.clone();
-    let param_len = function_call.parameters.as_ref().map_or(0, Vec::len);
+    let param_len = function_call.parameters.len();
     let call_type = function_call.function_call_type().clone();
 
     if function_name != "ThisIsNotARealFunctionButTheNameIsImportant"
@@ -2132,5 +2161,5 @@ fn dispatch(function_call: FunctionCall) -> Result<ReturnValue> {
         ));
     }
 
-    Ok(ReturnValue::Int(99))
+    Ok(smallvec![Value::Int(99)])
 }

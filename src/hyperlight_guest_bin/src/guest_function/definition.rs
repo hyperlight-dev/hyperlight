@@ -6,16 +6,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterType, ReturnType};
+use hyperlight_common::flatbuffer_wrappers::function_types::{ValueType, Values};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::for_each_tuple;
-use hyperlight_common::func::{
-    Function, ParameterTuple, ResultType, ReturnValue, SupportedReturnType,
-};
+use hyperlight_common::func::{Function, ResultType, ValueTuple};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 
 /// The function pointer type for Rust guest functions.
-pub type GuestFunc = fn(FunctionCall) -> Result<ReturnValue>;
+pub type GuestFunc = fn(FunctionCall) -> Result<Values>;
 
 /// The definition of a function exposed from the guest to the host.
 ///
@@ -26,9 +24,9 @@ pub struct GuestFunctionDefinition<F: Copy> {
     /// The function name
     pub function_name: String,
     /// The type of the parameter values for the host function call.
-    pub parameter_types: Vec<ParameterType>,
-    /// The type of the return value from the host function call
-    pub return_type: ReturnType,
+    pub parameter_types: Vec<ValueType>,
+    /// The type of each returned value in order, as [`ValueTuple::TYPES`] lists them.
+    pub return_types: Vec<ValueType>,
     /// The function pointer to the guest function.
     pub function_pointer: F,
 }
@@ -39,8 +37,8 @@ pub trait IntoGuestFunction<Output, Args>
 where
     Self: Function<Output, Args, HyperlightGuestError>,
     Self: Copy + 'static,
-    Output: SupportedReturnType,
-    Args: ParameterTuple,
+    Output: ValueTuple,
+    Args: ValueTuple,
 {
     #[doc(hidden)]
     const ASSERT_ZERO_SIZED: ();
@@ -54,8 +52,8 @@ pub trait AsGuestFunctionDefinition<Output, Args>
 where
     Self: Function<Output, Args, HyperlightGuestError>,
     Self: IntoGuestFunction<Output, Args>,
-    Output: SupportedReturnType,
-    Args: ParameterTuple,
+    Output: ValueTuple,
+    Args: ValueTuple,
 {
     /// Get the `GuestFunctionDefinition` for this function
     fn as_guest_function_definition(
@@ -71,7 +69,7 @@ macro_rules! impl_host_function {
             F: Fn($($P),*) -> R,
             F: Function<R::ReturnType, ($($P,)*), HyperlightGuestError>,
             F: Copy + 'static, // Copy implies that F has no Drop impl
-            ($($P,)*): ParameterTuple,
+            ($($P,)*): ValueTuple,
             R: ResultType<HyperlightGuestError>,
         {
             // Only functions that can be coerced into a function pointer (i.e., "fn" types)
@@ -111,8 +109,7 @@ macro_rules! impl_host_function {
                     //  2. F has no Drop impl (enforced by the Copy bound).
                     // Therefore, creating an instance of F is safe.
                     let this = unsafe { core::mem::zeroed::<F>() };
-                    let params = fc.parameters.unwrap_or_default();
-                    let params = <($($P,)*) as ParameterTuple>::from_value(params)?;
+                    let params = <($($P,)*) as ValueTuple>::from_value(fc.parameters)?;
                     let result = Function::<R::ReturnType, ($($P,)*), HyperlightGuestError>::call(&this, params)?;
                     Ok(result.into_value())
                 }
@@ -124,21 +121,21 @@ macro_rules! impl_host_function {
 impl<F, Args, Output> AsGuestFunctionDefinition<Output, Args> for F
 where
     F: IntoGuestFunction<Output, Args>,
-    Args: ParameterTuple,
-    Output: SupportedReturnType,
+    Args: ValueTuple,
+    Output: ValueTuple,
 {
     fn as_guest_function_definition(
         &self,
         name: impl Into<String>,
     ) -> GuestFunctionDefinition<GuestFunc> {
-        let parameter_types = Args::TYPE.to_vec();
-        let return_type = Output::TYPE;
+        let parameter_types = Args::TYPES.to_vec();
+        let return_types = Output::TYPES.to_vec();
         let function_pointer = self.into_guest_function();
 
         GuestFunctionDefinition {
             function_name: name.into(),
             parameter_types,
-            return_type,
+            return_types,
             function_pointer,
         }
     }
@@ -150,14 +147,14 @@ impl<F: Copy> GuestFunctionDefinition<F> {
     /// Create a new `GuestFunctionDefinition`.
     pub fn new(
         function_name: String,
-        parameter_types: Vec<ParameterType>,
-        return_type: ReturnType,
+        parameter_types: Vec<ValueType>,
+        return_types: Vec<ValueType>,
         function_pointer: F,
     ) -> Self {
         Self {
             function_name,
             parameter_types,
-            return_type,
+            return_types,
             function_pointer,
         }
     }
@@ -169,14 +166,14 @@ impl<F: Copy> GuestFunctionDefinition<F> {
         function: impl AsGuestFunctionDefinition<Output, Args>,
     ) -> GuestFunctionDefinition<GuestFunc>
     where
-        Args: ParameterTuple,
-        Output: SupportedReturnType,
+        Args: ValueTuple,
+        Output: ValueTuple,
     {
         function.as_guest_function_definition(function_name)
     }
 
     /// Verify that `self` has same signature as the provided `parameter_types`.
-    pub fn verify_parameters(&self, parameter_types: &[ParameterType]) -> Result<()> {
+    pub fn verify_parameters(&self, parameter_types: &[ValueType]) -> Result<()> {
         if self.parameter_types.len() != parameter_types.len() {
             return Err(HyperlightGuestError::new(
                 ErrorCode::GuestFunctionIncorrecNoOfParameters,

@@ -9,9 +9,9 @@ use anyhow::{Result, anyhow};
 use tracing::{Span, instrument};
 
 use super::codec::{ExternalValueSink, ExternalValueSource, control_cap};
-use super::function_types::{ParameterValue, ReturnType};
+use super::function_types::{Value, ValueType, ValueTypes, Values};
 use super::util::try_byte_chunks_len;
-use super::wire::{CallHead, ParamsOut, decode_call, encode_capped};
+use super::wire::{CallHead, ValuesOut, check_return_count, decode_call, encode_capped};
 use crate::stream::{Mux, StreamReader, Transfer};
 
 /// The type of function call.
@@ -28,31 +28,40 @@ pub struct FunctionCall {
     /// The function name
     pub function_name: String,
     /// The parameters for the function call.
-    pub parameters: Option<Vec<ParameterValue>>,
+    pub parameters: Values,
+    /// The type of each returned value in order, as [`ValueTuple::TYPES`] lists them.
+    pub return_types: ValueTypes,
+    /// The type of function call, either to a guest or host function.
     function_call_type: FunctionCallType,
-    /// The return type of the function call
-    pub expected_return_type: ReturnType,
 }
 
 impl FunctionCall {
     #[cfg_attr(feature = "tracing", instrument(skip_all, parent = Span::current(), level= "Trace"))]
     pub fn new(
         function_name: String,
-        parameters: Option<Vec<ParameterValue>>,
+        parameters: Values,
         function_call_type: FunctionCallType,
-        expected_return_type: ReturnType,
+        return_types: &[ValueType],
     ) -> Self {
         Self {
             function_name,
             parameters,
             function_call_type,
-            expected_return_type,
+            return_types: ValueTypes::from_slice(return_types),
         }
     }
 
     /// The type of the function call.
     pub fn function_call_type(&self) -> FunctionCallType {
         self.function_call_type.clone()
+    }
+
+    /// Check that this build can receive values of `return_types`.
+    ///
+    /// A call returns at most 32 values, and a reader requires the `streams` feature.
+    pub fn check_return_types(return_types: &[ValueType]) -> Result<()> {
+        check_return_count(return_types.len())?;
+        return_types.iter().try_for_each(|ty| ty.check_supported())
     }
 
     /// Encode control data and supply borrowed byte parameters to `external_values`.
@@ -67,13 +76,13 @@ impl FunctionCall {
     where
         S: ExternalValueSink<'a> + ?Sized,
     {
-        let parameters = self.parameters.as_deref().unwrap_or_default();
+        let parameters = self.parameters.as_slice();
         let mut external_len = 0usize;
 
         for parameter in parameters {
             let length = match parameter {
-                ParameterValue::VecBytes(value) => value.len(),
-                ParameterValue::ByteChunks(value) => try_byte_chunks_len(value)
+                Value::VecBytes(value) => value.len(),
+                Value::ByteChunks(value) => try_byte_chunks_len(value)
                     .ok_or_else(|| anyhow!("External ByteChunks parameter length overflow"))?,
                 _ => continue,
             };
@@ -87,18 +96,17 @@ impl FunctionCall {
         let head = CallHead {
             name: &self.function_name,
             host: self.function_call_type == FunctionCallType::Host,
-            return_type: self.expected_return_type,
         };
-        let params = ParamsOut {
+        let params = ValuesOut {
             values: parameters,
             xfers: transfers,
         };
-        encode_capped(&(head, params), buffer, cap)?;
+        encode_capped(&(head, self.return_types.as_slice(), params), buffer, cap)?;
 
         for parameter in parameters {
             match parameter {
-                ParameterValue::VecBytes(value) => external_values.push_bytes(value)?,
-                ParameterValue::ByteChunks(value) => external_values.push_chunks(value)?,
+                Value::VecBytes(value) => external_values.push_bytes(value)?,
+                Value::ByteChunks(value) => external_values.push_chunks(value)?,
                 _ => {}
             }
         }
@@ -115,7 +123,7 @@ impl FunctionCall {
     where
         S: ExternalValueSource + ?Sized,
     {
-        let (head, params) = decode_call(control, external_values, streams)
+        let (head, return_types, parameters) = decode_call(control, external_values, streams)
             .and_then(|call| external_values.finish().map(|()| call))
             .inspect_err(|_| streams.fail())?;
 
@@ -124,36 +132,29 @@ impl FunctionCall {
         } else {
             FunctionCallType::Guest
         };
-        let parameters = (!params.is_empty()).then_some(params);
 
         Ok(Self {
             function_name: head.name.to_string(),
             parameters,
             function_call_type,
-            expected_return_type: head.return_type,
+            return_types,
         })
     }
 
     /// Borrow reader parameters in their wire order.
     pub(crate) fn readers(&self) -> impl Iterator<Item = &StreamReader<u8>> {
-        self.parameters
-            .iter()
-            .flatten()
-            .filter_map(|value| match value {
-                ParameterValue::StreamReader(reader) => Some(reader),
-                _ => None,
-            })
+        self.parameters.iter().filter_map(|value| match value {
+            Value::StreamReader(reader) => Some(reader),
+            _ => None,
+        })
     }
 
     /// Take reader parameters to commit their transfers.
     pub(crate) fn into_readers(self) -> impl Iterator<Item = StreamReader<u8>> {
-        self.parameters
-            .into_iter()
-            .flatten()
-            .filter_map(|value| match value {
-                ParameterValue::StreamReader(reader) => Some(reader),
-                _ => None,
-            })
+        self.parameters.into_iter().filter_map(|value| match value {
+            Value::StreamReader(reader) => Some(reader),
+            _ => None,
+        })
     }
 }
 
@@ -163,10 +164,11 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::flatbuffer_wrappers::function_types::{Bytes, ReturnType};
+    use crate::flatbuffer_wrappers::function_types::{Bytes, ValueType, smallvec};
     use crate::flatbuffer_wrappers::wire::{WireValue, decode_value};
+    use crate::func::ValueTuple;
     use crate::stream::{DEFAULT_WINDOW, Side};
-    use crate::transport::{EncodedMessage, ExternalValues, MsgKind};
+    use crate::transport::{EncodedMessage, ExternalValues, MsgKind, PendingMessage};
     use crate::virtq::Segments;
 
     #[derive(Debug, Clone, PartialEq)]
@@ -244,44 +246,43 @@ mod tests {
     fn twelve_parameters_round_trip() -> Result<()> {
         let (control, mut external_values) = encode(&FunctionCall::new(
             "PrintTwelveArgs".to_string(),
-            Some(vec![
-                ParameterValue::String("1".to_string()),
-                ParameterValue::Int(2),
-                ParameterValue::Long(3),
-                ParameterValue::String("4".to_string()),
-                ParameterValue::String("5".to_string()),
-                ParameterValue::Bool(true),
-                ParameterValue::Bool(false),
-                ParameterValue::UInt(8),
-                ParameterValue::ULong(9),
-                ParameterValue::Int(10),
-                ParameterValue::Float(3.123),
-                ParameterValue::Double(0.01),
-            ]),
+            smallvec![
+                Value::String("1".to_string()),
+                Value::Int(2),
+                Value::Long(3),
+                Value::String("4".to_string()),
+                Value::String("5".to_string()),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::UInt(8),
+                Value::ULong(9),
+                Value::Int(10),
+                Value::Float(3.123),
+                Value::Double(0.01),
+            ],
             FunctionCallType::Guest,
-            ReturnType::Int,
+            &[ValueType::Int],
         ))?;
 
         let function_call = decode(&control, &mut external_values)?;
         assert_eq!(function_call.function_name, "PrintTwelveArgs");
-        assert!(function_call.parameters.is_some());
-        let parameters = function_call.parameters.unwrap();
+        let parameters = function_call.parameters;
         assert_eq!(parameters.len(), 12);
         let expected_parameters = vec![
-            ParameterValue::String("1".to_string()),
-            ParameterValue::Int(2),
-            ParameterValue::Long(3),
-            ParameterValue::String("4".to_string()),
-            ParameterValue::String("5".to_string()),
-            ParameterValue::Bool(true),
-            ParameterValue::Bool(false),
-            ParameterValue::UInt(8),
-            ParameterValue::ULong(9),
-            ParameterValue::Int(10),
-            ParameterValue::Float(3.123),
-            ParameterValue::Double(0.01),
+            Value::String("1".to_string()),
+            Value::Int(2),
+            Value::Long(3),
+            Value::String("4".to_string()),
+            Value::String("5".to_string()),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::UInt(8),
+            Value::ULong(9),
+            Value::Int(10),
+            Value::Float(3.123),
+            Value::Double(0.01),
         ];
-        assert!(expected_parameters == parameters);
+        assert!(expected_parameters == parameters[..]);
         assert_eq!(function_call.function_call_type, FunctionCallType::Guest);
 
         Ok(())
@@ -291,25 +292,25 @@ mod tests {
     fn byte_parameters_round_trip_in_external_value_order() {
         let call = FunctionCall::new(
             "external_bytes".to_string(),
-            Some(vec![
-                ParameterValue::Int(7),
-                ParameterValue::UInt(8),
-                ParameterValue::Long(-9),
-                ParameterValue::ULong(10),
-                ParameterValue::Float(1.25),
-                ParameterValue::Double(2.5),
-                ParameterValue::Bool(true),
-                ParameterValue::VecBytes(vec![0xa5; 4096]),
-                ParameterValue::String("middle".to_string()),
-                ParameterValue::ByteChunks(vec![
+            smallvec![
+                Value::Int(7),
+                Value::UInt(8),
+                Value::Long(-9),
+                Value::ULong(10),
+                Value::Float(1.25),
+                Value::Double(2.5),
+                Value::Bool(true),
+                Value::VecBytes(vec![0xa5; 4096]),
+                Value::String("middle".to_string()),
+                Value::ByteChunks(vec![
                     Bytes::from_static(b"chunk one"),
                     Bytes::from_static(b" and two"),
                 ]),
-                ParameterValue::VecBytes(Vec::new()),
-                ParameterValue::ByteChunks(Vec::new()),
-            ]),
+                Value::VecBytes(Vec::new()),
+                Value::ByteChunks(Vec::new()),
+            ],
             FunctionCallType::Host,
-            ReturnType::ByteChunks,
+            &[ValueType::ByteChunks],
         );
 
         let (encoded, mut external_values) = encode(&call).unwrap();
@@ -317,7 +318,8 @@ mod tests {
         assert!(encoded.len() < 4096);
         assert_eq!(external_values.len(), 4096 + 17);
 
-        let (_, params): (CallHead, Vec<WireValue>) = decode_value(&encoded).unwrap();
+        let (_, _, params): (CallHead, Vec<ValueType>, Vec<WireValue>) =
+            decode_value(&encoded).unwrap();
 
         for (index, length, chunked) in [
             (7, 4096, false),
@@ -332,7 +334,7 @@ mod tests {
         assert_eq!(decoded.function_name, "external_bytes");
         assert_eq!(decoded.parameters, call.parameters);
         assert_eq!(decoded.function_call_type(), FunctionCallType::Host);
-        assert_eq!(decoded.expected_return_type, ReturnType::ByteChunks);
+        assert_eq!(decoded.return_types[..], [ValueType::ByteChunks]);
         assert!(external_values.is_empty());
     }
 
@@ -340,12 +342,9 @@ mod tests {
     fn scalar_call_uses_no_external_values() {
         let call = FunctionCall::new(
             "scalars".to_string(),
-            Some(vec![
-                ParameterValue::Int(42),
-                ParameterValue::String("value".to_string()),
-            ]),
+            (42i32, "value".to_string()).into_value(),
             FunctionCallType::Guest,
-            ReturnType::Bool,
+            &[ValueType::Bool],
         );
         let (encoded, mut external_values) = encode(&call).unwrap();
 
@@ -358,9 +357,9 @@ mod tests {
     fn external_parameter_decoder_rejects_invalid_value_sequences() {
         let call = FunctionCall::new(
             "external_bytes".to_string(),
-            Some(vec![ParameterValue::VecBytes(vec![1, 2, 3])]),
+            vec![1u8, 2, 3].into_value(),
             FunctionCallType::Guest,
-            ReturnType::Void,
+            &[],
         );
         let (encoded, _) = encode(&call).unwrap();
 
@@ -382,5 +381,46 @@ mod tests {
             TestExternalValue::VecBytes(Vec::new()),
         ]);
         assert!(decode(&encoded, &mut extra).is_err());
+    }
+
+    #[test]
+    fn return_types_round_trip_in_order() {
+        let call = FunctionCall::new(
+            "pair".to_string(),
+            Values::new(),
+            FunctionCallType::Guest,
+            &[ValueType::UInt, ValueType::Bool],
+        );
+        let (encoded, mut external_values) = encode(&call).unwrap();
+
+        let decoded = decode(&encoded, &mut external_values).unwrap();
+        assert_eq!(decoded.return_types[..], [ValueType::UInt, ValueType::Bool]);
+    }
+
+    #[test]
+    fn new_call_rejects_more_than_32_return_types() {
+        let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let call = FunctionCall::new(
+            "f".to_string(),
+            Values::new(),
+            FunctionCallType::Host,
+            &[ValueType::Int; 33],
+        );
+
+        let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
+        assert_eq!(err.to_string(), "A call returns at most 32 values, not 33");
+    }
+
+    #[test]
+    fn decode_rejects_more_than_32_return_types() {
+        // A guest call to `f` returning 33 `Int` values, with no parameters.
+        let mut control = vec![1, b'f', 0, 33];
+        control.extend([0; 33]);
+        control.push(0);
+
+        let err = decode(&control, &mut TestExternalValues::default())
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "A call returns at most 32 values, not 33");
     }
 }

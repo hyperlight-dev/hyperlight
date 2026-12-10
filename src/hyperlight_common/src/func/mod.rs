@@ -15,24 +15,22 @@ pub(crate) mod error;
 /// - Dynamically dispatching a call from the guest to the appropriate
 ///   host function
 pub(crate) mod functions;
-/// Definitions and functionality for supported parameter types
-pub(crate) mod param_type;
 /// Definitions and functionality for supported return types
 pub(crate) mod ret_type;
+/// Definitions and functionality for supported argument and return value types
+pub(crate) mod typed;
 
 pub use error::Error;
 /// Re-export for `HostFunction` trait
 pub use functions::Function;
-pub use param_type::{ParameterTuple, SupportedParameterType};
-pub use ret_type::{ResultType, SupportedReturnType};
+pub use ret_type::ResultType;
+pub use typed::{SupportedType, ValueTuple};
 
 /// Re-export for chunk-preserving byte values
 pub use crate::flatbuffer_wrappers::function_types::Bytes;
-/// Re-export for `ParameterValue` enum
-pub use crate::flatbuffer_wrappers::function_types::ParameterValue;
-/// Re-export for `ReturnType` enum
-pub use crate::flatbuffer_wrappers::function_types::ReturnType;
-/// Re-export for `ReturnType` enum
-pub use crate::flatbuffer_wrappers::function_types::ReturnValue;
+/// Re-export for `Value` enum
+pub use crate::flatbuffer_wrappers::function_types::Value;
+/// Re-export for `ValueType` enum
+pub use crate::flatbuffer_wrappers::function_types::ValueType;
 
 mod utils;

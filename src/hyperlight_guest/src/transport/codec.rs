@@ -121,7 +121,8 @@ mod tests {
     use alloc::vec::Vec;
 
     use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
-    use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+    use hyperlight_common::flatbuffer_wrappers::function_types::Value;
+    use hyperlight_common::func::ValueTuple;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::PendingMessage;
 
@@ -185,7 +186,7 @@ mod tests {
         let external = Bytes::from(vec![1, 2, 3, 4]);
         let external_ptr = external.as_ptr();
 
-        let result = FunctionCallResult::new(Ok(ReturnValue::ByteChunks(vec![external.clone()])));
+        let result = FunctionCallResult::new(Ok(vec![external.clone()].into_value()));
         let mut host = mux(Side::Host);
         let mut buffer = Vec::new();
         let pending = PendingMessage::new_result(result, 7, &mut host).unwrap();
@@ -201,7 +202,7 @@ mod tests {
             .unwrap()
             .into_inner()
             .unwrap();
-        let ReturnValue::ByteChunks(chunks) = decoded else {
+        let [Value::ByteChunks(chunks)] = decoded.as_slice() else {
             panic!("expected ByteChunks response");
         };
 
@@ -212,7 +213,7 @@ mod tests {
 
     #[test]
     fn response_rejects_payload_length_mismatch() {
-        let result = FunctionCallResult::new(Ok(ReturnValue::UInt(17)));
+        let result = FunctionCallResult::new(Ok(17u32.into_value()));
         let mut host = mux(Side::Host);
         let mut buffer = Vec::new();
         let pending = PendingMessage::new_result(result, 7, &mut host).unwrap();
@@ -254,15 +255,15 @@ mod tests {
     #[test]
     fn request_byte_chunks_retain_transport_storage() {
         use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-        use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
+        use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
 
         let external = Bytes::from(vec![1, 2, 3, 4]);
         let external_ptr = external.as_ptr();
         let call = FunctionCall::new(
             "echo".into(),
-            Some(vec![ParameterValue::ByteChunks(vec![external.clone()])]),
+            vec![external.clone()].into_value(),
             FunctionCallType::Guest,
-            ReturnType::ByteChunks,
+            &[ValueType::ByteChunks],
         );
         let mut host = mux(Side::Host);
         let mut buffer = Vec::new();
@@ -273,9 +274,7 @@ mod tests {
 
         let decoded = decode_request(control_len, segments, &mut mux(Side::Guest)).unwrap();
         assert_eq!(decoded.function_name, "echo");
-        let ParameterValue::ByteChunks(chunks) =
-            decoded.parameters.unwrap().into_iter().next().unwrap()
-        else {
+        let Value::ByteChunks(chunks) = decoded.parameters.into_iter().next().unwrap() else {
             panic!("expected ByteChunks parameter");
         };
 
@@ -291,7 +290,6 @@ mod tests {
         use core::task::{Context, Poll, Waker};
 
         use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-        use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnType};
         use hyperlight_common::stream;
 
         let mut host = mux(Side::Host);
@@ -305,20 +303,20 @@ mod tests {
 
         let call = FunctionCall::new(
             "read".into(),
-            Some(vec![ParameterValue::StreamReader(reader)]),
+            reader.into_value(),
             FunctionCallType::Guest,
-            ReturnType::Void,
+            &[],
         );
 
         let pending = PendingMessage::new_call(call, 1, &mut host).unwrap();
         let msg = pending.encode(&mut buffer).unwrap();
         let segments = Segments::single(Bytes::copy_from_slice(msg.control()));
-        let call = decode_request(msg.header().control_len, segments, &mut guest).unwrap();
+        let mut call = decode_request(msg.header().control_len, segments, &mut guest).unwrap();
 
         drop(msg);
         pending.settle(Ok(())).unwrap();
 
-        let Some(ParameterValue::StreamReader(mut reader)) = call.parameters.unwrap().pop() else {
+        let Some(Value::StreamReader(mut reader)) = call.parameters.pop() else {
             panic!("expected a reader parameter");
         };
 

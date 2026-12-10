@@ -131,9 +131,10 @@ scratch memory. Snapshot restores use the saved transport layout.
 Pool size sets the transport budget. Buffer size determines how many buffers
 share that budget.
 
-The guest cannot know the size of a `String`, `VecBytes`, or `ByteChunks` reply
-in advance. It reserves as many reply buffers as the pool and queue allow.
-Even a small reply can therefore require many buffers to be managed.
+The guest cannot know the size of a reply holding a `String`, `VecBytes`, or
+`ByteChunks` in advance. It reserves as many reply buffers as the pool and
+queue allow. Even a small reply can therefore require many buffers to be
+managed. Other replies reserve only their maximum size.
 
 Consider a 4 KiB request and a 4 KiB reply, each fitting in one buffer.
 With enough queue entries, the same call can have these layouts:

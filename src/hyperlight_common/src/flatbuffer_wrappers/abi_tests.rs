@@ -13,7 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::function_call::{FunctionCall, FunctionCallType};
-use super::function_types::{FunctionCallResult, ParameterValue, ReturnType, ReturnValue};
+use super::function_types::{FunctionCallResult, Value, ValueType, Values, smallvec};
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
@@ -54,13 +54,13 @@ fn message_header() {
 fn function_call() {
     let call = FunctionCall::new(
         "add".to_string(),
-        Some(vec![
-            ParameterValue::Int(-1),
-            ParameterValue::String("hi".to_string()),
-            ParameterValue::VecBytes(vec![1, 2, 3]),
-        ]),
+        smallvec![
+            Value::Int(-1),
+            Value::String("hi".to_string()),
+            Value::VecBytes(vec![1, 2, 3]),
+        ],
         FunctionCallType::Host,
-        ReturnType::Long,
+        &[ValueType::Long],
     );
     let mut buffer = Vec::new();
     let mut external_values = ExternalValues::new();
@@ -70,11 +70,11 @@ fn function_call() {
     let expected = [
         3, b'a', b'd', b'd', // name
         1,                   // host
-        2,                   // ReturnType::Long
+        1, 2,                // return types: 1, Long
         3,                   // parameter count
         0, 1,                // Int(-1), zigzag varint
         6, 2, b'h', b'i',    // String("hi")
-        9, 3, 0,             // ExternalBytes { length: 3, chunked: false }
+        8, 3, 0,             // ExternalBytes { length: 3, chunked: false }
     ];
     assert_wire_bytes("FunctionCall", encoded, &expected);
     assert_eq!(external_values.total_len(), 3);
@@ -85,18 +85,30 @@ fn function_result() {
     let mut buffer = Vec::new();
     let mut external_values = ExternalValues::new();
 
-    let ok = FunctionCallResult::new(Ok(ReturnValue::UInt(300)));
-    let encoded = ok.encode(&mut buffer, &mut external_values, None).unwrap();
-    // Ok, UInt, varint 300.
-    assert_wire_bytes("FunctionCallResult::Ok", encoded, &[0, 1, 0xac, 0x02]);
+    let ok = FunctionCallResult::new(Ok(smallvec![Value::UInt(300)]));
+    let encoded = ok.encode(&mut buffer, &mut external_values, &[]).unwrap();
+    // Ok, 1 value, UInt, varint 300.
+    assert_wire_bytes("FunctionCallResult::Ok", encoded, &[0, 1, 1, 0xac, 0x02]);
+
+    let empty = FunctionCallResult::new(Ok(Values::new()));
+    let encoded = empty
+        .encode(&mut buffer, &mut external_values, &[])
+        .unwrap();
+    // Ok, no values.
+    assert_wire_bytes("FunctionCallResult::Ok empty", encoded, &[0, 0]);
 
     let err = FunctionCallResult::new(Err(GuestError::new(
         ErrorCode::GuestFunctionNotFound,
         "no".to_string(),
     )));
-    let encoded = err.encode(&mut buffer, &mut external_values, None).unwrap();
+    let encoded = err.encode(&mut buffer, &mut external_values, &[]).unwrap();
     // Err, code 4, message "no".
     assert_wire_bytes("FunctionCallResult::Err", encoded, &[1, 4, 2, b'n', b'o']);
+
+    let pair = FunctionCallResult::new(Ok(smallvec![Value::Int(1), Value::Bool(true)]));
+    let encoded = pair.encode(&mut buffer, &mut external_values, &[]).unwrap();
+    // Ok, 2 values, Int(1), Bool(true).
+    assert_wire_bytes("FunctionCallResult::Ok pair", encoded, &[0, 2, 0, 2, 7, 1]);
     assert_eq!(external_values.total_len(), 0);
 }
 
@@ -111,20 +123,19 @@ fn value_tags() {
         (WireValue::Double(0.0), 5),
         (WireValue::String(""), 6),
         (WireValue::Bool(false), 7),
-        (WireValue::Void, 8),
         (
             WireValue::ExternalBytes {
                 length: 0,
                 chunked: false,
             },
-            9,
+            8,
         ),
         (
             WireValue::StreamReader(Transfer {
                 sid: StreamId::new(Side::Host, 1).unwrap(),
                 position: 0,
             }),
-            10,
+            9,
         ),
     ];
     for (value, tag) in cases {
@@ -136,28 +147,27 @@ fn value_tags() {
 #[test]
 fn return_type_tags() {
     let types = [
-        ReturnType::Int,
-        ReturnType::UInt,
-        ReturnType::Long,
-        ReturnType::ULong,
-        ReturnType::Float,
-        ReturnType::Double,
-        ReturnType::String,
-        ReturnType::Bool,
-        ReturnType::Void,
-        ReturnType::VecBytes,
-        ReturnType::ByteChunks,
-        ReturnType::StreamReader,
+        ValueType::Int,
+        ValueType::UInt,
+        ValueType::Long,
+        ValueType::ULong,
+        ValueType::Float,
+        ValueType::Double,
+        ValueType::String,
+        ValueType::Bool,
+        ValueType::VecBytes,
+        ValueType::ByteChunks,
+        ValueType::StreamReader,
     ];
     for (tag, value) in types.into_iter().enumerate() {
-        let what = alloc::format!("ReturnType::{value:?}");
+        let what = alloc::format!("ValueType::{value:?}");
         assert_wire_bytes(&what, &encode(&value), &[tag as u8]);
         assert_eq!(
-            postcard::from_bytes::<ReturnType>(&[tag as u8]).unwrap(),
+            postcard::from_bytes::<ValueType>(&[tag as u8]).unwrap(),
             value
         );
     }
-    assert!(postcard::from_bytes::<ReturnType>(&[types.len() as u8]).is_err());
+    assert!(postcard::from_bytes::<ValueType>(&[types.len() as u8]).is_err());
 }
 
 #[test]

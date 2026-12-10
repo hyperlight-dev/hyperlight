@@ -1,55 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use alloc::format;
 use alloc::string::ToString;
-use alloc::vec;
-use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    ParameterValue, ReturnType, ReturnValue,
-};
+use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::func::{ParameterTuple, SupportedReturnType};
+use hyperlight_common::func::ValueTuple;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
-use hyperlight_guest::{bail, transport};
+use hyperlight_guest::transport;
 
-/// Call a host function and convert its response outside the transport borrow.
-pub fn call_host_function<T>(
+/// Call a host function returning values of `return_types` in order.
+pub fn call_host_function(
     function_name: &str,
-    parameters: Option<Vec<ParameterValue>>,
-    return_type: ReturnType,
-) -> Result<T>
-where
-    T: TryFrom<ReturnValue>,
-{
-    let val =
-        transport::with_ctx(|ctx| ctx.call_host_function(function_name, parameters, return_type))?;
-
-    let Ok(val) = T::try_from(val) else {
-        bail!("G2H: host return value type mismatch");
-    };
-
-    Ok(val)
+    parameters: Values,
+    return_types: &[ValueType],
+) -> Result<Values> {
+    transport::with_ctx(|ctx| ctx.call_host_function(function_name, parameters, return_types))
 }
 
-pub fn call_host<T>(function_name: impl AsRef<str>, args: impl ParameterTuple) -> Result<T>
-where
-    T: SupportedReturnType + TryFrom<ReturnValue>,
-{
-    call_host_function::<T>(function_name.as_ref(), Some(args.into_value()), T::TYPE)
+/// Call a host function returning `T`, and convert its response outside the transport borrow.
+pub fn call_host<T: ValueTuple>(
+    function_name: impl AsRef<str>,
+    args: impl ValueTuple,
+) -> Result<T> {
+    let func = function_name.as_ref();
+    let params = args.into_value();
+
+    let values = transport::with_ctx(|ctx| ctx.call_host_function(func, params, T::TYPES))?;
+
+    // `?` would report a host reply mismatch with guest argument error codes.
+    T::from_value(values).map_err(|err| {
+        HyperlightGuestError::new(
+            ErrorCode::GuestError,
+            format!("G2H: host return value type mismatch: {err}"),
+        )
+    })
 }
 
 /// Print a message using the host's print function.
-pub fn print_output_with_host_print(function_call: FunctionCall) -> Result<ReturnValue> {
-    if let ParameterValue::String(message) = function_call.parameters.unwrap().remove(0) {
-        let res = call_host_function::<i32>(
-            "HostPrint",
-            Some(vec![ParameterValue::String(message)]),
-            ReturnType::Int,
-        )?;
+pub fn print_output_with_host_print(function_call: FunctionCall) -> Result<Values> {
+    if let Some(Value::String(message)) = function_call.parameters.into_iter().next() {
+        let res = call_host::<i32>("HostPrint", (message,))?;
 
-        Ok(ReturnValue::Int(res))
+        Ok(smallvec![Value::Int(res)])
     } else {
         Err(HyperlightGuestError::new(
             ErrorCode::GuestError,

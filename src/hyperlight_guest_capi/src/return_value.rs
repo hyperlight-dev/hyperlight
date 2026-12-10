@@ -13,7 +13,7 @@ use crate::dispatch::take_last_host_return;
 use crate::types::{FfiByteChunks, FfiReturnValue, FfiVec, OwnedFfiByteChunks};
 
 // The reason for the capitalized type in the function names below
-// is to match the names of the variants in hl_ReturnType,
+// is to match the names of the variants in hl_ValueType,
 // which is used in the C macros in macro.h
 
 #[unsafe(no_mangle)]

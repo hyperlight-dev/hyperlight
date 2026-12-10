@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `Sandbox::block_on`, which runs a future on the calling thread and drives stream traffic and ready guest tasks until it completes. The future returns `Result<T, E>`, and sandbox failures convert into `E`. `InterruptHandle::kill()` ends the drive, and poisons the sandbox only when it interrupts the guest. `hyperlight_host::stream` re-exports the stream endpoints.
 * Add `hyperlight_common::future`, futures that carry one value over a stream. `future::new` returns a `FutureReader<T>` and a `FutureWriter<T>`. `FutureWriter::write` writes the value and ends the future without waiting for room. Awaiting the reader returns the value. Completing or dropping the read closes the reader. Dropping an unwritten writer aborts the future. `()`, `Bytes`, `Vec<u8>`, and `String` implement `FutureValue`, which encodes values of at most `MAX_VALUE` bytes. Guest and host functions take and return a `FutureReader<T>`. `hyperlight_guest::future` and `hyperlight_host::future` re-export the future types.
 * Add `hyperlight_guest::future::produce`, which runs an async block in a guest task and returns a future of its outcome. `Ok` writes the value, and `Err` aborts the future. The task runs to completion even after the reader closes, so it never cuts short a stream it writes.
+* Guest and host functions return tuples of up to 32 values, such as a stream with a future of its outcome. Each element implements `SupportedType`. A result moves at most `MAX_TRANSFERS` readers.
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 
@@ -26,17 +27,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `SandboxConfiguration`, `UninitializedSandbox` and
   `MultiUseSandbox::from_snapshot` are deprecated.
 * **Breaking:** Function calls, results and their values are not `Clone`, since a value can hold a stream reader. `SupportedParameterType`, `SupportedReturnType` and `ParameterTuple` do not require `Clone`. `ParameterType`, `ParameterValue`, `ReturnType` and `ReturnValue` have `StreamReader` variants.
+* **Breaking:** `ValueType` replaces `ParameterType` and `ReturnType`, and `Value` replaces `ParameterValue` and `ReturnValue`. `ValueType` does not implement `Default`. C guests use `hl_ValueType` instead of `hl_ParameterType` and `hl_ReturnType`, and `hl_Value` instead of `hl_ParameterValue` and `hl_ReturnValueUnion`. `hl_ValueType_Void` is only a return type.
+* **Breaking:** `SupportedType` replaces `SupportedParameterType` and `SupportedReturnType`, and `ValueTuple` replaces `ParameterTuple`. `ValueTuple::TYPES` replaces `ParameterTuple::TYPE`. `ParameterTuple::SIZE` is removed. Use `TYPES.len()`.
+* **Breaking:** `ValueConversionFailure` replaces `ParameterValueConversionFailure` and `ReturnValueConversionFailure`, and `UnexpectedNoOfValues` replaces `UnexpectedNoOfArguments`, in `HyperlightError` and `func::Error`.
+* **Breaking:** `HostFunctionDefinition::parameter_types` is a `Cow<'static, [ValueType]>` instead of an `Option<Vec<ParameterType>>`. `return_types: Cow<'static, [ValueType]>` replaces `return_type` and lists one type per returned value. It is empty for `()`.
+* **Breaking:** `GuestContext::call_host_function`, `host_comm::call_host_function`, `FunctionCall::new` and `GuestFunctionDefinition::new` take `return_types`, one type per returned value, instead of `return_type`. It is empty for `()`. `FunctionCall::return_types` and `GuestFunctionDefinition::return_types` replace `expected_return_type` and `return_type`. A reply holding no string or bytes reserves only its maximum size.
+* **Breaking:** `FunctionCall::parameters`, `FunctionCall::new`, `GuestContext::call_host_function` and `host_comm::call_host_function` use a `Values` list instead of an `Option<Vec<ParameterValue>>`. An empty list means no arguments. `ValueTuple::into_value` and `from_value` use `Values` instead of `Vec<ParameterValue>`. Build a list with `smallvec!`, which `function_types` re-exports.
+* **Breaking:** A result holds one value per returned value, so a tuple result is the list of its elements. `FunctionCallResult` holds `Values`, which is empty for `()`. `ReturnType::Void` and `ReturnValue::Void` are removed. `ValueTuple` replaces `SupportedReturnType` as the bound on function results and converts `()`, each `SupportedType` and tuples of up to 32 values. `()` does not implement `SupportedType`. A value count mismatch fails with `UnexpectedNoOfValues`.
+* **Breaking:** `host_comm::call_host_function` returns `Values`. Use `call_host::<T>` for a typed result. `GuestFunc`, `guest_dispatch_function` and `#[dispatch]` functions return `Result<Values>` instead of `Result<ReturnValue>`.
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
 * Restoring, recreating, or dropping a sandbox fails host readers of guest streams with `StreamError::Aborted` after their buffered bytes, unless the stream already ended.
-* **Breaking:** Snapshots use ABI 13 and config v7. Regenerate earlier snapshots.
+* **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.
   Compacting without a base clears ancestry.
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
+
+### Removed
+* **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
+* **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 
 ## [v0.20.0] - 2026-12-09
 

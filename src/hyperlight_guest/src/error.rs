@@ -46,23 +46,11 @@ impl From<serde_json::Error> for HyperlightGuestError {
 impl From<FuncError> for HyperlightGuestError {
     fn from(e: FuncError) -> Self {
         match e {
-            FuncError::ParameterValueConversionFailure(..) => HyperlightGuestError::new(
-                ErrorCode::GuestFunctionParameterTypeMismatch,
-                e.to_string(),
-            ),
-            FuncError::ReturnValueConversionFailure(..) => HyperlightGuestError::new(
-                ErrorCode::GuestFunctionParameterTypeMismatch,
-                e.to_string(),
-            ),
-            FuncError::UnexpectedNoOfArguments(..) => HyperlightGuestError::new(
+            FuncError::UnexpectedNoOfValues(..) => HyperlightGuestError::new(
                 ErrorCode::GuestFunctionIncorrecNoOfParameters,
                 e.to_string(),
             ),
-            FuncError::UnexpectedParameterValueType(..) => HyperlightGuestError::new(
-                ErrorCode::GuestFunctionParameterTypeMismatch,
-                e.to_string(),
-            ),
-            FuncError::UnexpectedReturnValueType(..) => HyperlightGuestError::new(
+            FuncError::ValueConversionFailure(..) => HyperlightGuestError::new(
                 ErrorCode::GuestFunctionParameterTypeMismatch,
                 e.to_string(),
             ),

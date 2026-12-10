@@ -129,7 +129,7 @@ can override either definition:
 
 * `pub extern "C" fn hyperlight_main()` runs once at guest startup. Use it to
   register functions or initialize global state.
-* `pub extern "Rust" fn guest_dispatch_function(function_call: FunctionCall) -> Result<Vec<u8>>`
+* `pub extern "Rust" fn guest_dispatch_function(function_call: FunctionCall) -> Result<Values>`
   handles calls that do not match a registered guest function. Its default
   implementation returns `GuestFunctionNotFound`.
 

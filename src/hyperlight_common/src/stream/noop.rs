@@ -88,18 +88,28 @@ impl NoopMux {
 mod tests {
     use super::*;
     use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-    use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, ReturnValue};
-    use crate::func::{ParameterTuple, ReturnType};
-    use crate::future;
+    use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
+    use crate::func::ValueTuple;
+    use crate::future::{self, FutureReader};
     use crate::stream::{self, DEFAULT_WINDOW};
     use crate::transport::PendingMessage;
     use crate::virtq::Segments;
 
+    /// A guest call to `read` returning `T`.
+    fn call_returning<T: ValueTuple>() -> FunctionCall {
+        FunctionCall::new(
+            "read".into(),
+            Values::new(),
+            FunctionCallType::Guest,
+            T::TYPES,
+        )
+    }
+
     #[test]
     fn rejects_a_reader_result() {
         let mut mux = NoopMux::new(Side::Host, DEFAULT_WINDOW);
-        // Ok(StreamReader), host stream 1 at position 0.
-        let err = FunctionCallResult::decode(&[0, 10, 2, 0], &mut Segments::default(), &mut mux)
+        // Ok, 1 value, StreamReader, host stream 1 at position 0.
+        let err = FunctionCallResult::decode(&[0, 1, 9, 2, 0], &mut Segments::default(), &mut mux)
             .err()
             .unwrap();
         assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
@@ -109,7 +119,7 @@ mod tests {
     fn rejects_sending_a_local_reader() {
         let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
         let (reader, _writer) = stream::new();
-        let result = FunctionCallResult::new(Ok(ReturnValue::StreamReader(reader)));
+        let result = FunctionCallResult::new(Ok(reader.into_value()));
         let err = PendingMessage::new_result(result, 1, &mut mux)
             .err()
             .unwrap();
@@ -122,12 +132,51 @@ mod tests {
         let (reader, _writer) = future::new::<()>();
         let call = FunctionCall::new(
             "read".into(),
-            Some(reader.into_value()),
+            reader.into_value(),
             FunctionCallType::Guest,
-            ReturnType::Void,
+            &[],
         );
 
         let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn rejects_a_reader_tuple_result() {
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let call = call_returning::<(u32, StreamReader<u8>)>();
+
+        let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn rejects_a_future_tuple_result() {
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let call = call_returning::<(FutureReader<()>, u32)>();
+
+        let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
+        assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
+    }
+
+    #[test]
+    fn accepts_a_scalar_tuple_result() {
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let call = call_returning::<(u32, bool)>();
+
+        assert!(PendingMessage::new_call(call, 1, &mut mux).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_call_returning_a_reader_tuple() {
+        let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
+
+        // A guest call to `f` returning (UInt, StreamReader), with no parameters.
+        let control = [1, b'f', 0, 2, 1, 10, 0];
+
+        let err = FunctionCall::decode(&control, &mut Segments::default(), &mut mux)
+            .err()
+            .unwrap();
         assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));
     }
 

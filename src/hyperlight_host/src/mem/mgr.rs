@@ -1391,9 +1391,9 @@ mod tests {
     };
 
     use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-    use hyperlight_common::flatbuffer_wrappers::function_types::{
-        ParameterValue, ReturnType, ReturnValue,
-    };
+    #[cfg(feature = "streams")]
+    use hyperlight_common::flatbuffer_wrappers::function_types::Value;
+    use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, StreamWriter};
     use hyperlight_common::transport::MsgHeader;
@@ -1409,6 +1409,7 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::GuestBinary;
+    use crate::func::ValueTuple;
     use crate::mem::layout::SandboxMemoryLayout;
     use crate::mem::memory_region::MemoryRegionType;
     use crate::mem::shared_mem::{ExclusiveSharedMemory, ReadonlySharedMemory};
@@ -1444,34 +1445,26 @@ mod tests {
     }
 
     fn h2g_call(bytes: usize) -> FunctionCall {
-        let params = (bytes != 0).then(|| vec![ParameterValue::VecBytes(vec![0xa5; bytes])]);
-        FunctionCall::new(
-            "call".to_string(),
-            params,
-            FunctionCallType::Guest,
-            ReturnType::Void,
-        )
+        let params = if bytes == 0 {
+            Values::new()
+        } else {
+            vec![0xa5u8; bytes].into_value()
+        };
+
+        FunctionCall::new("call".to_string(), params, FunctionCallType::Guest, &[])
     }
 
     /// A call passing `params` and then a reader whose stream holds `data`, with its open writer.
     #[cfg(feature = "streams")]
-    fn h2g_stream_call(
-        mut params: Vec<ParameterValue>,
-        data: &[u8],
-    ) -> (FunctionCall, StreamWriter<u8>) {
+    fn h2g_stream_call(mut params: Values, data: &[u8]) -> (FunctionCall, StreamWriter<u8>) {
         let (reader, mut writer) = stream::new::<u8>();
         let mut cx = Context::from_waker(Waker::noop());
 
         let written = pin!(writer.write(data)).poll(&mut cx);
         assert!(matches!(written, Poll::Ready(Ok(len)) if len == data.len()));
 
-        params.push(ParameterValue::StreamReader(reader));
-        let call = FunctionCall::new(
-            "call".to_string(),
-            Some(params),
-            FunctionCallType::Guest,
-            ReturnType::Void,
-        );
+        params.push(Value::StreamReader(reader));
+        let call = FunctionCall::new("call".to_string(), params, FunctionCallType::Guest, &[]);
 
         (call, writer)
     }
@@ -1540,7 +1533,7 @@ mod tests {
         let case = TestCase::new();
         let mut mgr = manager(&case);
         let cursor = mgr.h2g_consumer.as_ref().unwrap().avail_cursor();
-        let params = vec![ParameterValue::VecBytes(vec![0xa5; H2G_BUFFER_SIZE * 4])];
+        let params = vec![0xa5u8; H2G_BUFFER_SIZE * 4].into_value();
         let (call, mut writer) = h2g_stream_call(params, b"hello");
 
         let error = mgr.write_guest_function_call(call).unwrap_err();
@@ -1585,7 +1578,7 @@ mod tests {
 
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
         let mut buffer = Vec::new();
-        let result = FunctionCallResult::new(Ok(ReturnValue::Int(7)));
+        let result = FunctionCallResult::new(Ok(7i32.into_value()));
         let pending = PendingMessage::new_result(result, 1, &mut guest).unwrap();
         let response: Vec<u8> = pending
             .encode(&mut buffer)
@@ -1665,7 +1658,7 @@ mod tests {
         let case = TestCase::new();
         let mut mgr = manager(&case);
         let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
-        let params = vec![ParameterValue::VecBytes(vec![0xa5; H2G_BUFFER_SIZE * 2])];
+        let params = vec![0xa5u8; H2G_BUFFER_SIZE * 2].into_value();
         let (call, _writer) = h2g_stream_call(params, b"hello");
 
         let cid = mgr.write_guest_function_call(call).unwrap();
@@ -1697,7 +1690,7 @@ mod tests {
         desc.len = 0;
         case.set_h2g_desc(1, desc);
 
-        let (call, _writer) = h2g_stream_call(Vec::new(), b"hello");
+        let (call, _writer) = h2g_stream_call(Values::new(), b"hello");
         let error = mgr.write_guest_function_call(call).unwrap_err();
 
         assert!(error.to_string().contains("not writable"), "{error:#}");

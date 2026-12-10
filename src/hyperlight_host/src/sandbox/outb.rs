@@ -264,7 +264,7 @@ fn outb_virtq_call(
     }
 
     let name = call.function_name;
-    let args = call.parameters.unwrap_or_default();
+    let args = call.parameters;
 
     let result = host_funcs
         .try_lock()

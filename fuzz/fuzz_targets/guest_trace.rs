@@ -8,7 +8,7 @@ compile_error!("feature `trace` must be enabled to correctly fuzz guest trace fu
 
 use std::sync::{Mutex, OnceLock};
 
-use hyperlight_host::func::{ParameterValue, ReturnType, ReturnValue};
+use hyperlight_host::func::{Value, ValueType};
 use hyperlight_host::{Sandbox, SandboxBuilder};
 use hyperlight_testing::simple_guest_for_fuzzing_as_pathbuf;
 use libfuzzer_sys::arbitrary::Arbitrary;
@@ -66,13 +66,13 @@ fuzz_target!(
 
         let mut sandbox = SANDBOX.get().unwrap().lock().unwrap();
 
-        let func_params = vec![ParameterValue::UInt(max_depth), ParameterValue::String(msg)];
-        let result = sandbox.call_type_erased_guest_function_by_name("FuzzGuestTrace", ReturnType::UInt, func_params);
+        let func_params = vec![Value::UInt(max_depth), Value::String(msg)];
+        let result = sandbox.call_type_erased_guest_function_by_name("FuzzGuestTrace", func_params.into(), &[ValueType::UInt]);
 
         match result {
             Ok(ret_val) => {
-                if let ReturnValue::UInt(depth_reached) = ret_val {
-                    assert!(depth_reached == max_depth);
+                if let [Value::UInt(depth_reached)] = ret_val.as_slice() {
+                    assert!(*depth_reached == max_depth);
                     Corpus::Keep
                 } else {
                 panic!(

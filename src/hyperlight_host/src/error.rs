@@ -12,7 +12,7 @@ use std::time::SystemTimeError;
 
 #[cfg(target_os = "windows")]
 use crossbeam_channel::{RecvError, SendError};
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnValue};
+use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::virtq::VirtqError;
 use thiserror::Error;
@@ -163,10 +163,6 @@ pub enum HyperlightError {
     #[error("Restore_state called with no valid snapshot")]
     NoMemorySnapshot,
 
-    /// Failed to get value from parameter value
-    #[error("Failed To Convert Parameter Value {0:?} to {1:?}")]
-    ParameterValueConversionFailure(ParameterValue, &'static str),
-
     /// a failure occurred processing a PE file
     #[error("Failure processing PE File {0:?}")]
     PEFileProcessingFailure(#[from] goblin::error::Error),
@@ -208,10 +204,6 @@ pub enum HyperlightError {
     #[error("RefCell mut borrow failed")]
     RefCellMutBorrowFailed(#[from] BorrowMutError),
 
-    /// Failed to get value from return value
-    #[error("Failed To Convert Return Value {0:?} to {1:?}")]
-    ReturnValueConversionFailure(ReturnValue, &'static str),
-
     /// Error creating or operating on memory shared with the guest
     #[error("Failed to execute shared memory operation: {0}")]
     SharedMemory(#[from] crate::mem::shared_mem::SharedMemoryError),
@@ -242,21 +234,17 @@ pub enum HyperlightError {
     #[error("TryFromSliceError {0:?}")]
     TryFromSliceError(#[from] TryFromSliceError),
 
-    /// A function was called with an incorrect number of arguments
-    #[error("The number of arguments to the function is wrong: got {0:?} expected {1:?}")]
-    UnexpectedNoOfArguments(usize, usize),
-
-    /// The parameter value type is unexpected
-    #[error("The parameter value type is unexpected got {0:?} expected {1:?}")]
-    UnexpectedParameterValueType(ParameterValue, String),
-
-    /// The return value type is unexpected
-    #[error("The return value type is unexpected got {0:?} expected {1:?}")]
-    UnexpectedReturnValueType(ReturnValue, String),
+    /// A function took or returned an incorrect number of values
+    #[error("The number of values is wrong: got {0:?} expected {1:?}")]
+    UnexpectedNoOfValues(usize, usize),
 
     /// Slice conversion to UTF8 failed
     #[error("String Conversion of UTF8 data to str failed")]
     UTF8StringConversionFailure(#[from] FromUtf8Error),
+
+    /// Failed to get a value of the expected type
+    #[error("Failed To Convert Value {0:?} to {1:?}")]
+    ValueConversionFailure(Value, &'static str),
 
     /// vmm sys Error Occurred
     #[error("vmm sys Error {0:?}")]
@@ -362,22 +350,19 @@ impl HyperlightError {
             | HyperlightError::MetricNotFound(_)
             | HyperlightError::NoHypervisorFound()
             | HyperlightError::NoMemorySnapshot
-            | HyperlightError::ParameterValueConversionFailure(_, _)
             | HyperlightError::PEFileProcessingFailure(_)
             | HyperlightError::RawPointerLessThanBaseAddress(_, _)
             | HyperlightError::RefCellBorrowFailed(_)
             | HyperlightError::RefCellMutBorrowFailed(_)
-            | HyperlightError::ReturnValueConversionFailure(_, _)
             | HyperlightError::SnapshotHostFunctionMismatch { .. }
             | HyperlightError::StreamsActive
             | HyperlightError::SystemTimeError(_)
             | HyperlightError::TryFromSliceError(_)
-            | HyperlightError::UnexpectedNoOfArguments(_, _)
-            | HyperlightError::UnexpectedParameterValueType(_, _)
-            | HyperlightError::UnexpectedReturnValueType(_, _)
+            | HyperlightError::UnexpectedNoOfValues(_, _)
             | HyperlightError::UnsupportedMemoryResetStrategy { .. }
             | HyperlightError::UnrecoverableSandbox
             | HyperlightError::UTF8StringConversionFailure(_)
+            | HyperlightError::ValueConversionFailure(_, _)
             | HyperlightError::SharedMemory(_) => false,
 
             #[cfg(target_os = "windows")]

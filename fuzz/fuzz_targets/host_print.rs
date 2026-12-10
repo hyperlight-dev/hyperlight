@@ -9,7 +9,7 @@ use libfuzzer_sys::{Corpus, fuzz_target};
 static SANDBOX: OnceLock<Mutex<Sandbox>> = OnceLock::new();
 
 // This fuzz target is used to test the HostPrint host function. We generate
-// an arbitrary ParameterValue::String, which is passed to the guest, which passes
+// an arbitrary Value::String, which is passed to the guest, which passes
 // it without modification to the host function.
 // For fuzzing efficiency, we create one Sandbox and reuse it for all fuzzing iterations.
 fuzz_target!(
