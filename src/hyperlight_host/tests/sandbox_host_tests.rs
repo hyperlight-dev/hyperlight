@@ -34,6 +34,17 @@ fn guest_getentropy_fills_buffer() {
 }
 
 #[test]
+fn c_sandbox_registers_host_entropy_only_without_hardware_rng() {
+    with_c_sandbox(|mut sandbox| {
+        let has_hardware_entropy: bool = sandbox.call("HasHardwareEntropy", ()).unwrap();
+        let result: i32 = sandbox
+            .call("CheckHostGetentropy", !has_hardware_entropy)
+            .unwrap();
+        assert_eq!(result, 0);
+    });
+}
+
+#[test]
 fn guest_host_entropy_fills_buffer() {
     with_c_sandbox_from(
         |builder| builder.host_getentropy(),

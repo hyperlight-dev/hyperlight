@@ -91,11 +91,19 @@ fn fill_from_rng(buf: &mut [u8], mut next: impl FnMut() -> Option<u64>) -> bool 
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unused_unsafe, reason = "__cpuid requires unsafe before Rust 1.94")]
-fn fill_random_bytes(buf: &mut [u8]) -> bool {
-    use core::arch::x86_64::{__cpuid, _rdrand64_step};
+#[unsafe(no_mangle)]
+extern "C" fn hyperlight_has_hardware_entropy() -> bool {
+    use core::arch::x86_64::__cpuid;
 
     // SAFETY: CPUID leaf 1 is available on all x86-64 CPUs.
-    if unsafe { __cpuid(1) }.ecx & (1 << 30) == 0 {
+    unsafe { __cpuid(1) }.ecx & (1 << 30) != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fill_random_bytes(buf: &mut [u8]) -> bool {
+    use core::arch::x86_64::_rdrand64_step;
+
+    if !hyperlight_has_hardware_entropy() {
         return false;
     }
     fill_from_rng(buf, || {
@@ -107,7 +115,8 @@ fn fill_random_bytes(buf: &mut [u8]) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn fill_random_bytes(buf: &mut [u8]) -> bool {
+#[unsafe(no_mangle)]
+extern "C" fn hyperlight_has_hardware_entropy() -> bool {
     let features: u64;
     // SAFETY: Hyperlight guests run at EL1, where this ID register is readable.
     unsafe {
@@ -118,7 +127,12 @@ fn fill_random_bytes(buf: &mut [u8]) -> bool {
         );
     }
     // ID_AA64ISAR0_EL1.RNDR occupies bits [63:60]. Value 1 indicates FEAT_RNG.
-    if features >> 60 != 1 {
+    features >> 60 == 1
+}
+
+#[cfg(target_arch = "aarch64")]
+fn fill_random_bytes(buf: &mut [u8]) -> bool {
+    if !hyperlight_has_hardware_entropy() {
         return false;
     }
     fill_from_rng(buf, || {
