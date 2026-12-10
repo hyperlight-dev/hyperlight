@@ -491,14 +491,13 @@ fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
     Some(quote! {
         let captured_rts = rts.clone();
         sb.register_host_function(#hln, move |handle: ::std::vec::Vec<u8>| {
-            let mut rts = captured_rts.lock()
+            let rts = captured_rts.lock()
                 .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
 
             // A handle is a 4-byte little-endian `u32` on the wire.
             let value = handle
                 .first_chunk::<4>()
-                .and_then(|i| rts.#rid.get_mut(u32::from_le_bytes(*i) as usize))
-                .filter(|e| matches!(e, ::hyperlight_common::resource::ResourceEntry::Owned(_)))
+                .and_then(|i| rts.#rid.get(u32::from_le_bytes(*i) as usize))
                 .and_then(::hyperlight_common::resource::ResourceEntry::take);
 
             // Unlock first, so the value's destructor cannot poison the table.
