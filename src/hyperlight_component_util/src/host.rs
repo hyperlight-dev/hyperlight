@@ -331,16 +331,26 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 };
             }
 
+            // Glue without borrowed parameters unmarshals them into these locals, then unlocks the
+            // resource table for the call, so the future codecs that the function runs can lock it.
+            let ids = ft
+                .params
+                .iter()
+                .map(|p| kebab_to_var(p.name.name))
+                .collect::<Vec<_>>();
+
             let call = if ft.async_ {
                 // A host task runs the function and writes its result to the returned future.
                 // The function gets the imports around the call and each poll.
                 quote! {
+                    #(let #ids = #pus;)*
+                    ::core::mem::drop(__rts);
                     let __hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
                     let __hl_call = {
                         #inner_preamble
                         __hl_handle.with(
                             ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
-                            || #callname(__hl_handle.clone(), #(#pus),*),
+                            || #callname(__hl_handle.clone(), #(#ids),*),
                         )
                     };
                     let #outer_id = ::std::sync::Arc::clone(&#outer_id);
@@ -358,6 +368,8 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                         })
                         .await
                     });
+                    let mut __rts = __captured_rts.lock()
+                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                     __rts.tasks.spawn(__hl_task);
                 }
             } else if ft.params.iter().any(|p| has_borrow(&p.ty)) {
@@ -374,14 +386,6 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     );
                 }
             } else {
-                // The resource table is unlocked during the call, so the future codecs that the
-                // function runs can lock it.
-                let ids = ft
-                    .params
-                    .iter()
-                    .map(|p| kebab_to_var(p.name.name))
-                    .collect::<Vec<_>>();
-
                 quote! {
                     #(let #ids = #pus;)*
                     ::core::mem::drop(__rts);
