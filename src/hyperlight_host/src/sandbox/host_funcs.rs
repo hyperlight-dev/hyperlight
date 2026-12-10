@@ -154,14 +154,14 @@ impl FunctionRegistry {
     }
 
     fn register_default_host_getentropy(&mut self) {
+        use crate::func::ValueTuple;
         use crate::func::host_functions::HostFunction;
-        use crate::func::{ParameterTuple, SupportedReturnType};
 
         let hf: HostFunction<Vec<u8>, (i32,)> = default_entropy_func.into();
         let entry = FunctionEntry {
             function: hf.into(),
-            parameter_types: <(i32,)>::TYPE,
-            return_type: <Vec<u8> as SupportedReturnType>::TYPE,
+            parameter_types: <(i32,)>::TYPES,
+            return_types: <Vec<u8> as ValueTuple>::TYPES,
         };
         self.register_host_function("HostGetEntropy".to_string(), entry);
     }
@@ -243,6 +243,7 @@ fn default_writer_func(s: String) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::func::ValueTuple;
 
     #[test]
     fn host_entropy_rejects_out_of_range_lengths() {
@@ -251,7 +252,7 @@ mod tests {
         for len in [i32::MIN, -1, 257, i32::MAX] {
             assert!(
                 registry
-                    .call_host_function("HostGetEntropy", vec![ParameterValue::Int(len)])
+                    .call_host_function("HostGetEntropy", smallvec![Value::Int(len)])
                     .is_err(),
                 "accepted invalid entropy length {len}"
             );
@@ -264,9 +265,9 @@ mod tests {
         let registry = HostFunctions(registry).with_host_getentropy().into_inner();
         for len in [0, 1, 7, 8, 9, 255, 256] {
             let result = registry
-                .call_host_function("HostGetEntropy", vec![ParameterValue::Int(len)])
+                .call_host_function("HostGetEntropy", smallvec![Value::Int(len)])
                 .unwrap();
-            let bytes: Vec<u8> = result.try_into().unwrap();
+            let bytes = Vec::<u8>::from_value(result).unwrap();
             assert_eq!(bytes.len(), len as usize);
         }
     }
