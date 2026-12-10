@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! The wasi:http `service` world, with a guest handler that greets the request path.
+//! The wasi:http `service` world, with a guest handler that echoes requests to `/echo` and greets
+//! other paths.
 
 #![cfg(feature = "streams")]
 
@@ -15,7 +16,7 @@ use hyperlight_common::resource::BorrowedResourceGuard;
 use hyperlight_host::future::{self, FutureReader};
 #[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
-use hyperlight_host::stream::StreamReader;
+use hyperlight_host::stream::{self, StreamReader};
 #[allow(deprecated)]
 use hyperlight_host::{GuestBinary, Sandbox, UninitializedSandbox};
 use hyperlight_testing::wit_guest_as_pathbuf;
@@ -42,9 +43,11 @@ use crate::bindings::wasi::random::{Insecure, InsecureSeed, Random};
 #[derive(Debug, PartialEq)]
 struct Fields(Vec<(FieldName, FieldValue)>);
 
-/// A request, whose handler reads only its path.
+/// A request, with the parts that the guest handler uses.
 struct Request {
     path_with_query: Option<String>,
+    contents: StreamReader<u8>,
+    trailers: FutureReader<Result<Option<Fields>, ErrorCode>>,
 }
 
 /// Request options, which the guest handler never creates.
@@ -126,7 +129,7 @@ impl http::types::Fields<Negative> for Host {
     type T = Fields;
 
     fn new(&mut self) -> Fields {
-        unimplemented!()
+        Fields(Vec::new())
     }
 
     fn from_list(&mut self, entries: Vec<(FieldName, FieldValue)>) -> Result<Fields, HeaderError> {
@@ -251,13 +254,13 @@ impl http::types::Request<Negative, Fields, RequestOptions> for Host {
 
     fn consume_body(
         &mut self,
-        _: Request,
+        request: Request,
         _: FutureReader<Result<(), ErrorCode>>,
     ) -> (
         StreamReader<u8>,
         FutureReader<Result<Option<Fields>, ErrorCode>>,
     ) {
-        unimplemented!()
+        (request.contents, request.trailers)
     }
 }
 
@@ -481,8 +484,16 @@ fn service_sandbox() -> bindings::ServiceSandbox<Host, Sandbox> {
 #[test]
 fn handler_answers_a_request() {
     let mut sb = service_sandbox();
+
+    // An empty body, ended by dropping its writer, and no trailers.
+    let (contents, _) = stream::new();
+    let (trailers, writer) = future::new();
+    writer.write(Ok(None)).unwrap();
+
     let request = Request {
         path_with_query: Some("/smoke".to_string()),
+        contents,
+        trailers,
     };
 
     let (status_code, headers, body, trailers) = sb
@@ -507,4 +518,43 @@ fn handler_answers_a_request() {
     );
     assert_eq!(body, b"hello /smoke");
     assert_matches!(trailers, Ok(None));
+}
+
+/// The body and trailers cross to the guest and back. The host writes the trailers after `handle`
+/// returns.
+#[test]
+fn handler_echoes_a_request() {
+    let mut sb = service_sandbox();
+    let (contents, mut contents_writer) = stream::new();
+    let (trailers, trailers_writer) = future::new();
+    let request = Request {
+        path_with_query: Some("/echo".to_string()),
+        contents,
+        trailers,
+    };
+    let trailer = ("x-trailer".to_string(), b"done".to_vec());
+
+    let (headers, body, trailers) = sb
+        .block_on(|sh| async {
+            contents_writer.write_all(b"ping").await?;
+            contents_writer.close();
+
+            let response = Handler::handle(sh, request).await?.unwrap();
+            trailers_writer.write(Ok(Some(Fields(vec![trailer.clone()]))))?;
+
+            let mut contents = response.contents.unwrap();
+            let mut body = Vec::new();
+
+            while let Some(chunk) = contents.read_chunk().await? {
+                body.extend_from_slice(&chunk);
+            }
+
+            let trailers = response.trailers.await?;
+            anyhow::Ok((response.headers, body, trailers))
+        })
+        .unwrap();
+
+    assert_eq!(headers, Fields(Vec::new()));
+    assert_eq!(body, b"ping");
+    assert_matches!(trailers, Ok(Some(Fields(fields))) if fields == [trailer]);
 }

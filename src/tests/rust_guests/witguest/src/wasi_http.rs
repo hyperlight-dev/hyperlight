@@ -35,7 +35,8 @@ type HostResponse = <Host as Response<Negative, HostFields>>::T;
 pub(crate) struct Guest {}
 
 impl Handler<Positive, ErrorCode, HostRequest, HostResponse> for Guest {
-    /// Answer with a `text/plain` body that greets the request path.
+    /// Echo a request to `/echo`. Answer any other request with a `text/plain` body that greets
+    /// its path.
     async fn handle(
         _slf: SyncHandle<Self>,
         request: HostRequest,
@@ -46,6 +47,10 @@ impl Handler<Positive, ErrorCode, HostRequest, HostResponse> for Guest {
                 &request,
             )
             .unwrap_or_default();
+
+        if path == "/echo" {
+            return Ok(echo(request));
+        }
 
         let content_type = ("content-type".to_string(), b"text/plain".to_vec());
         let headers = <Host as Fields<Negative>>::from_list(&mut Host {}, vec![content_type])
@@ -66,6 +71,30 @@ impl Handler<Positive, ErrorCode, HostRequest, HostResponse> for Guest {
 
         Ok(response)
     }
+}
+
+/// Answer with the body and trailers of `request`.
+fn echo(request: HostRequest) -> HostResponse {
+    // `res` reports errors in handling the request. Echoing has none.
+    let (res, writer) = future::new();
+    writer.write(Ok(())).unwrap();
+
+    let (contents, trailers) =
+        <Host as Request<Negative, HostFields, HostRequestOptions>>::consume_body(
+            &mut Host {},
+            request,
+            res,
+        );
+
+    let headers = <Host as Fields<Negative>>::new(&mut Host {});
+    let (response, _transmitted) = <Host as Response<Negative, HostFields>>::new(
+        &mut Host {},
+        headers,
+        Some(contents),
+        trailers,
+    );
+
+    response
 }
 
 #[allow(refining_impl_trait)]
