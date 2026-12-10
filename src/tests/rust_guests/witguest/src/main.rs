@@ -459,3 +459,26 @@ mod imported_resources_using_other_types {
         world: "w",
     });
 }
+
+mod params_named_like_generated_locals {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:param-names;
+
+            interface names {
+                u32-args: func(args: u32);
+                u32-fc: func(fc: u32, x: u32);
+                u32-state: func(state: u32);
+                stream-hl-readers: func(hl-readers: stream<u8>);
+                async-state: async func(state: u32);
+                async-sh: async func(sh: u32);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
+    });
+}

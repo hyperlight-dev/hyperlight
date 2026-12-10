@@ -1239,6 +1239,12 @@ mod params_named_like_generated_locals {
                 result-i: func(i: result<u32>);
                 own-i: func(i: res);
                 borrow-i: func(i: borrow<res>);
+                own-rts: func(rts: u32, i: res);
+                borrow-rts: func(rts: u32, i: borrow<res>);
+                borrow-to-cleanup: func(to-cleanup: u32, i: borrow<res>);
+                u32-captured-rts: func(captured-rts: u32);
+                u32-captured-imports: func(captured-imports: u32);
+                u32-slf: func(slf: u32);
             }
 
             world w {

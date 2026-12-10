@@ -69,7 +69,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Component bindings return an error when a guest passes an invalid `char` to a host function.
 * `host_bindgen!` and `guest_bindgen!` no longer panic when an interface uses a type alias from another interface, as `wasi:http` 0.3 does with `duration`.
 * `host_bindgen!` and `guest_bindgen!` no longer generate invalid Rust for one-element WIT tuples. A `tuple<u16>` maps to `(u16,)`.
-* `host_bindgen!` and `guest_bindgen!` no longer generate invalid Rust when a WIT parameter shares a name with a local of the generated code, such as `b`, `n` or `i`.
+* `host_bindgen!` and `guest_bindgen!` no longer generate invalid Rust when a WIT parameter shares a name with a local of the generated code, such as `b`, `n`, `i`, `rts` or `hl-readers`.
 * `host_bindgen!` and `guest_bindgen!` no longer panic on types and resources defined or used directly in a world.
 * `guest_bindgen!` no longer generates invalid Rust for an imported resource whose methods use another resource or a `use`d type, as `wasi:http` 0.3 `request` does.
 * `host_bindgen!` no longer generates invalid Rust for an imported function that takes a borrowed resource before an owned one, such as a resource method with an owned resource parameter.

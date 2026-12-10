@@ -911,6 +911,9 @@ fn kebab_to_camel(n: &str) -> Ident {
 
 /// Convert a kebab name to something suitable for use as a
 /// (value-level) variable
+///
+/// The result never starts with `_`, so the bindings start their glue
+/// locals with `__` to keep them apart from WIT names.
 pub fn kebab_to_var(n: &str) -> Ident {
     kebab_to_snake(n)
 }

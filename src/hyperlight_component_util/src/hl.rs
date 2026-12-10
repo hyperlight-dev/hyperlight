@@ -369,7 +369,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 let value = format_ident!("{}_value", id);
                 quote! {
                     let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                    let Some(#value) = rts.#rid[#index as usize].take() else {
+                    let Some(#value) = __rts.#rid[#index as usize].take() else {
                         // todo: better error handling
                         panic!("");
                     };
@@ -412,7 +412,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 let value = format_ident!("{}_value", id);
                 quote! {
                     let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                    let Some(#value) = rts.#rid[#index as usize].borrow() else {
+                    let Some(#value) = __rts.#rid[#index as usize].borrow() else {
                         // todo: better error handling
                         panic!("");
                     };
@@ -425,7 +425,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             let reader = format_ident!("{}_reader", id);
             quote! {
                 let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                let Some(#reader) = hl_readers.get_mut(#index as usize).and_then(::core::option::Option::take) else {
+                let Some(#reader) = __hl_readers.get_mut(#index as usize).and_then(::core::option::Option::take) else {
                     panic!("invalid stream index {}", #index);
                 };
                 (#reader, 4)
@@ -725,8 +725,8 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                 let rid = format_ident!("resource{}", vi);
                 let index = format_ident!("{}_index", id);
                 quote! {
-                    let #index = rts.#rid.len();
-                    rts.#rid.push_back(::hyperlight_common::resource::ResourceEntry::give(#id));
+                    let #index = __rts.#rid.len();
+                    __rts.#rid.push_back(::hyperlight_common::resource::ResourceEntry::give(#id));
                     alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
                 }
             }
@@ -749,16 +749,16 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                 let guard = format_ident!("{}_guard", id);
                 let entry = format_ident!("{}_entry", id);
                 quote! {
-                    let #index = rts.#rid.len();
+                    let #index = __rts.#rid.len();
                     let (#guard, #entry) = unsafe {
                         // # Safety
                         // The returned resource guard is placed in
-                        // the `to_cleanup` list, which is
+                        // the `__to_cleanup` list, which is
                         // unconditionally dropped at the end of this function
                         ::hyperlight_common::resource::ResourceEntry::lend(#id)
                     };
-                    to_cleanup.push(Box::new(#guard));
-                    rts.#rid.push_back(#entry);
+                    __to_cleanup.push(Box::new(#guard));
+                    __rts.#rid.push_back(#entry);
                     alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
                 }
             }
@@ -766,8 +766,8 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
         Value::Stream(_) => {
             let index = format_ident!("{}_index", id);
             quote! {
-                let #index = hl_readers.len();
-                hl_readers.push(#id);
+                let #index = __hl_readers.len();
+                __hl_readers.push(#id);
                 alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
             }
         }
@@ -877,7 +877,7 @@ pub fn lowered_result<'a>(ft: &Func<'a>) -> etypes::Result<'a> {
 ///
 /// A call passes the streams of its parameters in a reader list after them, and returns the
 /// streams of its result in a reader list next to the result bytes. A stream marshals as its
-/// u32 index in the list named `hl_readers`. A future marshals as the stream that carries its
+/// u32 index in the list named `__hl_readers`. A future marshals as the stream that carries its
 /// value.
 pub fn has_stream(vt: &Value) -> bool {
     match vt {
@@ -905,17 +905,17 @@ pub fn has_stream(vt: &Value) -> bool {
     }
 }
 
-/// Emit a statement that declares the empty reader list `hl_readers`, which marshaled streams
+/// Emit a statement that declares the empty reader list `__hl_readers`, which marshaled streams
 /// are pushed to.
 pub fn emit_hl_marshal_readers() -> TokenStream {
-    quote! { let mut hl_readers = alloc::vec::Vec::new(); }
+    quote! { let mut __hl_readers = alloc::vec::Vec::new(); }
 }
 
-/// Emit a statement that turns the received reader list `hl_readers` into the slots that
+/// Emit a statement that turns the received reader list `__hl_readers` into the slots that
 /// unmarshaled streams are taken from.
 pub fn emit_hl_unmarshal_readers() -> TokenStream {
     quote! {
-        let mut hl_readers = hl_readers
+        let mut __hl_readers = __hl_readers
             .into_iter()
             .map(::core::option::Option::Some)
             .collect::<alloc::vec::Vec<_>>();
@@ -936,13 +936,13 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
         };
     };
 
-    let marshal = emit_hl_marshal_value(s, format_ident!("hl_value"), vt);
+    let marshal = emit_hl_marshal_value(s, format_ident!("__hl_value"), vt);
 
     if s.is_guest || !has_own(vt) {
         return quote! {
             ::hyperlight_common::future::FutureReader::into_stream_with(
                 #id,
-                |hl_value| ::core::convert::From::from({ #marshal }),
+                |__hl_value| ::core::convert::From::from({ #marshal }),
             )
         };
     }
@@ -954,17 +954,17 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
     quote! {
         let #encode = ::hyperlight_common::future::FutureReader::encoder(
             &#id,
-            &*rts,
-            |rts, hl_value| ::core::convert::From::from({ #marshal }),
+            &*__rts,
+            |__rts, __hl_value| ::core::convert::From::from({ #marshal }),
         );
         ::hyperlight_common::future::FutureReader::into_stream_split(
             #id,
-            |hl_value| #encode(&mut *rts, hl_value),
+            |__hl_value| #encode(&mut *__rts, __hl_value),
             {
                 #table
-                move |hl_value| {
+                move |__hl_value| {
                     #lock
-                    #encode(&mut *rts, hl_value)
+                    #encode(&mut *__rts, __hl_value)
                 }
             },
         )
@@ -982,7 +982,7 @@ fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
         return quote! { ::hyperlight_common::future::FutureValue::decode };
     };
 
-    let unmarshal = emit_hl_unmarshal_value(s, format_ident!("hl_payload"), vt);
+    let unmarshal = emit_hl_unmarshal_value(s, format_ident!("__hl_payload"), vt);
 
     let (table, lock) = if !s.is_guest && has_own(vt) {
         (emit_table_clone(s), emit_table_lock())
@@ -993,11 +993,11 @@ fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     quote! {
         {
             #table
-            move |hl_bytes: ::hyperlight_common::func::Bytes| {
+            move |__hl_bytes: ::hyperlight_common::func::Bytes| {
                 #lock
-                let hl_payload = &hl_bytes[..];
-                let (hl_value, hl_len) = { #unmarshal };
-                (hl_len == hl_payload.len()).then_some(hl_value)
+                let __hl_payload = &__hl_bytes[..];
+                let (__hl_value, __hl_len) = { #unmarshal };
+                (__hl_len == __hl_payload.len()).then_some(__hl_value)
             }
         }
     }
@@ -1055,23 +1055,23 @@ pub(crate) fn has_borrow(vt: &Value) -> bool {
     }
 }
 
-/// Emit a statement that clones the `Arc` of the resource table into `hl_table`, for a future
+/// Emit a statement that clones the `Arc` of the resource table into `__hl_table`, for a future
 /// codec that outlives the call.
 fn emit_table_clone(s: &State) -> TokenStream {
     let Some(arc) = &s.rts_arc else {
         panic!("host future codecs need the resource table");
     };
 
-    quote! { let hl_table = ::std::sync::Arc::clone(&#arc); }
+    quote! { let __hl_table = ::std::sync::Arc::clone(&#arc); }
 }
 
-/// Emit a statement that locks `hl_table` into `rts`, the table that resource marshaling uses.
+/// Emit a statement that locks `__hl_table` into `__rts`, the table that resource marshaling uses.
 ///
 /// A poisoned table stays usable. A panic leaves every entry valid, and lent entries stay gated
 /// by their own flag.
 fn emit_table_lock() -> TokenStream {
     quote! {
-        let mut rts = hl_table.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let mut __rts = __hl_table.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
     }
 }
 

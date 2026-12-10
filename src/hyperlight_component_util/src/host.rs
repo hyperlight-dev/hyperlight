@@ -31,7 +31,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                 FnName::Plain(n) => {
                     // An async method reaches the wrapper through its `SyncHandle`.
                     let recv = if ft.async_ {
-                        quote! { slf }
+                        quote! { __slf }
                     } else {
                         quote! { self }
                     };
@@ -47,7 +47,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .collect::<Vec<_>>();
                     let result_decl = rtypes::emit_func_result(s, &ft.result);
                     let hln = emit_fn_hl_name(s, ed.kebab_name);
-                    let ret = format_ident!("ret");
+                    let ret = format_ident!("__ret");
                     let mut marshal = ft
                         .params
                         .iter()
@@ -56,7 +56,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &result);
 
                     let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
-                        marshal.push(quote! { hl_readers });
+                        marshal.push(quote! { __hl_readers });
                         emit_hl_marshal_readers()
                     } else {
                         TokenStream::new()
@@ -68,7 +68,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         (
                             quote! { (::std::vec::Vec<u8>, ::std::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>) },
                             quote! {
-                                let (#ret, hl_readers) = #ret;
+                                let (#ret, __hl_readers) = #ret;
                                 #unmarshal_readers
                             },
                         )
@@ -77,22 +77,22 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     };
 
                     let call = quote! {
-                        let mut to_cleanup = Vec::<Box<dyn Drop>>::new();
-                        let marshalled = {
-                            let mut rts = #recv.rt
+                        let mut __to_cleanup = Vec::<Box<dyn Drop>>::new();
+                        let __marshalled = {
+                            let mut __rts = #recv.rt
                                 .lock()
                                 .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                             #marshal_readers
                             #[allow(clippy::unused_unit)]
                             (#(#marshal,)*)
                         };
-                        let #ret = #recv.sb.with_sync(|sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(sb,
+                        let #ret = #recv.sb.with_sync(|__sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(__sb,
                             #hln,
-                            marshalled,
+                            __marshalled,
                         ))?;
                         #unmarshal_readers
                         #[allow(clippy::unused_unit)]
-                        let mut rts = #recv.rt
+                        let mut __rts = #recv.rt
                             .lock()
                             .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                         #[allow(clippy::unused_unit)]
@@ -103,11 +103,11 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         // The call returns the future of the result at once. The future
                         // resolves while the wrapper's `block_on` runs the guest.
                         quote! {
-                            async fn #n(slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
-                                let hl_future = slf.get(|slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                            async fn #n(__slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
+                                let __hl_future = __slf.get(|__slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
                                     #call
                                 })?;
-                                ::std::result::Result::Ok(hl_future.await?)
+                                ::std::result::Result::Ok(__hl_future.await?)
                             }
                         }
                     } else {
@@ -204,8 +204,8 @@ struct SelfInfo {
 }
 impl SelfInfo {
     fn new(orig_id: Ident, imports_trait_bound: TokenStream) -> Self {
-        let outer_id = format_ident!("captured_{}", orig_id);
-        let inner_id = format_ident!("slf");
+        let outer_id = format_ident!("__captured_{}", orig_id);
+        let inner_id = format_ident!("__slf");
         SelfInfo {
             orig_id,
             type_id: vec![(format_ident!("I"), imports_trait_bound)],
@@ -289,7 +289,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
 
             let unmarshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                 pds.push(quote! {
-                    hl_readers: ::std::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>
+                    __hl_readers: ::std::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>
                 });
                 emit_hl_unmarshal_readers()
             } else {
@@ -316,7 +316,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 inner_id,
                 ..
             } = get_self;
-            let ret = format_ident!("ret");
+            let ret = format_ident!("__ret");
             let result = lowered_result(ft);
             let mut marshal_result = emit_hl_marshal_result(s, ret.clone(), &result);
 
@@ -326,7 +326,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 marshal_result = quote! {
                     {
                         #marshal_readers
-                        (#marshal_result, hl_readers)
+                        (#marshal_result, __hl_readers)
                     }
                 };
             }
@@ -335,30 +335,30 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 // A host task runs the function and writes its result to the returned future.
                 // The function gets the imports around the call and each poll.
                 quote! {
-                    let hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
-                    let hl_call = {
+                    let __hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
+                    let __hl_call = {
                         #inner_preamble
-                        hl_handle.with(
+                        __hl_handle.with(
                             ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
-                            || #callname(hl_handle.clone(), #(#pus),*),
+                            || #callname(__hl_handle.clone(), #(#pus),*),
                         )
                     };
                     let #outer_id = ::std::sync::Arc::clone(&#outer_id);
-                    let (#ret, hl_task) = ::hyperlight_common::future::producer(async move {
-                        let mut hl_call = ::core::pin::pin!(hl_call);
+                    let (#ret, __hl_task) = ::hyperlight_common::future::producer(async move {
+                        let mut __hl_call = ::core::pin::pin!(__hl_call);
 
-                        ::std::future::poll_fn(|cx| -> ::std::task::Poll<::std::result::Result<_, ::hyperlight_host::error::HyperlightError>> {
+                        ::std::future::poll_fn(|__cx| -> ::std::task::Poll<::std::result::Result<_, ::hyperlight_host::error::HyperlightError>> {
                             #inner_preamble
-                            hl_handle
+                            __hl_handle
                                 .with(
                                     ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
-                                    || ::core::future::Future::poll(hl_call.as_mut(), cx),
+                                    || ::core::future::Future::poll(__hl_call.as_mut(), __cx),
                                 )
                                 .map(::std::result::Result::Ok)
                         })
                         .await
                     });
-                    rts.tasks.spawn(hl_task);
+                    __rts.tasks.spawn(__hl_task);
                 }
             } else if ft.params.iter().any(|p| has_borrow(&p.ty)) {
                 // Borrows point into the resource table, so it stays locked for the call.
@@ -382,7 +382,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
 
                 quote! {
                     #(let #ids = #pus;)*
-                    ::core::mem::drop(rts);
+                    ::core::mem::drop(__rts);
                     let #ret = {
                         #inner_preamble
                         #callname(
@@ -392,16 +392,16 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                             #(#ids),*
                         )
                     };
-                    let mut rts = captured_rts.lock()
+                    let mut __rts = __captured_rts.lock()
                         .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                 }
             };
 
             quote! {
                 let #outer_id = #orig_id.clone();
-                let captured_rts = rts.clone();
+                let __captured_rts = rts.clone();
                 sb.register_host_function(#hln, move |#(#pds),*| {
-                    let mut rts = captured_rts.lock()
+                    let mut __rts = __captured_rts.lock()
                         .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                     #unmarshal_readers
                     #call
@@ -499,7 +499,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
 
     s.var_offset = ct.instance.evars.len();
     s.cur_trait = Some(import_trait.clone());
-    s.rts_arc = Some(quote! { captured_rts });
+    s.rts_arc = Some(quote! { __captured_rts });
     let imports = ct
         .imports
         .iter()
