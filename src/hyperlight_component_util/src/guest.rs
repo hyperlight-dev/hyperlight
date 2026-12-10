@@ -38,21 +38,21 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 .collect::<Vec<_>>();
             let result_decl = rtypes::emit_func_result(s, &ft.result);
             let hln = emit_fn_hl_name(s, ed.kebab_name);
-            let ret = format_ident!("ret");
+            let ret = format_ident!("__ret");
             let result = lowered_result(ft);
             let mut marshal = ft
                 .params
                 .iter()
                 .map(|p| {
                     let me = emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty);
-                    quote! { args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#me)); }
+                    quote! { __args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#me)); }
                 })
                 .collect::<Vec<_>>();
             let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &result);
 
             let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                 marshal.push(quote! {
-                    args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(hl_readers));
+                    __args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(__hl_readers));
                 });
                 emit_hl_marshal_readers()
             } else {
@@ -65,7 +65,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 (
                     quote! { (::alloc::vec::Vec<u8>, ::alloc::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>) },
                     quote! {
-                        let (#ret, hl_readers) = #ret;
+                        let (#ret, __hl_readers) = #ret;
                         #unmarshal_readers
                     },
                 )
@@ -83,28 +83,28 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 },
             };
             let call = quote! {
-                let mut args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
+                let mut __args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
                 #marshal_readers
                 #(#marshal)*
                 let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
                     #hln,
-                    args,
+                    __args,
                     <#ret_type as ::hyperlight_common::func::ValueTuple>::TYPES,
                 )
-                .and_then(|values| ::core::result::Result::Ok(<#ret_type as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
+                .and_then(|__values| ::core::result::Result::Ok(<#ret_type as ::hyperlight_common::func::ValueTuple>::from_value(__values)?));
                 let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
                 #unmarshal_readers
             };
             let decl = if ft.async_ {
                 // The host call starts the host task at once, and the future awaits its result.
                 quote! {
-                    fn #n(_slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> impl ::core::future::Future<Output = #result_decl> {
+                    fn #n(__slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> impl ::core::future::Future<Output = #result_decl> {
                         #call
                         let #ret = #unmarshal;
                         async move {
                             match #ret.await {
-                                ::core::result::Result::Ok(hl_value) => hl_value,
-                                ::core::result::Result::Err(hl_error) => panic!("bad result from host {}: {:?}", #hln, hl_error),
+                                ::core::result::Result::Ok(__hl_value) => __hl_value,
+                                ::core::result::Result::Err(__hl_error) => panic!("bad result from host {}: {:?}", #hln, __hl_error),
                             }
                         }
                     }
@@ -218,7 +218,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
             let (pds, pus) = ft.params.iter().enumerate()
                 .map(|(i, p)| {
                     let id = kebab_to_var(p.name.name);
-                    let pd = quote! { let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#id) = &fc.parameters[#i] else { panic!("invariant violation: host passed non-VecBytes core hyperlight argument"); }; };
+                    let pd = quote! { let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#id) = &__fc.parameters[#i] else { panic!("invariant violation: host passed non-VecBytes core hyperlight argument"); }; };
                     let pu = emit_hl_unmarshal_param(s, id, &p.ty);
                     (pd, pu)
                 })
@@ -229,16 +229,16 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                 pts.push(quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::StreamReaders });
 
                 (
-                    quote! { mut fc },
+                    quote! { mut __fc },
                     quote! {
-                        let ::core::option::Option::Some(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(hl_readers)) = fc.parameters.pop() else {
+                        let ::core::option::Option::Some(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(__hl_readers)) = __fc.parameters.pop() else {
                             panic!("invariant violation: host passed no StreamReaders core hyperlight argument");
                         };
                         #unmarshal_readers
                     },
                 )
             } else {
-                (quote! { fc }, TokenStream::new())
+                (quote! { __fc }, TokenStream::new())
             };
 
             let get_instance = path
@@ -251,13 +251,13 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     // in WIT, so we need to use a raw component type to
                     // check)
                     quote! {
-                        let mut state = state.#n();
-                        let state = ::core::borrow::BorrowMut::borrow_mut(&mut state);
+                        let mut __state = __state.#n();
+                        let __state = ::core::borrow::BorrowMut::borrow_mut(&mut __state);
                     }
                 })
                 .collect::<Vec<_>>();
             let result = lowered_result(ft);
-            let ret = format_ident!("ret");
+            let ret = format_ident!("__ret");
             let marshal_result = emit_hl_marshal_result(s, ret.clone(), &result);
 
             let (ret_value, ret_types) = if result.as_ref().is_some_and(has_stream) {
@@ -269,7 +269,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                             #marshal_readers
                             ::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![
                                 ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result),
-                                ::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(hl_readers),
+                                ::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(__hl_readers),
                             ]
                         }
                     },
@@ -300,29 +300,29 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     #(#pds)*
                     #(let #args = #pus;)*
                     let #ret = ::hyperlight_guest::future::produce(async move {
-                        let sh = ::hyperlight_common::access::SyncHandle::new();
-                        let fut = <T as Guest>::with_guest_state(|state| {
+                        let __sh = ::hyperlight_common::access::SyncHandle::new();
+                        let __fut = <T as Guest>::with_guest_state(|__state| {
                             #(#get_instance)*
-                            sh.with(state, || #trait_path::#n(sh.clone(), #(#args,)*))
+                            __sh.with(__state, || #trait_path::#n(__sh.clone(), #(#args,)*))
                         });
-                        let mut fut = ::core::pin::pin!(fut);
-                        let hl_value = ::core::future::poll_fn(|cx| {
-                            <T as Guest>::with_guest_state(|state| {
+                        let mut __fut = ::core::pin::pin!(__fut);
+                        let __hl_value = ::core::future::poll_fn(|__cx| {
+                            <T as Guest>::with_guest_state(|__state| {
                                 #(#get_instance)*
-                                sh.with(state, || ::core::future::Future::poll(fut.as_mut(), cx))
+                                __sh.with(__state, || ::core::future::Future::poll(__fut.as_mut(), __cx))
                             })
                         })
                         .await;
-                        ::core::result::Result::Ok::<_, ::core::convert::Infallible>(hl_value)
+                        ::core::result::Result::Ok::<_, ::core::convert::Infallible>(__hl_value)
                     });
                     ::core::result::Result::Ok(#ret_value)
                 }
             } else {
                 quote! {
-                    <T as Guest>::with_guest_state(|state| {
+                    <T as Guest>::with_guest_state(|__state| {
                         #(#pds)*
                         #(#get_instance)*
-                        let #ret = #trait_path::#n(state, #(#pus,)*);
+                        let #ret = #trait_path::#n(__state, #(#pus,)*);
                         ::core::result::Result::Ok(#ret_value)
                     })
                 }
