@@ -13,7 +13,7 @@ use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, T
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers, emit_hl_marshal_result,
     emit_hl_unmarshal_param, emit_hl_unmarshal_readers, emit_hl_unmarshal_result,
-    emit_resource_drop_hl_name, has_stream, lowered_result,
+    emit_resource_drop_hl_name, has_borrow, has_stream, lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -368,7 +368,8 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     });
                     rts.tasks.spawn(hl_task);
                 }
-            } else {
+            } else if ft.params.iter().any(|p| has_borrow(&p.ty)) {
+                // Borrows point into the resource table, so it stays locked for the call.
                 quote! {
                     #inner_preamble
                     let #ret = #callname(
@@ -377,6 +378,30 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                         ),
                         #(#pus),*
                     );
+                }
+            } else {
+                // The resource table is unlocked during the call, so the future codecs that the
+                // function runs can lock it.
+                let ids = ft
+                    .params
+                    .iter()
+                    .map(|p| kebab_to_var(p.name.name))
+                    .collect::<Vec<_>>();
+
+                quote! {
+                    #(let #ids = #pus;)*
+                    ::core::mem::drop(rts);
+                    let #ret = {
+                        #inner_preamble
+                        #callname(
+                            ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
+                                &mut #inner_id
+                            ),
+                            #(#ids),*
+                        )
+                    };
+                    let mut rts = captured_rts.lock()
+                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                 }
             };
 
