@@ -1327,6 +1327,32 @@ mod world_level_resources {
     });
 }
 
+mod borrows_before_owned_resources {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:borrow-own;
+
+            interface i {
+                resource res {
+                    constructor();
+                    merge: func(other: res);
+                    attach: func(x: other);
+                }
+
+                resource other;
+
+                list-then-own: func(xs: list<borrow<res>>, x: res);
+                in-one-param: func(x: tuple<borrow<res>, res>);
+            }
+
+            world w {
+                import i;
+            }
+        "#,
+        world: "w",
+    });
+}
+
 mod deeply_nested {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"

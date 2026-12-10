@@ -45,6 +45,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
 * **Breaking:** `host_bindgen!` export traits and their `Exports` type require the imports type to be `Send + 'static`, as `instantiate` does.
 * **Breaking:** The `sb` field of the `host_bindgen!` exports wrapper is a `SyncOrAsync<S>`. Code that builds the wrapper by hand passes `sb: SyncOrAsync::Sync(sb)` instead of `sb`.
+* **Breaking:** `hyperlight_common::resource::ResourceEntry::take` takes `&self` instead of `&mut self`, and returns `None` while a `BorrowedResourceGuard` for the entry is alive. `ResourceEntry::Owned` holds a `RefCell<Option<T>>`, which is `None` once taken, in place of the `Empty` variant. `BorrowedResourceGuard` is no longer `Sync`.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
 * Restoring, recreating, or dropping a sandbox fails host readers of guest streams with `StreamError::Aborted` after their buffered bytes, unless the stream already ended.
@@ -71,6 +72,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `host_bindgen!` and `guest_bindgen!` no longer generate invalid Rust when a WIT parameter shares a name with a local of the generated code, such as `b`, `n` or `i`.
 * `host_bindgen!` and `guest_bindgen!` no longer panic on types and resources defined or used directly in a world.
 * `guest_bindgen!` no longer generates invalid Rust for an imported resource whose methods use another resource or a `use`d type, as `wasi:http` 0.3 `request` does.
+* `host_bindgen!` no longer generates invalid Rust for an imported function that takes a borrowed resource before an owned one, such as a resource method with an owned resource parameter.
 
 ## [v0.20.0] - 2026-12-09
 
