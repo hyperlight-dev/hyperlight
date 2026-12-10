@@ -926,6 +926,8 @@ pub fn emit_hl_unmarshal_readers() -> TokenStream {
 /// the stream that carries its value.
 ///
 /// Payloads with a `FutureValue` impl use it. Bindings marshal the others as calls marshal them.
+/// A host payload with an owned resource goes into the resource table. A later write fails once
+/// the table is gone.
 fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
         return quote! {
@@ -947,7 +949,7 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
         };
     }
 
-    let table = emit_table_clone(s);
+    let table = emit_table_weak(s);
     let lock = emit_table_lock();
     let encode = format_ident!("{}_encode", id);
 
@@ -964,7 +966,7 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
                 #table
                 move |__hl_value| {
                     #lock
-                    #encode(&mut *__rts, __hl_value)
+                    ::core::option::Option::Some(#encode(&mut *__rts, __hl_value))
                 }
             },
         )
@@ -976,7 +978,7 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
 ///
 /// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
 /// trailing bytes make it invalid. A host payload with an owned resource takes it from the
-/// resource table, which the function locks.
+/// resource table, which the function locks. The function returns `None` once the table is gone.
 fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
         return quote! { ::hyperlight_common::future::FutureValue::decode };
@@ -985,7 +987,7 @@ fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     let unmarshal = emit_hl_unmarshal_value(s, format_ident!("__hl_payload"), vt);
 
     let (table, lock) = if !s.is_guest && has_own(vt) {
-        (emit_table_clone(s), emit_table_lock())
+        (emit_table_weak(s), emit_table_lock())
     } else {
         (TokenStream::new(), TokenStream::new())
     };
@@ -1055,22 +1057,27 @@ pub(crate) fn has_borrow(vt: &Value) -> bool {
     }
 }
 
-/// Emit a statement that clones the `Arc` of the resource table into `__hl_table`, for a future
-/// codec that outlives the call.
-fn emit_table_clone(s: &State) -> TokenStream {
+/// Emit a statement that downgrades the `Arc` of the resource table into `__hl_table`, for a
+/// future codec that outlives the call.
+///
+/// The table can hold the codec through a resource or a host task, so a strong reference would
+/// keep the table alive after its sandbox drops.
+fn emit_table_weak(s: &State) -> TokenStream {
     let Some(arc) = &s.rts_arc else {
         panic!("host future codecs need the resource table");
     };
 
-    quote! { let __hl_table = ::std::sync::Arc::clone(&#arc); }
+    quote! { let __hl_table = ::std::sync::Arc::downgrade(&#arc); }
 }
 
-/// Emit a statement that locks `__hl_table` into `__rts`, the table that resource marshaling uses.
+/// Emit statements that lock `__hl_table` into `__rts`, the table that resource marshaling uses.
+/// The codec returns `None` when the table is gone.
 ///
 /// A poisoned table stays usable. A panic leaves every entry valid, and lent entries stay gated
 /// by their own flag.
 fn emit_table_lock() -> TokenStream {
     quote! {
+        let __hl_table = __hl_table.upgrade()?;
         let mut __rts = __hl_table.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
     }
 }

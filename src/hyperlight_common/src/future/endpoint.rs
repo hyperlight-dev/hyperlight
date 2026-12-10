@@ -28,8 +28,9 @@ const _: () = {
     send_sync::<FutureWriter<()>>();
 };
 
-/// Encodes a value to the bytes that carry it across a call.
-type Encode<T> = Box<dyn FnOnce(T) -> Bytes + Send>;
+/// Encodes a value to the bytes that carry it across a call, or returns `None` when the value
+/// cannot reach the reader.
+type Encode<T> = Box<dyn FnOnce(T) -> Option<Bytes> + Send>;
 
 /// Decodes a value from the bytes that carried it across a call, or returns `None` when they
 /// hold no valid value.
@@ -115,10 +116,14 @@ impl<T> FutureReader<T> {
         self,
         encode: impl FnOnce(T) -> Bytes + Clone + Send + 'static,
     ) -> StreamReader<u8> {
-        self.into_stream_split(encode.clone(), encode)
+        self.into_stream_split(encode.clone(), move |value| Some(encode(value)))
     }
 
     /// Return the reader of a stream that carries the value.
+    ///
+    /// `ready` encodes a value written before this call, and `pending` a later one. `pending`
+    /// returns `None` when the value cannot reach the reader, which fails the write with
+    /// [`StreamError::ReaderClosed`].
     ///
     /// A reader from [`from_stream_with`](Self::from_stream_with) returns its stream, which
     /// carries the bytes that the peer encoded.
@@ -126,7 +131,7 @@ impl<T> FutureReader<T> {
     pub fn into_stream_split(
         self,
         ready: impl FnOnce(T) -> Bytes,
-        pending: impl FnOnce(T) -> Bytes + Send + 'static,
+        pending: impl FnOnce(T) -> Option<Bytes> + Send + 'static,
     ) -> StreamReader<u8> {
         match self.inner {
             Reader::Local(local) => local.into_stream_split(ready, Box::new(pending)),
@@ -261,7 +266,7 @@ impl<T> LocalReader<T> {
             State::Ready(value) => {
                 drop(state);
                 // The stream's reader sees an oversized value as an abort.
-                let _ = forward(&pipe, ready, value);
+                let _ = forward(&pipe, |value| Some(ready(value)), value);
             }
             _ => {
                 drop(state);
@@ -458,14 +463,22 @@ impl<T> Drop for FutureWriter<T> {
 ///
 /// * A closed reader fails before the encode. The value drops here, so its resources never
 ///   enter a table.
+/// * An encode that returns `None` fails like a closed reader.
 /// * Bytes over [`MAX_VALUE`] abort the stream, since its reader would reject them.
-fn forward<T>(pipe: &Pipe, encode: impl FnOnce(T) -> Bytes, value: T) -> Result<(), StreamError> {
+fn forward<T>(
+    pipe: &Pipe,
+    encode: impl FnOnce(T) -> Option<Bytes>,
+    value: T,
+) -> Result<(), StreamError> {
     if pipe.state().reader != EndState::Open {
         pipe.abort_writer();
         return Err(StreamError::ReaderClosed);
     }
 
-    let mut bytes = encode(value);
+    let Some(mut bytes) = encode(value) else {
+        pipe.abort_writer();
+        return Err(StreamError::ReaderClosed);
+    };
 
     if bytes.len() > MAX_VALUE {
         pipe.abort_writer();
@@ -867,7 +880,7 @@ mod tests {
 
         assert_eq!(writer.write(7), Ok(()));
 
-        let stream = reader.into_stream_split(encode_u32, |_| Bytes::new());
+        let stream = reader.into_stream_split(encode_u32, |_| None);
         let reader = FutureReader::from_stream_with(stream, decode_u32);
 
         assert_eq!(poll_once(reader.into_future()), Poll::Ready(Ok(7)));
@@ -876,10 +889,23 @@ mod tests {
     #[test]
     fn value_written_after_crossing_uses_the_pending_encoder() {
         let (reader, writer) = new::<u32>();
-        let stream = reader.into_stream_split(|_| Bytes::new(), encode_u32);
+        let stream = reader.into_stream_split(|_| Bytes::new(), |value| Some(encode_u32(value)));
         let reader = FutureReader::from_stream_with(stream, decode_u32);
 
         assert_eq!(writer.write(7), Ok(()));
         assert_eq!(poll_once(reader.into_future()), Poll::Ready(Ok(7)));
+    }
+
+    #[test]
+    fn failed_pending_encode_fails_the_write_and_aborts() {
+        let (reader, writer) = new::<u32>();
+        let stream = reader.into_stream_split(encode_u32, |_| None);
+        let reader = FutureReader::from_stream_with(stream, decode_u32);
+
+        assert_eq!(writer.write(7), Err(StreamError::ReaderClosed));
+        assert_eq!(
+            poll_once(reader.into_future()),
+            Poll::Ready(Err(StreamError::Aborted))
+        );
     }
 }

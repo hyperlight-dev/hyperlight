@@ -421,7 +421,7 @@ pub struct State<'a, 'b, M = Mod> {
     pub cur_instance: Option<String>,
     /// An expression for the `Arc` of the resource table in the host
     /// glue being emitted. Future codecs that outlive the call lock
-    /// it.
+    /// it through a `Weak`.
     pub rts_arc: Option<TokenStream>,
 }
 
