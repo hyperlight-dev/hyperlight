@@ -39,6 +39,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             let result_decl = rtypes::emit_func_result(s, &ft.result);
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             let ret = format_ident!("ret");
+            let result = lowered_result(ft);
             let mut marshal = ft
                 .params
                 .iter()
@@ -47,7 +48,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     quote! { args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#me)); }
                 })
                 .collect::<Vec<_>>();
-            let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
+            let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &result);
 
             let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                 marshal.push(quote! {
@@ -58,7 +59,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 TokenStream::new()
             };
 
-            let (ret_type, unmarshal_readers) = if ft.result.as_ref().is_some_and(has_stream) {
+            let (ret_type, unmarshal_readers) = if result.as_ref().is_some_and(has_stream) {
                 let unmarshal_readers = emit_hl_unmarshal_readers();
 
                 (
@@ -81,21 +82,40 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     ResourceItemName::Static(mn) => quote! { #mn },
                 },
             };
-            let decl = quote! {
-                fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                    let mut args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
-                    #marshal_readers
-                    #(#marshal)*
-                    let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
-                        #hln,
-                        args,
-                        <#ret_type as ::hyperlight_common::func::ValueTuple>::TYPES,
-                    )
-                    .and_then(|values| ::core::result::Result::Ok(<#ret_type as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
-                    let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
-                    #unmarshal_readers
-                    #[allow(clippy::unused_unit)]
-                    #unmarshal
+            let call = quote! {
+                let mut args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
+                #marshal_readers
+                #(#marshal)*
+                let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
+                    #hln,
+                    args,
+                    <#ret_type as ::hyperlight_common::func::ValueTuple>::TYPES,
+                )
+                .and_then(|values| ::core::result::Result::Ok(<#ret_type as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
+                let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
+                #unmarshal_readers
+            };
+            let decl = if ft.async_ {
+                // The host call starts the host task at once, and the future awaits its result.
+                quote! {
+                    fn #n(_slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> impl ::core::future::Future<Output = #result_decl> {
+                        #call
+                        let #ret = #unmarshal;
+                        async move {
+                            match #ret.await {
+                                ::core::result::Result::Ok(hl_value) => hl_value,
+                                ::core::result::Result::Err(hl_error) => panic!("bad result from host {}: {:?}", #hln, hl_error),
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    fn #n(&mut self, #(#param_decls),*) -> #result_decl {
+                        #call
+                        #[allow(clippy::unused_unit)]
+                        #unmarshal
+                    }
                 }
             };
             match fnname {
