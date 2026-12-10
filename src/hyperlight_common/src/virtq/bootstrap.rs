@@ -31,8 +31,12 @@ impl BootstrapInfo {
     ///
     /// Prefill follows lower-first, per-tier allocation order.
     pub fn prefilled(layout: Layout, pool: PoolLayout) -> Result<Self, RingError> {
-        let posted = pool.slot_count().min(usize::from(layout.desc_table_len())) as u16;
-        Self::new(layout, pool, posted)
+        Self::new(layout, pool, Self::prefill_count(layout, pool))
+    }
+
+    /// Number of buffers [`Self::prefilled`] posts, one per pool slot up to the descriptor count.
+    pub fn prefill_count(layout: Layout, pool: PoolLayout) -> u16 {
+        pool.slot_count().min(usize::from(layout.desc_table_len())) as u16
     }
 
     /// Require every pool tier to be disjoint from the ring and its events.

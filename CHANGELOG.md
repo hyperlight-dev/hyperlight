@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Guest and host functions return tuples of up to 32 values, such as a stream with a future of its outcome. Each element implements `SupportedType`. A result moves at most `MAX_TRANSFERS` readers.
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
+* Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
 * **Breaking:** `SandboxBuilder` queue methods and constants use
@@ -39,6 +40,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
 * Restoring, recreating, or dropping a sandbox fails host readers of guest streams with `StreamError::Aborted` after their buffered bytes, unless the stream already ended.
+* Guest code that retains H2G buffers, such as `ByteChunks` arguments, leaves the host's H2G capacity intact. The guest posts a free slot in place of each retained buffer, adds slots on scratch pages when none are free, and aborts when scratch runs out.
+* Guest function calls with `VecBytes` or `ByteChunks` arguments can use every posted H2G buffer. The host no longer keeps one spare for a later call to release retained values, since the guest reposts its buffers after every turn.
+* **Breaking:** `VirtqConsumer::poll_batch` no longer takes `keep_avail`. Call `poll_batch(count, max_recv_len)`. To leave `n` chains available, check `avail_count() >= count + n` first.
+* Guest stream reads use H2G slots directly for DATA records larger than 128 bytes.
 * **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.

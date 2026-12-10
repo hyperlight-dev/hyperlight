@@ -3,13 +3,12 @@
 
 //! Guest-side virtqueue message decoding.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, FunctionCallResult};
-use hyperlight_common::stream::Mux;
+use hyperlight_common::stream::{GOOD_COPY_LEN, Mux};
 use hyperlight_common::transport::{MsgHeader, MsgKind};
 use hyperlight_common::virtq::Segments;
 
@@ -56,31 +55,32 @@ pub(super) fn decode_response(
 }
 
 /// Apply one H2G `Stream` message payload to `mux`.
-///
-/// DATA is copied to the heap, so its H2G slots can be reposted while readers hold the bytes.
 pub(super) fn recv_stream(control_len: u32, segments: Segments, mux: &mut Mux) -> Result<()> {
     let (control, payloads) = decode_payload(control_len, segments)?;
 
-    mux.recv_records(&control, &mut CopyingSource(payloads))
+    mux.recv_records(&control, &mut StreamSource(payloads))
         .with_context(|| "invalid H2G stream message")
 }
 
-/// Supplies external values as heap copies of transport-backed segments.
-///
-/// TODO: Remove this once the transport can support external values without copying.
-struct CopyingSource(Segments);
+/// Copies DATA parts of at most [`GOOD_COPY_LEN`] bytes so they do not pin a slot. A part is a
+/// record's bytes in one H2G slot. Larger parts keep their slot owners.
+struct StreamSource(Segments);
 
-impl ExternalValueSource for CopyingSource {
+impl ExternalValueSource for StreamSource {
     fn take_bytes(&mut self, length: usize) -> anyhow::Result<Vec<u8>> {
         self.0.take_bytes(length)
     }
 
     fn take_chunks(&mut self, length: usize) -> anyhow::Result<Vec<Bytes>> {
-        if length == 0 {
-            return Ok(Vec::new());
+        let mut chunks = self.0.take_chunks(length)?;
+
+        for chunk in &mut chunks {
+            if chunk.len() <= GOOD_COPY_LEN {
+                *chunk = Bytes::copy_from_slice(chunk);
+            }
         }
 
-        Ok(vec![Bytes::from(self.0.take_bytes(length)?)])
+        Ok(chunks)
     }
 
     fn finish(&mut self) -> anyhow::Result<()> {
@@ -285,7 +285,7 @@ mod tests {
 
     #[cfg(feature = "streams")]
     #[test]
-    fn stream_data_is_copied_out_of_transport_storage() {
+    fn only_large_stream_records_pin_a_shared_slot() {
         use core::pin::pin;
         use core::task::{Context, Poll, Waker};
 
@@ -297,13 +297,23 @@ mod tests {
         let mut buffer = Vec::new();
         let mut cx = Context::from_waker(Waker::noop());
 
-        let (reader, mut writer) = stream::new::<u8>();
-        let written = pin!(writer.write(b"data")).poll(&mut cx);
-        assert!(matches!(written, Poll::Ready(Ok(4))));
+        let small_data = [0x5a; GOOD_COPY_LEN];
+        let large_data = [0xa5; GOOD_COPY_LEN + 1];
+        let (small, mut small_writer) = stream::new::<u8>();
+        let (large, mut large_writer) = stream::new::<u8>();
+
+        assert_eq!(
+            pin!(small_writer.write(&small_data)).poll(&mut cx),
+            Poll::Ready(Ok(small_data.len()))
+        );
+        assert_eq!(
+            pin!(large_writer.write(&large_data)).poll(&mut cx),
+            Poll::Ready(Ok(large_data.len()))
+        );
 
         let call = FunctionCall::new(
             "read".into(),
-            reader.into_value(),
+            (small, large).into_value(),
             FunctionCallType::Guest,
             &[],
         );
@@ -316,24 +326,66 @@ mod tests {
         drop(msg);
         pending.settle(Ok(())).unwrap();
 
-        let Some(Value::StreamReader(mut reader)) = call.parameters.pop() else {
-            panic!("expected a reader parameter");
+        let [Value::StreamReader(small), Value::StreamReader(large)] =
+            call.parameters.as_mut_slice()
+        else {
+            panic!("expected two reader parameters");
         };
 
         let pending = PendingMessage::next_stream(&mut host, 4096).unwrap();
         let msg = pending.encode(&mut buffer).unwrap();
-        let external: Vec<u8> = msg.external_chunks().flatten().copied().collect();
-        let external = Bytes::from(external);
-        let external_ptr = external.as_ptr();
-        let segments = Segments::new([Bytes::copy_from_slice(msg.control()), external]);
+        let mut slot = msg.control().to_vec();
 
+        for chunk in msg.external_chunks() {
+            slot.extend_from_slice(chunk);
+        }
+
+        let slot = Bytes::from(slot);
+        let segments = Segments::single(slot.clone());
         recv_stream(msg.header().control_len, segments, &mut guest).unwrap();
 
-        let Poll::Ready(Ok(Some(chunk))) = pin!(reader.read_chunk()).poll(&mut cx) else {
-            panic!("expected a DATA chunk");
+        let Poll::Ready(Ok(Some(small))) = pin!(small.read_chunk()).poll(&mut cx) else {
+            panic!("expected the small DATA record");
         };
 
-        assert_eq!(chunk.as_ref(), b"data");
-        assert_ne!(chunk.as_ptr(), external_ptr);
+        let Poll::Ready(Ok(Some(large))) = pin!(large.read_chunk()).poll(&mut cx) else {
+            panic!("expected the large DATA record");
+        };
+
+        assert_eq!(large.as_ref(), large_data);
+        assert!(slot.as_ptr_range().contains(&large.as_ptr()));
+        drop(large);
+
+        assert!(slot.is_unique());
+        assert_eq!(small.as_ref(), small_data);
+    }
+
+    #[test]
+    fn split_stream_records_copy_small_parts() {
+        let first = Bytes::from(vec![1]);
+        let second = Bytes::from(vec![2; GOOD_COPY_LEN]);
+        let mut source = StreamSource(Segments::new([first.clone(), second.clone()]));
+
+        let chunks = source.take_chunks(GOOD_COPY_LEN + 1).unwrap();
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].as_ref(), [1]);
+        assert_eq!(chunks[1].as_ref(), [2; GOOD_COPY_LEN]);
+        assert!(first.is_unique());
+        assert!(second.is_unique());
+    }
+
+    #[test]
+    fn split_stream_records_pin_large_parts() {
+        let first = Bytes::from(vec![1; 100]);
+        let second = Bytes::from(vec![2; 4000]);
+        let mut source = StreamSource(Segments::new([first.clone(), second.clone()]));
+
+        let chunks = source.take_chunks(4100).unwrap();
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].as_ref(), [1; 100]);
+        assert!(first.is_unique());
+        assert_eq!(chunks[1].as_ptr(), second.as_ptr());
     }
 }

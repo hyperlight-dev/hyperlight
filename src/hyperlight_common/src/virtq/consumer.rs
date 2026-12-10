@@ -519,16 +519,20 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
         Ok(Some((chain, reply)))
     }
 
-    /// Poll `count` chains while keeping at least `keep_avail` available.
+    /// Count the available chains without polling them.
+    pub fn avail_count(&self) -> Result<usize, VirtqError> {
+        Ok(self.inner.avail_count()?)
+    }
+
+    /// Poll exactly `count` chains.
     ///
     /// Returns `None` and restores the consumer's local state when fewer than
-    /// `count + keep_avail` chains are available. Complete each returned chain
-    /// through [`complete`](Self::complete).
+    /// `count` chains are available. Complete each returned chain through
+    /// [`complete`](Self::complete).
     ///
     /// # Arguments
     ///
     /// * `count` - Exact number of chains to return.
-    /// * `keep_avail` - Minimum number of chains to leave available.
     /// * `max_recv_len` - Maximum readable payload size accepted for each chain
     ///   independently.
     ///
@@ -540,34 +544,23 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
     pub fn poll_batch(
         &mut self,
         count: usize,
-        keep_avail: usize,
         max_recv_len: usize,
     ) -> Result<Option<PolledChains<M>>, VirtqError> {
-        let Some(total) = count.checked_add(keep_avail) else {
-            return Ok(None);
-        };
-
         // Every chain consumes at least one descriptor.
-        if total > self.inner.num_free() {
+        if count > self.inner.num_free() {
             return Ok(None);
         }
 
         let mut polled = PolledChains::new();
         polled
-            .try_reserve_exact(total)
+            .try_reserve_exact(count)
             .map_err(|_| VirtqError::Bookkeeping)?;
 
         // Polling changes only local bookkeeping until a chain is completed.
         let cp = self.inner.poll_checkpoint();
         let next_token = self.next_token;
 
-        let mut batch_cp = None;
-
-        while polled.len() < total {
-            if keep_avail != 0 && polled.len() == count {
-                batch_cp = Some((self.inner.poll_checkpoint(), self.next_token));
-            }
-
+        while polled.len() < count {
             if let Some(chain) = self.poll(max_recv_len)? {
                 polled.push(chain);
                 continue;
@@ -575,10 +568,6 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
 
             self.rollback_polled(cp, next_token, polled);
             return Ok(None);
-        }
-
-        if let Some((checkpoint, next_token)) = batch_cp {
-            self.rollback_polled(checkpoint, next_token, polled.drain(count..));
         }
 
         Ok(Some(polled))
@@ -641,12 +630,7 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
     ///
     /// `polled` must contain every chain acquired since `checkpoint` on this consumer,
     /// with no intervening completions.
-    fn rollback_polled(
-        &mut self,
-        cp: Checkpoint,
-        next: u32,
-        polled: impl IntoIterator<Item = PolledChain<M>>,
-    ) {
+    fn rollback_polled(&mut self, cp: Checkpoint, next: u32, polled: PolledChains<M>) {
         // No chain handle may survive when its descriptor becomes pollable again.
         let ids = polled.into_iter().map(|(recv, reply)| {
             let id = recv.token().id;
@@ -1121,67 +1105,19 @@ mod tests {
         }
 
         let cursor = consumer.avail_cursor();
-        assert!(consumer.poll_batch(21, 0, 0).unwrap().is_none());
+        assert!(consumer.poll_batch(21, 0).unwrap().is_none());
         assert_eq!(consumer.avail_cursor(), cursor);
         assert_eq!(consumer.inner.num_inflight(), 0);
         assert_eq!(consumer.next_token, 0);
         assert!(producer.poll().unwrap().is_none());
 
-        let reserved = consumer.poll_batch(20, 0, 0).unwrap().unwrap();
+        let reserved = consumer.poll_batch(20, 0).unwrap().unwrap();
         for (recv, reply) in reserved {
             consumer.complete(recv, reply).unwrap();
         }
         for _ in 0..20 {
             assert!(producer.poll().unwrap().is_some());
         }
-    }
-
-    #[test]
-    fn test_poll_batch_keeps_chains_available() {
-        let ring = make_ring(16);
-        let (mut producer, mut consumer, _notifier) = make_test_producer(&ring);
-
-        for _ in 0..3 {
-            let chain = producer.chain().writable(16).build().unwrap();
-            producer.submit(chain).unwrap();
-        }
-
-        let polled = consumer.poll_batch(2, 1, 0).unwrap().unwrap();
-        assert_eq!(consumer.avail_cursor().head(), 2);
-        assert_eq!(consumer.inner.num_inflight(), 2);
-        assert_eq!(consumer.next_token, 2);
-
-        for (recv, reply) in polled {
-            consumer.complete(recv, reply).unwrap();
-        }
-
-        let (recv, reply) = consumer.poll(0).unwrap().unwrap();
-        assert_eq!(recv.token().seq, 2);
-        consumer.complete(recv, reply).unwrap();
-        producer.drain(drop).unwrap();
-    }
-
-    #[test]
-    fn test_poll_batch_rolls_back_when_keep_avail_is_unmet() {
-        let ring = make_ring(16);
-        let (mut producer, mut consumer, _notifier) = make_test_producer(&ring);
-
-        for _ in 0..2 {
-            let chain = producer.chain().writable(16).build().unwrap();
-            producer.submit(chain).unwrap();
-        }
-
-        let cursor = consumer.avail_cursor();
-        assert!(consumer.poll_batch(2, 1, 0).unwrap().is_none());
-        assert_eq!(consumer.avail_cursor(), cursor);
-        assert_eq!(consumer.inner.num_inflight(), 0);
-        assert_eq!(consumer.next_token, 0);
-
-        let polled = consumer.poll_batch(2, 0, 0).unwrap().unwrap();
-        for (recv, reply) in polled {
-            consumer.complete(recv, reply).unwrap();
-        }
-        producer.drain(drop).unwrap();
     }
 
     #[test]
@@ -1196,11 +1132,11 @@ mod tests {
 
         let existing = consumer.poll(0).unwrap().unwrap();
         let cursor = consumer.avail_cursor();
-        assert!(consumer.poll_batch(3, 0, 0).unwrap().is_none());
+        assert!(consumer.poll_batch(3, 0).unwrap().is_none());
         assert_eq!(consumer.avail_cursor(), cursor);
         assert_eq!(consumer.inner.num_inflight(), 1);
 
-        let reserved = consumer.poll_batch(2, 0, 0).unwrap().unwrap();
+        let reserved = consumer.poll_batch(2, 0).unwrap().unwrap();
         consumer.complete(existing.0, existing.1).unwrap();
         for (recv, reply) in reserved {
             consumer.complete(recv, reply).unwrap();
@@ -1217,11 +1153,11 @@ mod tests {
         producer.submit(chain).unwrap();
 
         let cursor = consumer.avail_cursor();
-        assert!(consumer.poll_batch(2, 0, 0).unwrap().is_none());
+        assert!(consumer.poll_batch(2, 0).unwrap().is_none());
         assert_eq!(consumer.avail_cursor(), cursor);
         assert_eq!(consumer.inner.num_inflight(), 0);
 
-        let mut reserved = consumer.poll_batch(1, 0, 0).unwrap().unwrap();
+        let mut reserved = consumer.poll_batch(1, 0).unwrap().unwrap();
         let (recv, reply) = reserved.pop().unwrap();
         let ReplyChain::Writable(writable) = &reply else {
             panic!("expected writable chain");
@@ -1240,7 +1176,7 @@ mod tests {
             let chain = producer.chain().writable(16).build().unwrap();
             producer.submit(chain).unwrap();
         }
-        let reserved = consumer.poll_batch(3, 0, 0).unwrap().unwrap();
+        let reserved = consumer.poll_batch(3, 0).unwrap().unwrap();
         for (recv, reply) in reserved {
             consumer.complete(recv, reply).unwrap();
         }
@@ -1253,10 +1189,10 @@ mod tests {
 
         let cursor = consumer.avail_cursor();
         assert_eq!(cursor.head(), 3);
-        assert!(consumer.poll_batch(2, 0, 0).unwrap().is_none());
+        assert!(consumer.poll_batch(2, 0).unwrap().is_none());
         assert_eq!(consumer.avail_cursor(), cursor);
 
-        let mut reserved = consumer.poll_batch(1, 0, 0).unwrap().unwrap();
+        let mut reserved = consumer.poll_batch(1, 0).unwrap().unwrap();
         let (recv, reply) = reserved.pop().unwrap();
         consumer.complete(recv, reply).unwrap();
         producer.drain(drop).unwrap();
@@ -1276,7 +1212,7 @@ mod tests {
         let notifications = notifier.notification_count();
 
         // The unsuccessful batch crosses the token counter's wrap boundary.
-        assert!(consumer.poll_batch(3, 0, 0).unwrap().is_none());
+        assert!(consumer.poll_batch(3, 0).unwrap().is_none());
         assert_eq!(consumer.avail_cursor(), avail);
         assert_eq!(consumer.used_cursor(), used);
         assert_eq!(consumer.inner.num_inflight(), 0);
@@ -1285,81 +1221,10 @@ mod tests {
         assert!(producer.poll().unwrap().is_none());
 
         // A retry receives the same token sequence.
-        let polled = consumer.poll_batch(2, 0, 0).unwrap().unwrap();
+        let polled = consumer.poll_batch(2, 0).unwrap().unwrap();
         assert_eq!(polled[0].0.token().seq, u32::MAX);
         assert_eq!(polled[1].0.token().seq, 0);
         assert_eq!(consumer.next_token, 1);
-        for (recv, reply) in polled {
-            consumer.complete(recv, reply).unwrap();
-        }
-        producer.drain(drop).unwrap();
-    }
-
-    #[test]
-    fn test_poll_batch_keeps_multi_descriptor_chains_available() {
-        let ring = make_ring(16);
-        let (mut producer, mut consumer, _notifier) = make_test_producer(&ring);
-        let chain = producer.chain().writable(8).build().unwrap();
-        let first_token = producer.submit(chain).unwrap();
-        let chain = producer.chain().writable(8).writable(8).build().unwrap();
-        let second_token = producer.submit(chain).unwrap();
-        let chain = producer
-            .chain()
-            .writable(8)
-            .writable(8)
-            .writable(8)
-            .build()
-            .unwrap();
-        let third_token = producer.submit(chain).unwrap();
-
-        // The two spare chains occupy five descriptors, not two.
-        let mut polled = consumer.poll_batch(1, 2, 0).unwrap().unwrap();
-        assert_eq!(polled.len(), 1);
-        assert_eq!(consumer.avail_cursor().head(), 1);
-        assert_eq!(consumer.used_cursor().head(), 0);
-        assert_eq!(consumer.inner.num_inflight(), 1);
-        assert_eq!(consumer.next_token, 1);
-        let first = polled.pop().unwrap();
-        assert_eq!(first.0.token().id, first_token.id);
-
-        // Both spare chains remain available in their original order.
-        let second = consumer.poll(0).unwrap().unwrap();
-        assert_eq!(second.0.token().id, second_token.id);
-        assert_eq!(second.0.token().seq, 1);
-        assert_eq!(consumer.inner.num_inflight(), 3);
-        let third = consumer.poll(0).unwrap().unwrap();
-        assert_eq!(third.0.token().id, third_token.id);
-        assert_eq!(third.0.token().seq, 2);
-        assert_eq!(consumer.inner.num_inflight(), 6);
-        consumer.complete(first.0, first.1).unwrap();
-        consumer.complete(second.0, second.1).unwrap();
-        consumer.complete(third.0, third.1).unwrap();
-        producer.drain(drop).unwrap();
-    }
-
-    #[test]
-    fn test_poll_batch_zero_count_keeps_full_ring_available() {
-        let ring = make_ring(32);
-        let (mut producer, mut consumer, _notifier) = make_test_producer(&ring);
-        for _ in 0..32 {
-            let chain = producer.chain().writable(16).build().unwrap();
-            producer.submit(chain).unwrap();
-        }
-        let avail = consumer.avail_cursor();
-        let used = consumer.used_cursor();
-
-        // Polling the spare capacity wraps the cursor through the entire ring.
-        let polled = consumer.poll_batch(0, 32, 0).unwrap().unwrap();
-        assert!(polled.is_empty());
-        assert_eq!(consumer.avail_cursor(), avail);
-        assert_eq!(consumer.used_cursor(), used);
-        assert_eq!(consumer.inner.num_inflight(), 0);
-        assert_eq!(consumer.next_token, 0);
-        assert!(producer.poll().unwrap().is_none());
-
-        // Every descriptor can still be polled and completed.
-        let polled = consumer.poll_batch(32, 0, 0).unwrap().unwrap();
-        assert_eq!(polled.len(), 32);
         for (recv, reply) in polled {
             consumer.complete(recv, reply).unwrap();
         }
@@ -1378,7 +1243,7 @@ mod tests {
 
         // Rejecting the second chain publishes a completion, so rewind is invalid.
         assert!(matches!(
-            consumer.poll_batch(2, 0, 4),
+            consumer.poll_batch(2, 4),
             Err(VirtqError::PayloadTooLarge { recv: 8, limit: 4 })
         ));
         assert_eq!(consumer.avail_cursor().head(), 2);
@@ -1409,7 +1274,7 @@ mod tests {
 
         // An untrusted ID must be rejected before it enters local bookkeeping.
         assert!(matches!(
-            consumer.poll_batch(1, 0, 0),
+            consumer.poll_batch(1, 0),
             Err(VirtqError::RingError(RingError::InvalidState))
         ));
         assert_eq!(consumer.avail_cursor().head(), 0);
@@ -1439,7 +1304,7 @@ mod tests {
 
         // A duplicate ID is a ring error, not an availability shortage.
         assert!(matches!(
-            consumer.poll_batch(2, 0, 0),
+            consumer.poll_batch(2, 0),
             Err(VirtqError::RingError(RingError::InvalidState))
         ));
         assert_eq!(consumer.avail_cursor().head(), 1);
