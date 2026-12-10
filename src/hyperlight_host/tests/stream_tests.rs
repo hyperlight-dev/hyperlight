@@ -1796,6 +1796,35 @@ fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
     assert_eq!(value, 7);
 }
 
+/// The table holds the unpolled host task of `async-make-token`, and the task holds the
+/// encoder of the token's future, which uses the table.
+#[test]
+fn resource_table_drops_with_a_pending_host_task() {
+    let mut sb = wit_sandbox();
+    let table = Arc::downgrade(&sb.rt);
+
+    drop(sb.guest_streams().async_make_token_on_host(7).unwrap());
+    drop(sb);
+
+    assert!(table.upgrade().is_none());
+}
+
+/// The token's future needs the table to decode it, so it fails after the table drops.
+#[test]
+fn resource_table_drops_while_the_host_holds_a_token_future() {
+    let mut sb = wit_sandbox();
+    let table = Arc::downgrade(&sb.rt);
+
+    let output = sb.guest_streams().make_token(7).unwrap();
+    drop(sb);
+
+    assert!(table.upgrade().is_none());
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Err(StreamError::InvalidValue))
+    );
+}
+
 mod stream_params_named_like_generated_locals {
     hyperlight_component_macro::host_bindgen!({
         inline: r#"

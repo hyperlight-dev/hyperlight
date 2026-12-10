@@ -109,4 +109,6 @@ interface guest-streams {
     token-on-host: async func(value: u32) -> u32;
     /// Returns a future of the host's `wait-gate`.
     wait-on-host: func() -> future<u32>;
+    /// Returns a future of the host's `async-make-token` of `value`.
+    async-make-token-on-host: func(value: u32) -> future<token>;
 }
