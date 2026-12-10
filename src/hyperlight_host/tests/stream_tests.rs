@@ -1703,6 +1703,18 @@ fn async_function_returns_its_token() {
     assert_eq!(token, WitToken(7));
 }
 
+/// `async-eager` is a `fn` returning `impl Future`, so it runs code before its future exists.
+#[test]
+fn async_function_reads_its_state_when_called_and_polled() {
+    let mut sb = wit_sandbox();
+
+    let ret = sb
+        .block_on(|sh| async { GuestStreams::async_eager(sh, 5).await })
+        .unwrap();
+
+    assert_eq!(ret, 5);
+}
+
 #[test]
 fn exports_wrapper_runs_async_calls_on_another_thread() {
     let mut sb = wit_sandbox();

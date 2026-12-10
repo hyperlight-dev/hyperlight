@@ -160,6 +160,15 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
         t
     }
 
+    fn async_eager(slf: SyncHandle<Self>, x: u32) -> impl Future<Output = u32> {
+        slf.get(|_| ());
+
+        async move {
+            slf.get(|_| ());
+            x
+        }
+    }
+
     async fn delay_on_host(_slf: SyncHandle<Self>, x: u32) -> u32 {
         <Host as HostStreams<Negative>>::delay(SyncHandle::new(), x).await
     }
