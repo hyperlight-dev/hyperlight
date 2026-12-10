@@ -1254,6 +1254,8 @@ struct WitHost {
     on_resolve: Option<Box<dyn FnOnce() + Send>>,
     /// Runs in `token.value`, inside a host call with a borrowed parameter.
     on_value: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs in `delay` before it returns its future.
+    on_delay: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl HostStreams<Negative> for WitHost {
@@ -1290,9 +1292,15 @@ impl HostStreams<Negative> for WitHost {
         }
     }
 
-    async fn delay(_slf: SyncHandle<Self>, x: u32) -> u32 {
-        yield_once().await;
-        x
+    fn delay(slf: SyncHandle<Self>, x: u32) -> impl Future<Output = u32> + Send {
+        if let Some(on_delay) = slf.get(|host| host.on_delay.take()) {
+            on_delay();
+        }
+
+        async move {
+            yield_once().await;
+            x
+        }
     }
 
     async fn consume(
@@ -1354,6 +1362,7 @@ fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
         gate: None,
         on_resolve: None,
         on_value: None,
+        on_delay: None,
     })
 }
 
@@ -1610,6 +1619,7 @@ fn wit_host_function_receives_a_token_future() {
         gate: None,
         on_resolve: None,
         on_value: None,
+        on_delay: None,
     });
 
     sandbox.guest_streams().send_token(7).unwrap();
@@ -1645,6 +1655,7 @@ fn wit_host_function_writes_a_token_future_that_crossed() {
         gate: None,
         on_resolve: Some(Box::new(move || writer.write(WitToken(7)).unwrap())),
         on_value: None,
+        on_delay: None,
     });
 
     let output = sandbox.guest_streams().forward_token(input).unwrap();
@@ -1668,6 +1679,7 @@ fn wit_host_function_with_a_borrow_fails_to_write_a_token_future_that_crossed() 
         on_value: Some(Box::new(move || {
             sender.send(writer.write(WitToken(8))).unwrap();
         })),
+        on_delay: None,
     });
     let output = sandbox.guest_streams().forward_token(input).unwrap();
     let (token, token_writer) = future::new();
@@ -1696,6 +1708,7 @@ fn wit_host_function_with_a_borrow_fails_to_read_a_token_future_that_crossed() {
             let input = input_receiver.try_recv().unwrap();
             sender.send(poll_once(input.into_future())).unwrap();
         })),
+        on_delay: None,
     });
     let input = sandbox.guest_streams().make_token(8).unwrap();
     input_sender.send(input).unwrap();
@@ -1805,6 +1818,30 @@ fn async_host_function_returns_its_result() {
     assert_eq!(ret, 5);
 }
 
+/// The write puts the token in the table before `delay` returns its future.
+#[test]
+fn async_host_function_writes_a_token_future_that_crossed_when_called() {
+    let (input, writer) = future::new();
+    let mut sb = wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: None,
+        on_resolve: None,
+        on_value: None,
+        on_delay: Some(Box::new(move || writer.write(WitToken(7)).unwrap())),
+    });
+    let output = sb.guest_streams().forward_token(input).unwrap();
+
+    let ret = sb
+        .block_on(|sh| async { GuestStreams::delay_on_host(sh, 5).await })
+        .unwrap();
+
+    assert_eq!(ret, 5);
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(WitToken(7)))
+    );
+}
+
 /// The data spans several windows, so the host task reads most of it after the call returns.
 #[test]
 fn async_host_function_reads_its_stream_after_the_call() {
@@ -1850,6 +1887,7 @@ fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
         gate: Some(gate),
         on_resolve: None,
         on_value: None,
+        on_delay: None,
     });
 
     let output = sb.guest_streams().wait_on_host().unwrap();
