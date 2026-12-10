@@ -196,8 +196,8 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             }
         }
         Value::Char => quote! {
-            (unsafe { char::from_u32_unchecked(u32::from_le_bytes(
-                #id[0..4].try_into().unwrap())) }, 4)
+            (char::from_u32(u32::from_le_bytes(
+                #id[0..4].try_into().unwrap())).expect("invalid char"), 4)
         },
         Value::String => quote! {
             let n = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;

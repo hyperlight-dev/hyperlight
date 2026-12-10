@@ -519,6 +519,19 @@ mod wit_test {
         ));
     }
 
+    #[test]
+    #[should_panic(expected = "invalid char")]
+    fn host_rejects_an_invalid_char_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        // `FuzzHostFunc` forwards raw bytes that the bindings cannot produce.
+        let surrogate = 0xD800u32.to_le_bytes().to_vec();
+        let _ = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            ("test:wit/roundtrip#roundtrip-char".to_string(), surrogate),
+        );
+    }
+
     prop_compose! {
         fn arb_testrecord()(contents in ".*", length in any::<u64>()) -> roundtrip::Testrecord {
             roundtrip::Testrecord { contents, length }
