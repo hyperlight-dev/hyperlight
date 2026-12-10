@@ -1250,6 +1250,8 @@ struct WitHost {
     kept_tokens: Option<mpsc::Sender<FutureReader<WitToken>>>,
     /// The future that `wait-gate` awaits.
     gate: Option<FutureReader<u32>>,
+    /// Runs in `resolve`, inside a host call.
+    on_resolve: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl HostStreams<Negative> for WitHost {
@@ -1265,6 +1267,10 @@ impl HostStreams<Negative> for WitHost {
         &mut self,
         outcome: Result<(), host_streams::ErrorCode>,
     ) -> FutureReader<Result<(), host_streams::ErrorCode>> {
+        if let Some(on_resolve) = self.on_resolve.take() {
+            on_resolve();
+        }
+
         let (reader, writer) = future::new();
         writer.write(outcome).unwrap();
         reader
@@ -1340,6 +1346,7 @@ fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
     wit_sandbox_with(WitHost {
         kept_tokens: None,
         gate: None,
+        on_resolve: None,
     })
 }
 
@@ -1594,6 +1601,7 @@ fn wit_host_function_receives_a_token_future() {
     let mut sandbox = wit_sandbox_with(WitHost {
         kept_tokens: Some(sender),
         gate: None,
+        on_resolve: None,
     });
 
     sandbox.guest_streams().send_token(7).unwrap();
@@ -1617,6 +1625,25 @@ fn wit_guest_function_returns_a_trailers_future_written_after_it_crosses() {
     assert_matches!(
         poll_once(output.into_future()),
         Poll::Ready(Ok(Ok(Some(WitToken(7)))))
+    );
+}
+
+/// The write puts the token in the table while `resolve` runs.
+#[test]
+fn wit_host_function_writes_a_token_future_that_crossed() {
+    let (input, writer) = future::new();
+    let mut sandbox = wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: None,
+        on_resolve: Some(Box::new(move || writer.write(WitToken(7)).unwrap())),
+    });
+
+    let output = sandbox.guest_streams().forward_token(input).unwrap();
+    sandbox.guest_streams().resolve_on_host(Ok(())).unwrap();
+
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Ok(WitToken(7)))
     );
 }
 
@@ -1745,6 +1772,7 @@ fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
     let mut sb = wit_sandbox_with(WitHost {
         kept_tokens: None,
         gate: Some(gate),
+        on_resolve: None,
     });
 
     let output = sb.guest_streams().wait_on_host().unwrap();
