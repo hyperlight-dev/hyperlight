@@ -65,6 +65,12 @@ int check_libc_stubs(void) {
   return 0;
 }
 
+extern bool hyperlight_has_hardware_entropy(void);
+
+bool has_hardware_entropy(void) {
+  return hyperlight_has_hardware_entropy();
+}
+
 bool check_getentropy(void) {
   unsigned char bytes[258];
   memset(bytes, 0xab, sizeof(bytes));
@@ -573,6 +579,7 @@ void hyperlight_main(void)
     HYPERLIGHT_REGISTER_FUNCTION("GuestMethod1", guest_function);
     HYPERLIGHT_REGISTER_FUNCTION("PrintOutput", print_output);
     HYPERLIGHT_REGISTER_FUNCTION("CheckLibcStubs", check_libc_stubs);
+    HYPERLIGHT_REGISTER_FUNCTION("HasHardwareEntropy", has_hardware_entropy);
     HYPERLIGHT_REGISTER_FUNCTION("CheckGetentropy", check_getentropy);
     HYPERLIGHT_REGISTER_FUNCTION("CheckHostGetentropy", check_host_getentropy);
     HYPERLIGHT_REGISTER_FUNCTION("StackAllocate", stack_allocate);
