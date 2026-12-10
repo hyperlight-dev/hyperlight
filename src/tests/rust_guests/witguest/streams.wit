@@ -99,6 +99,8 @@ interface guest-streams {
     async-count: async func(s: stream<u8>) -> u32;
     /// Returns `t`.
     async-token: async func(t: token) -> token;
+    /// Returns `x`. Reads its state before it returns its future, and when polled.
+    async-eager: async func(x: u32) -> u32;
     /// Returns the host's `delay` of `x`.
     delay-on-host: async func(x: u32) -> u32;
     /// Returns the host's `consume` of a stream of `size` bytes.

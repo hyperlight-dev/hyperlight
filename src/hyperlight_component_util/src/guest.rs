@@ -294,13 +294,18 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     .collect::<Vec<_>>();
 
                 // The call returns the future of the result at once. A guest task runs the
-                // function and writes its result to the future.
+                // function and writes its result to the future. The function gets the guest
+                // state around the call and each poll.
                 quote! {
                     #(#pds)*
                     #(let #args = #pus;)*
                     let #ret = ::hyperlight_guest::future::produce(async move {
                         let sh = ::hyperlight_common::access::SyncHandle::new();
-                        let mut fut = ::core::pin::pin!(#trait_path::#n(sh.clone(), #(#args,)*));
+                        let fut = <T as Guest>::with_guest_state(|state| {
+                            #(#get_instance)*
+                            sh.with(state, || #trait_path::#n(sh.clone(), #(#args,)*))
+                        });
+                        let mut fut = ::core::pin::pin!(fut);
                         let hl_value = ::core::future::poll_fn(|cx| {
                             <T as Guest>::with_guest_state(|state| {
                                 #(#get_instance)*
