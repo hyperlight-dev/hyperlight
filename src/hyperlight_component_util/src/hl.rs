@@ -1029,6 +1029,32 @@ fn has_own(vt: &Value) -> bool {
     }
 }
 
+/// Whether a value of type `vt` holds a borrowed resource.
+///
+/// Host glue unmarshals a borrow as a reference into the resource table.
+pub(crate) fn has_borrow(vt: &Value) -> bool {
+    match vt {
+        Value::Borrow(_) => true,
+        Value::List(vt) | Value::FixList(vt, _) => has_borrow(vt),
+        Value::Option(vt) | Value::Var(_, vt) => has_borrow(vt),
+        Value::Record(rfs) => rfs.iter().any(|rf| has_borrow(&rf.ty)),
+        Value::Tuple(vts) => vts.iter().any(has_borrow),
+        Value::Variant(vcs) => vcs.iter().flat_map(|vc| &vc.ty).any(has_borrow),
+        Value::Result(ok, err) => ok.iter().chain(err.iter()).any(has_borrow),
+        Value::Bool
+        | Value::S(_)
+        | Value::U(_)
+        | Value::F(_)
+        | Value::Char
+        | Value::String
+        | Value::Flags(_)
+        | Value::Enum(_)
+        | Value::Own(_)
+        | Value::Stream(_)
+        | Value::Future(_) => false,
+    }
+}
+
 /// Emit a statement that clones the `Arc` of the resource table into `hl_table`, for a future
 /// codec that outlives the call.
 fn emit_table_clone(s: &State) -> TokenStream {

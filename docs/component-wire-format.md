@@ -95,8 +95,9 @@ An owned resource in a payload crosses as its handle, as in
 [Resources](#resources). The host adds the value to the table when it encodes
 it and takes it out when it decodes it, which can happen after the call.
 
-* Host functions run with the table locked. A host function that writes or
-  reads a future of resources that crossed deadlocks.
+* A host function with a borrowed parameter runs with the table locked, since
+  the borrow points into it. It deadlocks when it writes or reads a future of
+  resources that crossed.
 * A value that crosses and is never read stays in the table until the sandbox
   drops.
 * Handles index the table of the first sandbox that the future crosses into.
