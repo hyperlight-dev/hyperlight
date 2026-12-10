@@ -1,41 +1,75 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-use crate::{EFAULT, EIO, ENOSYS, c_int, c_void, errno};
+use crate::{EFAULT, EIO, c_int, c_void, errno};
 
 const MAX_ENTROPY: usize = 256;
 // Intel's DRNG guide recommends ten attempts before treating RDRAND as unavailable.
 const RNG_ATTEMPTS: usize = 10;
 
-/// Fills at most 256 bytes from the guest-visible hardware random number generator.
+unsafe extern "C" {
+    // The guest runtime returns zero on success or an errno value on failure.
+    fn hyperlight_getentropy(buf: *mut u8, len: usize) -> u32;
+}
+
+/// Fills at most 256 bytes from hardware entropy, with a host OS fallback.
 ///
-/// Returns `ENOSYS` when hardware entropy is unavailable, `EIO` for oversized
-/// requests, and `EFAULT` for a null nonempty buffer. Errors leave the buffer unchanged.
+/// Returns `EIO` for oversized requests or host failures, and `EFAULT` for a
+/// null nonempty buffer. Errors leave the buffer unchanged. Success preserves errno.
 ///
 /// # Safety
 /// For nonzero `len` up to 256, a non-null `buf` must be valid for exclusive
 /// writes to `len` bytes.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
-    let error = if len > MAX_ENTROPY {
-        EIO
-    } else if len == 0 {
-        return 0;
-    } else if buf.is_null() {
-        EFAULT
-    } else {
-        let mut bytes = [0u8; MAX_ENTROPY];
-        if fill_random_bytes(&mut bytes[..len]) {
-            // SAFETY: The caller provides writable storage for len bytes.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast(), len) };
-            return 0;
-        }
-        ENOSYS
+    // SAFETY: Guests are single-threaded and picolibc uses global errno.
+    let saved_errno = unsafe { errno };
+    // SAFETY: The caller supplies the buffer required by getentropy_with.
+    let result = unsafe { getentropy_with(buf, len, fill_random_bytes, fill_host_bytes) };
+    let (result, error) = match result {
+        Ok(()) => (0, saved_errno),
+        Err(error) => (-1, error as c_int),
     };
 
     // SAFETY: Guests are single-threaded and picolibc uses global errno.
-    unsafe { errno = error as c_int };
-    -1
+    unsafe { errno = error };
+    result
+}
+
+/// # Safety
+/// For nonzero `len` up to 256, a non-null `buf` must be valid for exclusive
+/// writes to `len` bytes.
+unsafe fn getentropy_with(
+    buf: *mut c_void,
+    len: usize,
+    hardware: impl FnOnce(&mut [u8]) -> bool,
+    host: impl FnOnce(&mut [u8]) -> Result<(), u32>,
+) -> Result<(), u32> {
+    if len > MAX_ENTROPY {
+        return Err(EIO);
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    if buf.is_null() {
+        return Err(EFAULT);
+    }
+
+    let mut bytes = [0u8; MAX_ENTROPY];
+    if !hardware(&mut bytes[..len]) {
+        host(&mut bytes[..len])?;
+    }
+    // SAFETY: The caller provides writable storage for len bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast(), len) };
+    Ok(())
+}
+
+fn fill_host_bytes(buf: &mut [u8]) -> Result<(), u32> {
+    // SAFETY: buf is writable for its length. The runtime validates the host response.
+    match unsafe { hyperlight_getentropy(buf.as_mut_ptr(), buf.len()) } {
+        0 => Ok(()),
+        error => Err(error),
+    }
 }
 
 fn fill_from_rng(buf: &mut [u8], mut next: impl FnMut() -> Option<u64>) -> bool {
@@ -109,6 +143,11 @@ fn fill_random_bytes(buf: &mut [u8]) -> bool {
 mod tests {
     use super::*;
 
+    #[unsafe(no_mangle)]
+    extern "C" fn hyperlight_getentropy(_buf: *mut u8, _len: usize) -> u32 {
+        EIO
+    }
+
     #[test]
     fn fills_partial_words_and_accepts_zero() {
         let mut bytes = [0xff; 19];
@@ -146,5 +185,84 @@ mod tests {
         }));
         assert_eq!(calls, RNG_ATTEMPTS);
         assert_eq!(bytes, [0xab; 9]);
+    }
+
+    #[test]
+    fn hardware_success_does_not_call_host() {
+        let mut bytes = [0xabu8; 9];
+        // SAFETY: bytes is writable for its length.
+        let result = unsafe {
+            getentropy_with(
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                |buf| {
+                    buf.fill(0x42);
+                    true
+                },
+                |_| panic!("hardware success must not call the host"),
+            )
+        };
+        assert_eq!((result, bytes), (Ok(()), [0x42; 9]));
+    }
+
+    #[test]
+    fn host_fills_buffer_after_partial_hardware_failure() {
+        let mut bytes = [0xabu8; 258];
+        // SAFETY: bytes[1..257] is writable for 256 bytes.
+        let result = unsafe {
+            getentropy_with(
+                bytes.as_mut_ptr().add(1).cast(),
+                MAX_ENTROPY,
+                |buf| {
+                    buf[..8].fill(0xff);
+                    false
+                },
+                |buf| {
+                    buf.fill(0x42);
+                    Ok(())
+                },
+            )
+        };
+        let mut expected = [0x42; 258];
+        expected[0] = 0xab;
+        expected[257] = 0xab;
+        assert_eq!((result, bytes), (Ok(()), expected));
+    }
+
+    #[test]
+    fn source_failures_leave_caller_buffer_unchanged() {
+        let mut bytes = [0xabu8; 9];
+        // SAFETY: bytes is writable for its length.
+        let result = unsafe {
+            getentropy_with(
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                |buf| {
+                    buf[0] = 1;
+                    false
+                },
+                |buf| {
+                    buf[0] = 2;
+                    Err(EIO)
+                },
+            )
+        };
+        assert_eq!((result, bytes), (Err(EIO), [0xab; 9]));
+    }
+
+    #[test]
+    fn invalid_and_empty_requests_do_not_call_sources() {
+        for (len, expected) in [(0, Ok(())), (1, Err(EFAULT)), (257, Err(EIO))] {
+            // SAFETY: Null buffers are handled before access for these lengths.
+            let result = unsafe {
+                getentropy_with(
+                    core::ptr::null_mut(),
+                    len,
+                    |_| panic!("request must not reach hardware"),
+                    |_| panic!("request must not reach the host"),
+                )
+            };
+            assert_eq!(result, expected);
+        }
     }
 }

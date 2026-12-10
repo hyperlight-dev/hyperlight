@@ -84,9 +84,10 @@ pub fn build_c_sandbox<C>(configure: C) -> Sandbox
 where
     C: FnOnce(SandboxBuilder) -> SandboxBuilder,
 {
-    configure(SandboxBuilder::from_file(c_guest_path()))
-        .build()
-        .unwrap()
+    let builder = SandboxBuilder::from_file(c_guest_path());
+    #[cfg(all(target_arch = "aarch64", any(kvm, hvf)))]
+    let builder = builder.host_getentropy();
+    configure(builder).build().unwrap()
 }
 
 /// Runs a test with a C guest Sandbox.

@@ -30,6 +30,9 @@ pub mod guest_function {
     pub mod register;
 }
 
+/// cbindgen:ignore
+#[cfg(feature = "libc")]
+mod entropy;
 pub mod error;
 pub mod guest_logger;
 pub mod host_comm;
