@@ -96,8 +96,9 @@ An owned resource in a payload crosses as its handle, as in
 it and takes it out when it decodes it, which can happen after the call.
 
 * A host function with a borrowed parameter runs with the table locked, since
-  the borrow points into it. It deadlocks when it writes or reads a future of
-  resources that crossed.
+  the borrow points into it. Its writes of futures of resources that crossed
+  fail with `ReaderClosed` and abort the future. Its reads fail with
+  `InvalidValue`. It deadlocks if it waits for another thread to do either.
 * A value that crosses and is never read stays in the table until the sandbox
   drops.
 * Handles index the table of the first sandbox that the future crosses into.

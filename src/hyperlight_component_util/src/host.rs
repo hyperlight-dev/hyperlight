@@ -361,8 +361,10 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     __rts.tasks.spawn(__hl_task);
                 }
             } else if ft.params.iter().any(|p| has_borrow(&p.ty)) {
-                // Borrows point into the resource table, so it stays locked for the call.
+                // Borrows point into the resource table, so it stays locked for the call. The
+                // guard makes the future codecs that the function runs fail instead of deadlocking.
                 quote! {
+                    let __hl_reentry = ::hyperlight_host::sandbox::ReentryGuard::new(&__captured_rts);
                     #inner_preamble
                     let #ret = #callname(
                         ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(

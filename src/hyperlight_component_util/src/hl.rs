@@ -926,8 +926,8 @@ pub fn emit_hl_unmarshal_readers() -> TokenStream {
 /// the stream that carries its value.
 ///
 /// Payloads with a `FutureValue` impl use it. Bindings marshal the others as calls marshal them.
-/// A host payload with an owned resource goes into the resource table. A later write fails once
-/// the table is gone.
+/// A host payload with an owned resource goes into the resource table. A later write fails when
+/// the table is gone or held by the writing thread.
 fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
         return quote! {
@@ -978,7 +978,8 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
 ///
 /// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
 /// trailing bytes make it invalid. A host payload with an owned resource takes it from the
-/// resource table, which the function locks. The function returns `None` once the table is gone.
+/// resource table, which the function locks. The function returns `None` when the table is gone
+/// or held by the reading thread.
 fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
         return quote! { ::hyperlight_common::future::FutureValue::decode };
@@ -1071,14 +1072,12 @@ fn emit_table_weak(s: &State) -> TokenStream {
 }
 
 /// Emit statements that lock `__hl_table` into `__rts`, the table that resource marshaling uses.
-/// The codec returns `None` when the table is gone.
-///
-/// A poisoned table stays usable. A panic leaves every entry valid, and lent entries stay gated
-/// by their own flag.
+/// The codec returns `None` when the table is gone, or when a host function with a borrowed
+/// parameter holds it on this thread.
 fn emit_table_lock() -> TokenStream {
     quote! {
         let __hl_table = __hl_table.upgrade()?;
-        let mut __rts = __hl_table.lock().unwrap_or_else(::std::sync::PoisonError::into_inner);
+        let mut __rts = ::hyperlight_host::sandbox::lock_table(&__hl_table)?;
     }
 }
 
