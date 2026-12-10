@@ -4,8 +4,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use smallvec::SmallVec;
-
 use super::error::Error;
 use super::utils::for_each_tuple;
 use crate::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
@@ -128,10 +126,14 @@ impl<T: SupportedType> ValueTuple for T {
         smallvec![self.into_value()]
     }
 
-    fn from_value(values: Values) -> Result<Self, Error> {
-        match SmallVec::<[Value; 1]>::from_iter(values).into_inner() {
-            Ok([value]) => T::from_value(value),
-            Err(values) => Err(Error::UnexpectedNoOfValues(values.len(), 1)),
+    fn from_value(mut values: Values) -> Result<Self, Error> {
+        if values.len() != 1 {
+            return Err(Error::UnexpectedNoOfValues(values.len(), 1));
+        }
+
+        match values.pop() {
+            Some(value) => T::from_value(value),
+            None => Err(Error::UnexpectedNoOfValues(0, 1)),
         }
     }
 }
@@ -146,11 +148,15 @@ macro_rules! impl_value_tuple {
                 smallvec![$($name.into_value()),*]
             }
 
-            fn from_value(values: Values) -> Result<Self, Error> {
-                match SmallVec::<[Value; $N]>::from_iter(values).into_inner() {
-                    Ok([$($name,)*]) => Ok(($($ty::from_value($name)?,)*)),
-                    Err(values) => Err(Error::UnexpectedNoOfValues(values.len(), $N)),
+            fn from_value(mut values: Values) -> Result<Self, Error> {
+                if values.len() != $N {
+                    return Err(Error::UnexpectedNoOfValues(values.len(), $N));
                 }
+
+                // `()` never reads the iterator.
+                #[allow(unused_mut, unused_variables)]
+                let mut it = values.drain(..);
+                Ok(($($ty::from_value(it.next().ok_or(Error::UnexpectedNoOfValues(0, $N))?)?,)*))
             }
         }
     };
