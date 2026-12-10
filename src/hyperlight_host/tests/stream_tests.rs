@@ -1252,6 +1252,8 @@ struct WitHost {
     gate: Option<FutureReader<u32>>,
     /// Runs in `resolve`, inside a host call.
     on_resolve: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs in `token.value`, inside a host call with a borrowed parameter.
+    on_value: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl HostStreams<Negative> for WitHost {
@@ -1329,6 +1331,10 @@ impl host_streams::Token<Negative> for WitHost {
     }
 
     fn value(&mut self, self_: BorrowedResourceGuard<'_, WitToken>) -> u32 {
+        if let Some(on_value) = self.on_value.take() {
+            on_value();
+        }
+
         self_.0
     }
 }
@@ -1347,6 +1353,7 @@ fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
         kept_tokens: None,
         gate: None,
         on_resolve: None,
+        on_value: None,
     })
 }
 
@@ -1602,6 +1609,7 @@ fn wit_host_function_receives_a_token_future() {
         kept_tokens: Some(sender),
         gate: None,
         on_resolve: None,
+        on_value: None,
     });
 
     sandbox.guest_streams().send_token(7).unwrap();
@@ -1636,6 +1644,7 @@ fn wit_host_function_writes_a_token_future_that_crossed() {
         kept_tokens: None,
         gate: None,
         on_resolve: Some(Box::new(move || writer.write(WitToken(7)).unwrap())),
+        on_value: None,
     });
 
     let output = sandbox.guest_streams().forward_token(input).unwrap();
@@ -1644,6 +1653,61 @@ fn wit_host_function_writes_a_token_future_that_crossed() {
     assert_eq!(
         poll_once(output.into_future()),
         Poll::Ready(Ok(WitToken(7)))
+    );
+}
+
+/// `token.value` holds the table, so the write fails instead of deadlocking.
+#[test]
+fn wit_host_function_with_a_borrow_fails_to_write_a_token_future_that_crossed() {
+    let (input, writer) = future::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut sandbox = wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: None,
+        on_resolve: None,
+        on_value: Some(Box::new(move || {
+            sender.send(writer.write(WitToken(8))).unwrap();
+        })),
+    });
+    let output = sandbox.guest_streams().forward_token(input).unwrap();
+    let (token, token_writer) = future::new();
+    token_writer.write(WitToken(7)).unwrap();
+
+    let value = sandbox.guest_streams().read_token(token).unwrap();
+
+    assert_eq!(value, 7);
+    assert_eq!(receiver.try_recv().unwrap(), Err(StreamError::ReaderClosed));
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Err(StreamError::Aborted))
+    );
+}
+
+/// `token.value` holds the table, so the read fails instead of deadlocking.
+#[test]
+fn wit_host_function_with_a_borrow_fails_to_read_a_token_future_that_crossed() {
+    let (input_sender, input_receiver) = mpsc::channel::<FutureReader<WitToken>>();
+    let (sender, receiver) = mpsc::channel();
+    let mut sandbox = wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: None,
+        on_resolve: None,
+        on_value: Some(Box::new(move || {
+            let input = input_receiver.try_recv().unwrap();
+            sender.send(poll_once(input.into_future())).unwrap();
+        })),
+    });
+    let input = sandbox.guest_streams().make_token(8).unwrap();
+    input_sender.send(input).unwrap();
+    let (token, token_writer) = future::new();
+    token_writer.write(WitToken(7)).unwrap();
+
+    let value = sandbox.guest_streams().read_token(token).unwrap();
+
+    assert_eq!(value, 7);
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        Poll::Ready(Err(StreamError::InvalidValue))
     );
 }
 
@@ -1785,6 +1849,7 @@ fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
         kept_tokens: None,
         gate: Some(gate),
         on_resolve: None,
+        on_value: None,
     });
 
     let output = sb.guest_streams().wait_on_host().unwrap();
