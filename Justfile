@@ -351,7 +351,7 @@ test-rust-gdb-debugging target=default-target features="":
 
 # Stream unit and integration tests use the Rust simple guest.
 test-streams target=default-target:
-    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams --lib --test stream_tests --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
+    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams --lib --test stream_tests --test wasi_http_test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
 
 # rust test for crashdump
 test-rust-crashdump target=default-target features="":

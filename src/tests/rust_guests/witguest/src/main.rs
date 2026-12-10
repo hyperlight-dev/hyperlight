@@ -14,6 +14,7 @@ use spin::Mutex;
 
 mod bindings;
 mod streams;
+mod wasi_http;
 use bindings::*;
 use hyperlight_common::component::{Negative, Positive};
 
@@ -292,6 +293,7 @@ impl bindings::Guest for Guest {
 pub extern "C" fn hyperlight_main() {
     bindings::hyperlight_guest_init::<Guest>();
     streams::bindings::hyperlight_guest_init::<streams::Guest>();
+    wasi_http::bindings::hyperlight_guest_init::<wasi_http::Guest>();
 }
 
 use ::alloc::vec::Vec;
