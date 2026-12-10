@@ -474,6 +474,60 @@ fn rtypes_rejects_async_stream_results() {
 }
 
 #[test]
+#[should_panic(expected = "async function parameters cannot hold borrows")]
+fn rtypes_rejects_async_borrow_params() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface handles {
+                    resource handle;
+
+                    inspect: async func(h: borrow<handle>) -> u32;
+                }
+
+                world calls {
+                    import handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "async function parameters cannot hold borrows")]
+fn rtypes_rejects_async_methods() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface handles {
+                    resource handle {
+                        get: async func() -> u32;
+                    }
+                }
+
+                world calls {
+                    import handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
 #[should_panic(expected = "async functions are not supported in wasmtime guest bindings")]
 fn wasmtime_guest_codegen_rejects_async_functions() {
     util::read_wit_type(
