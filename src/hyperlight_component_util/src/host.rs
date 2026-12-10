@@ -317,9 +317,10 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 ..
             } = get_self;
             let ret = format_ident!("ret");
-            let mut marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+            let result = lowered_result(ft);
+            let mut marshal_result = emit_hl_marshal_result(s, ret.clone(), &result);
 
-            if ft.result.as_ref().is_some_and(has_stream) {
+            if result.as_ref().is_some_and(has_stream) {
                 let marshal_readers = emit_hl_marshal_readers();
 
                 marshal_result = quote! {
@@ -330,13 +331,37 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 };
             }
 
-            quote! {
-                let #outer_id = #orig_id.clone();
-                let captured_rts = rts.clone();
-                sb.register_host_function(#hln, move |#(#pds),*| {
-                    let mut rts = captured_rts.lock()
-                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                    #unmarshal_readers
+            let call = if ft.async_ {
+                // A host task runs the function and writes its result to the returned future.
+                // The function gets the imports around the call and each poll.
+                quote! {
+                    let hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
+                    let hl_call = {
+                        #inner_preamble
+                        hl_handle.with(
+                            ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
+                            || #callname(hl_handle.clone(), #(#pus),*),
+                        )
+                    };
+                    let #outer_id = ::std::sync::Arc::clone(&#outer_id);
+                    let (#ret, hl_task) = ::hyperlight_common::future::producer(async move {
+                        let mut hl_call = ::core::pin::pin!(hl_call);
+
+                        ::std::future::poll_fn(|cx| -> ::std::task::Poll<::std::result::Result<_, ::hyperlight_host::error::HyperlightError>> {
+                            #inner_preamble
+                            hl_handle
+                                .with(
+                                    ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
+                                    || ::core::future::Future::poll(hl_call.as_mut(), cx),
+                                )
+                                .map(::std::result::Result::Ok)
+                        })
+                        .await
+                    });
+                    rts.tasks.spawn(hl_task);
+                }
+            } else {
+                quote! {
                     #inner_preamble
                     let #ret = #callname(
                         ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
@@ -344,6 +369,17 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                         ),
                         #(#pus),*
                     );
+                }
+            };
+
+            quote! {
+                let #outer_id = #orig_id.clone();
+                let captured_rts = rts.clone();
+                sb.register_host_function(#hln, move |#(#pds),*| {
+                    let mut rts = captured_rts.lock()
+                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+                    #unmarshal_readers
+                    #call
                     Ok(#marshal_result)
                 })?;
             }
@@ -506,14 +542,21 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             {
                 let sh = ::hyperlight_common::access::SyncHandle::new();
                 let rt = self.rt.clone();
+                let tasks = rt.lock()
+                    .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?
+                    .tasks
+                    .clone();
                 self.sb.with_sync(|sb| ::hyperlight_host::sandbox::BlockOn::block_on(sb, |ch| async move {
                     let mut fut = ::core::pin::pin!(work(sh.clone()));
-                    ::std::future::poll_fn(|cx|
-                        sh.with(&mut Self {
+                    ::std::future::poll_fn(|cx| {
+                        let hl_poll = sh.with(&mut Self {
                             sb: SyncOrAsync::Async(ch.clone()),
                             rt: rt.clone(),
-                        }, || fut.as_mut().poll(cx))
-                    ).await
+                        }, || fut.as_mut().poll(cx));
+                        // The tasks run after the work, which may call the guest and start more.
+                        tasks.poll(cx);
+                        hl_poll
+                    }).await
                 }))
             }
 

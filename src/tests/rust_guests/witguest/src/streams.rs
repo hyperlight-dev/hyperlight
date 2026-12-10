@@ -5,6 +5,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use core::future::{Future, IntoFuture};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -157,6 +158,31 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
 
     async fn async_token(_slf: SyncHandle<Self>, t: HostToken) -> HostToken {
         t
+    }
+
+    async fn delay_on_host(_slf: SyncHandle<Self>, x: u32) -> u32 {
+        <Host as HostStreams<Negative>>::delay(SyncHandle::new(), x).await
+    }
+
+    async fn consume_on_host(
+        _slf: SyncHandle<Self>,
+        size: u32,
+        limit: u32,
+    ) -> Result<u32, ErrorCode> {
+        let data = alloc::vec![7u8; size as usize];
+        let data = stream::produce(async move |writer| writer.write_chunk(data.into()).await);
+        <Host as HostStreams<Negative>>::consume(SyncHandle::new(), data, limit).await
+    }
+
+    async fn token_on_host(_slf: SyncHandle<Self>, value: u32) -> u32 {
+        let token =
+            <Host as HostStreams<Negative>>::async_make_token(SyncHandle::new(), value).await;
+        <Host as Token<Negative>>::value(&mut Host {}, &token)
+    }
+
+    fn wait_on_host(&mut self) -> FutureReader<u32> {
+        let value = <Host as HostStreams<Negative>>::wait_gate(SyncHandle::new());
+        future::produce(async move { Ok::<_, Infallible>(value.await) })
     }
 }
 

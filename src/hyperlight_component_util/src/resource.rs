@@ -10,7 +10,8 @@ use crate::rtypes::emit_var_ref;
 
 /// Emit a structure definition for a resource table that keeps track
 /// of resources lent/borrowed/given/taken to/from the other side of
-/// the Hyperlight boundary.
+/// the Hyperlight boundary. On the host, the table also holds the
+/// tasks that run async imports.
 /// - `rtsid`: The name of the struct to create
 /// - `bound`: a bound to be used for a phantom type variable that
 ///   records the fact that these resource tables are only valid for a
@@ -79,11 +80,20 @@ pub fn emit_tables<'a, 'b, 'c>(
             TokenStream::new(),
         )
     };
+    let (tasks, tasksinit) = if is_guest {
+        (TokenStream::new(), TokenStream::new())
+    } else {
+        (
+            quote! { tasks: ::hyperlight_host::sandbox::HostTasks, },
+            quote! { tasks: ::hyperlight_host::sandbox::HostTasks::default(), },
+        )
+    };
     s.root_mod.items.extend(quote! {
         pub(crate) struct #rtsid<I: #bound #sv> {
             #(#fields,)*
             _phantomI: ::core::marker::PhantomData<I>,
             #sphantom
+            #tasks
         }
         impl<I: #bound #sv> #rtsid<I #svs> {
             fn new() -> Self {
@@ -91,6 +101,7 @@ pub fn emit_tables<'a, 'b, 'c>(
                     #(#inits,)*
                     _phantomI: ::core::marker::PhantomData,
                     #sphantominit
+                    #tasksinit
                 }
             }
         }

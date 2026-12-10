@@ -37,6 +37,8 @@ mod callable;
 #[cfg(feature = "trace_guest")]
 pub(crate) mod trace;
 
+/// The tasks that run the async host functions of `host_bindgen!` bindings.
+pub use callable::HostTasks;
 /// Traits used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 pub use callable::{BlockOn, Callable};
 /// Memory reset settings for a sandbox.

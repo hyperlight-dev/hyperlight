@@ -17,6 +17,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use std::{assert_matches, thread};
 
+use hyperlight_common::access::SyncHandle;
 use hyperlight_common::component::Negative;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::Bytes;
@@ -1223,6 +1224,22 @@ fn host_function_reader_list_returns_to_its_origin() {
     });
 }
 
+/// Return pending once, and wake the task so that it polls again.
+async fn yield_once() {
+    let mut yielded = false;
+
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
+        }
+
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}
+
 /// A host token of `streams.wit`.
 #[derive(Debug, PartialEq)]
 struct WitToken(u32);
@@ -1231,6 +1248,8 @@ struct WitToken(u32);
 struct WitHost {
     /// Receives the futures that `keep-token` keeps.
     kept_tokens: Option<mpsc::Sender<FutureReader<WitToken>>>,
+    /// The future that `wait-gate` awaits.
+    gate: Option<FutureReader<u32>>,
 }
 
 impl HostStreams<Negative> for WitHost {
@@ -1262,6 +1281,38 @@ impl HostStreams<Negative> for WitHost {
             kept_tokens.send(f).unwrap();
         }
     }
+
+    async fn delay(_slf: SyncHandle<Self>, x: u32) -> u32 {
+        yield_once().await;
+        x
+    }
+
+    async fn consume(
+        _slf: SyncHandle<Self>,
+        mut data: StreamReader<u8>,
+        limit: u32,
+    ) -> Result<u32, host_streams::ErrorCode> {
+        let mut count = 0;
+
+        while let Some(chunk) = data.read_chunk().await.unwrap() {
+            count += chunk.len();
+        }
+
+        if count > limit as usize {
+            return Err(host_streams::ErrorCode::TooLarge(count as u64));
+        }
+
+        Ok(count as u32)
+    }
+
+    async fn async_make_token(_slf: SyncHandle<Self>, value: u32) -> WitToken {
+        WitToken(value)
+    }
+
+    async fn wait_gate(slf: SyncHandle<Self>) -> u32 {
+        let gate = slf.get(|host| host.gate.take()).unwrap();
+        gate.await.unwrap()
+    }
 }
 
 impl host_streams::Token<Negative> for WitHost {
@@ -1286,7 +1337,10 @@ impl StreamsImports<Negative> for WitHost {
 
 /// A WIT guest sandbox with the bindings of `streams.wit`.
 fn wit_sandbox() -> wit_bindings::StreamsSandbox<WitHost, Sandbox> {
-    wit_sandbox_with(WitHost { kept_tokens: None })
+    wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: None,
+    })
 }
 
 /// A WIT guest sandbox with the bindings of `streams.wit` and the host functions of `host`.
@@ -1539,6 +1593,7 @@ fn wit_host_function_receives_a_token_future() {
     let (sender, receiver) = mpsc::channel();
     let mut sandbox = wit_sandbox_with(WitHost {
         kept_tokens: Some(sender),
+        gate: None,
     });
 
     sandbox.guest_streams().send_token(7).unwrap();
@@ -1633,6 +1688,72 @@ fn exports_wrapper_runs_async_calls_on_another_thread() {
     .unwrap();
 
     assert_eq!(ret, 5);
+}
+
+/// The host task yields once, so the guest awaits its result over several turns.
+#[test]
+fn async_host_function_returns_its_result() {
+    let mut sb = wit_sandbox();
+
+    let ret = sb
+        .block_on(|sh| async { GuestStreams::delay_on_host(sh, 5).await })
+        .unwrap();
+
+    assert_eq!(ret, 5);
+}
+
+/// The data spans several windows, so the host task reads most of it after the call returns.
+#[test]
+fn async_host_function_reads_its_stream_after_the_call() {
+    let size = 4 * DEFAULT_WINDOW.get() + 17;
+    let mut sb = wit_sandbox();
+
+    let count = sb
+        .block_on(|sh| async { GuestStreams::consume_on_host(sh, size, size).await })
+        .unwrap();
+
+    assert_matches!(count, Ok(count) if count == size);
+}
+
+#[test]
+fn async_host_function_returns_an_error() {
+    let mut sb = wit_sandbox();
+
+    let count = sb
+        .block_on(|sh| async { GuestStreams::consume_on_host(sh, 8, 4).await })
+        .unwrap();
+
+    assert_matches!(count, Err(host_streams::ErrorCode::TooLarge(8)));
+}
+
+/// The result future carries the new token to the guest, which reads it with a sync host call.
+#[test]
+fn async_host_function_returns_a_token() {
+    let mut sb = wit_sandbox();
+
+    let value = sb
+        .block_on(|sh| async { GuestStreams::token_on_host(sh, 7).await })
+        .unwrap();
+
+    assert_eq!(value, 7);
+}
+
+/// A sync call starts the host task, and a later `block_on` runs it.
+#[test]
+fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
+    let (gate, writer) = future::new();
+    let mut sb = wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: Some(gate),
+    });
+
+    let output = sb.guest_streams().wait_on_host().unwrap();
+    writer.write(7).unwrap();
+    let value = sb
+        .block_on(|_| async { anyhow::Ok(output.await?) })
+        .unwrap();
+
+    assert_eq!(value, 7);
 }
 
 mod stream_params_named_like_generated_locals {

@@ -736,9 +736,16 @@ fn emit_extern_decl<'a, 'b, 'c>(
             }
 
             let mut s = s.push_origin(origin_was_export, ed.kebab_name);
+
+            // Host tasks run async imports, and the sandbox wrapper that holds them is `Send`.
+            let send = if s.is_guest {
+                TokenStream::new()
+            } else {
+                quote! { + ::core::marker::Send }
+            };
             let make_future_if_async = |toks| {
                 if ft.async_ {
-                    quote! { impl core::future::Future<Output = #toks> }
+                    quote! { impl core::future::Future<Output = #toks> #send }
                 } else {
                     toks
                 }

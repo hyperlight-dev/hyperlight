@@ -27,6 +27,15 @@ interface host-streams {
     make-token: func(value: u32) -> future<token>;
     /// Keeps `f` for the test.
     keep-token: func(f: future<token>);
+
+    /// Returns `x` after the host task yields once.
+    delay: async func(x: u32) -> u32;
+    /// Returns the number of bytes in `data`, which it reads to the end. A count over `limit` is too large.
+    consume: async func(data: stream<u8>, limit: u32) -> result<u32, error-code>;
+    /// Returns a new token of `value`.
+    async-make-token: async func(value: u32) -> token;
+    /// Returns the value that the test writes to its gate.
+    wait-gate: async func() -> u32;
 }
 
 interface guest-streams {
@@ -90,4 +99,12 @@ interface guest-streams {
     async-count: async func(s: stream<u8>) -> u32;
     /// Returns `t`.
     async-token: async func(t: token) -> token;
+    /// Returns the host's `delay` of `x`.
+    delay-on-host: async func(x: u32) -> u32;
+    /// Returns the host's `consume` of a stream of `size` bytes.
+    consume-on-host: async func(size: u32, limit: u32) -> result<u32, error-code>;
+    /// Returns the value of the host's `async-make-token` of `value`.
+    token-on-host: async func(value: u32) -> u32;
+    /// Returns a future of the host's `wait-gate`.
+    wait-on-host: func() -> future<u32>;
 }

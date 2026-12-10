@@ -106,14 +106,19 @@ it and takes it out when it decodes it, which can happen after the call.
 
 An `async func(a: A) -> T` crosses as `func(a: A) -> future<T>`, and an
 `async func(a: A)` as `func(a: A) -> future`. The callee decodes the
-parameters and returns the future at once. A guest task runs the function and
-writes its result to the future. Dropping the future leaves the task running,
-and drops its result.
+parameters and returns the future at once. A task in the callee runs the
+function and writes its result to the future. Dropping the future leaves the
+task running, and drops its result.
 
-Bindings support async functions that the guest exports. Their results cannot
-hold streams or futures, since future payloads cannot. Borrowed parameters are
-not supported. The C# generator and the hyperlight-wasm guest runtime reject
-async functions.
+Bindings support async functions that the guest exports or imports. Their
+results cannot hold streams or futures, since future payloads cannot. Borrowed
+parameters are not supported. The C# generator and the hyperlight-wasm guest
+runtime reject async functions.
+
+A guest call of an async import calls the host at once, and its future awaits
+the result. The exports wrapper's `block_on` polls the host tasks after its own
+future. `Sandbox::block_on` does not poll them. Host async trait methods return
+`Send` futures, since the wrapper holds the tasks and is `Send`.
 
 ## Tests
 
