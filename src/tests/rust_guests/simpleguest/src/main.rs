@@ -243,12 +243,12 @@ fn echo_float(value: f32) -> f32 {
 }
 
 #[host_function("HostPrint")]
-fn host_print(msg: String) -> i32;
+fn host_print(msg: &str) -> i32;
 
 #[instrument(skip_all, parent = Span::current(), level= "Trace")]
 #[guest_function("PrintOutput")]
 fn print_output(msg: String) -> i32 {
-    host_print(msg)
+    host_print(&msg)
 }
 
 #[guest_function("PrintUsingPrintf")]
@@ -265,39 +265,39 @@ fn set_byte_array_to_zero(mut vec: Vec<u8>) -> Vec<u8> {
 #[guest_function("PrintTwoArgs")]
 fn print_two_args(arg1: String, arg2: i32) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[guest_function("PrintThreeArgs")]
 fn print_three_args(arg1: String, arg2: i32, arg3: i64) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[guest_function("PrintFourArgs")]
 fn print_four_args(arg1: String, arg2: i32, arg3: i64, arg4: String) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[guest_function("PrintFiveArgs")]
 fn print_five_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
 #[guest_function("PrintSixArgs")]
 fn print_six_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String, arg6: bool) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5} arg6:{arg6}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
 #[guest_function("PrintSevenArgs")]
 fn print_seven_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String, arg6: bool, arg7: bool) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5} arg6:{arg6} arg7:{arg7}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
@@ -305,7 +305,7 @@ fn print_seven_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: Stri
 #[guest_function("PrintEightArgs")]
 fn print_eight_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String, arg6: bool, arg7: bool, arg8: u32) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5} arg6:{arg6} arg7:{arg7} arg8:{arg8}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
@@ -313,7 +313,7 @@ fn print_eight_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: Stri
 #[guest_function("PrintNineArgs")]
 fn print_nine_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String, arg6: bool, arg7: bool, arg8: u32, arg9: u64) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5} arg6:{arg6} arg7:{arg7} arg8:{arg8} arg9:{arg9}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
@@ -321,7 +321,7 @@ fn print_nine_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: Strin
 #[guest_function("PrintTenArgs")]
 fn print_ten_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String, arg6: bool, arg7: bool, arg8: u32, arg9: u64, arg10: i32) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5} arg6:{arg6} arg7:{arg7} arg8:{arg8} arg9:{arg9} arg10:{arg10}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
@@ -329,7 +329,7 @@ fn print_ten_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String
 #[guest_function("PrintElevenArgs")]
 fn print_eleven_args(arg1: String, arg2: i32, arg3: i64, arg4: String, arg5: String, arg6: bool, arg7: bool, arg8: u32, arg9: u64, arg10: i32, arg11: f32) -> i32 {
     let message = format!("Message: arg1:{arg1} arg2:{arg2} arg3:{arg3} arg4:{arg4} arg5:{arg5} arg6:{arg6} arg7:{arg7} arg8:{arg8} arg9:{arg9} arg10:{arg10} arg11:{arg11:.3}.");
-    host_print(message)
+    host_print(&message)
 }
 
 #[rustfmt::skip]
@@ -501,7 +501,7 @@ fn release_guest_byte_chunks() -> i32 {
 
 #[guest_function("RetainHostByteChunks")]
 fn retain_host_byte_chunks(data: Vec<Bytes>) -> Result<i32> {
-    let chunks = host_echo_byte_chunks(data)?;
+    let chunks = host_echo_byte_chunks(&data)?;
     let len = chunks.iter().map(Bytes::len).sum::<usize>();
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { RETAINED_HOST_CHUNKS = Some(chunks) };
@@ -744,10 +744,10 @@ fn send_future(value: String) -> Result<()> {
 }
 
 #[host_function("HostFuture")]
-fn host_future(value: String) -> FutureReader<String>;
+fn host_future(value: &str) -> FutureReader<String>;
 
 #[host_function("HostFuture")]
-fn try_host_future(value: String) -> Result<FutureReader<String>>;
+fn try_host_future(value: &str) -> Result<FutureReader<String>>;
 
 /// The future that `KeepHostFuture` or `TryKeepHostFuture` keeps for `ReadKeptFuture`.
 static mut KEPT_FUTURE: Option<FutureReader<String>> = None;
@@ -755,7 +755,7 @@ static mut KEPT_FUTURE: Option<FutureReader<String>> = None;
 /// Keep the future that the host function `HostFuture` returns.
 #[guest_function("KeepHostFuture")]
 fn keep_host_future(value: String) {
-    let reader = host_future(value);
+    let reader = host_future(&value);
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { KEPT_FUTURE = Some(reader) };
 }
@@ -763,7 +763,7 @@ fn keep_host_future(value: String) {
 /// Keep the future that the host function `HostFuture` returns, through its `Result` declaration.
 #[guest_function("TryKeepHostFuture")]
 fn try_keep_host_future(value: String) -> Result<()> {
-    let reader = try_host_future(value)?;
+    let reader = try_host_future(&value)?;
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { KEPT_FUTURE = Some(reader) };
     Ok(())
@@ -936,13 +936,13 @@ fn host_echo_f64(v: f64) -> Result<f64>;
 fn host_echo_bool(v: bool) -> Result<bool>;
 
 #[host_function("HostEchoString")]
-fn host_echo_string(v: String) -> Result<String>;
+fn host_echo_string(v: &str) -> Result<String>;
 
 #[host_function("HostEchoVecBytes")]
-fn host_echo_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>>;
+fn host_echo_vec_bytes(v: &[u8]) -> Result<Vec<u8>>;
 
 #[host_function("HostEchoByteChunks")]
-fn host_echo_byte_chunks(v: Vec<Bytes>) -> Result<Vec<Bytes>>;
+fn host_echo_byte_chunks(v: &[Bytes]) -> Result<Vec<Bytes>>;
 
 #[host_function("HostOversizedVecBytes")]
 fn host_oversized_vec_bytes() -> Result<Vec<u8>>;
@@ -974,7 +974,7 @@ fn convert_host_return_with_host_call(value: i32) -> Result<i32> {
         }
     }
 
-    let value = call_host::<Converted>("HostEchoI32", (value,))?;
+    let value = call_host::<Converted>("HostEchoI32", value)?;
     Ok(value.0)
 }
 
@@ -1010,17 +1010,17 @@ fn round_trip_host_bool(v: bool) -> Result<bool> {
 
 #[guest_function("RoundTripHostString")]
 fn round_trip_host_string(v: String) -> Result<String> {
-    host_echo_string(v)
+    host_echo_string(&v)
 }
 
 #[guest_function("RoundTripHostVecBytes")]
 fn round_trip_host_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
-    host_echo_vec_bytes(v)
+    host_echo_vec_bytes(&v)
 }
 
 #[guest_function("RoundTripHostByteChunks")]
 fn round_trip_host_byte_chunks(v: Vec<Bytes>) -> Result<Vec<Bytes>> {
-    let chunks = host_echo_byte_chunks(v)?;
+    let chunks = host_echo_byte_chunks(&v)?;
     host_noop()?;
     Ok(chunks)
 }
@@ -2119,41 +2119,41 @@ fn main() {
 }
 
 #[host_function("HostMethod")]
-fn host_method(message: String) -> Result<i32>;
+fn host_method(message: &str) -> Result<i32>;
 
 #[guest_function("GuestMethod")]
 fn guest_function(message: String) -> Result<i32> {
     let message = format!("Hello from GuestFunction, {}", message);
-    host_method(message)
+    host_method(&message)
 }
 
 #[host_function("HostMethod1")]
-fn host_method_1(message: String) -> Result<i32>;
+fn host_method_1(message: &str) -> Result<i32>;
 
 #[guest_function("GuestMethod1")]
 fn guest_function1(message: String) -> Result<i32> {
     let message = format!("Hello from GuestFunction1, {}", message);
-    host_method_1(message)
+    host_method_1(&message)
 }
 
 #[guest_function("GuestMethod2")]
 fn guest_function2(message: String) -> Result<i32> {
     let message = format!("Hello from GuestFunction2, {}", message);
-    host_method_1(message)
+    host_method_1(&message)
 }
 
 #[guest_function("GuestMethod3")]
 fn guest_function3(message: String) -> Result<i32> {
     let message = format!("Hello from GuestFunction3, {}", message);
-    host_method_1(message)
+    host_method_1(&message)
 }
 
 #[host_function("HostMethod4")]
-fn host_method_4(message: String) -> Result<()>;
+fn host_method_4(message: &str) -> Result<()>;
 
 #[guest_function("GuestMethod4")]
 fn guest_function4() -> Result<()> {
-    host_method_4("Hello from GuestFunction4".to_string())
+    host_method_4("Hello from GuestFunction4")
 }
 
 #[guest_function("LogMessageWithSource")]
@@ -2178,10 +2178,10 @@ fn guest_log_message(message: String, source: String, level: i32) -> i32 {
 #[guest_function("CallErrorMethod")]
 fn call_error_method(message: String) -> Result<i32> {
     #[host_function("ErrorMethod")]
-    fn error_method(message: String) -> Result<i32>;
+    fn error_method(message: &str) -> Result<i32>;
 
     let message = format!("Error From Host: {}", message);
-    error_method(message)
+    error_method(&message)
 }
 
 #[guest_function("CallHostSpin")]
@@ -2263,7 +2263,7 @@ fn dispatch(function_call: FunctionCall) -> Result<Values> {
         1,
     );
 
-    let result = call_host::<i32>("HostPrint", (message.to_string(),))?;
+    let result = call_host::<i32>("HostPrint", message)?;
     let function_name = function_call.function_name.clone();
     let param_len = function_call.parameters.len();
     let call_type = function_call.function_call_type().clone();

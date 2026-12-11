@@ -53,15 +53,16 @@ impl FfiVec {
         res
     }
 
-    /// Copies the contents of `self` to a new independent `Vec<u8>`.
+    /// Borrow the bytes of `self` in place.
     /// # Safety
-    /// `data` must reference `len` readable bytes when `len` is nonzero.
-    pub unsafe fn copy_to_vec(&self) -> Vec<u8> {
+    /// `data` must reference `len` readable bytes when `len` is nonzero, and they must stay
+    /// unchanged while the result is borrowed.
+    pub(crate) unsafe fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
-            Vec::new()
+            &[]
         } else {
             // SAFETY: required by the caller.
-            unsafe { slice::from_raw_parts(self.data, self.len) }.to_vec()
+            unsafe { slice::from_raw_parts(self.data, self.len) }
         }
     }
 }

@@ -300,7 +300,7 @@ fn emit_component<'a, 'b, 'c>(
                         fn drop(&mut self) {
                             let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<u8>>(
                                 #hln,
-                                (::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),),
+                                (&u32::to_le_bytes(self.rep),),
                             );
 
                             if let ::core::result::Result::Err(e) = ret {

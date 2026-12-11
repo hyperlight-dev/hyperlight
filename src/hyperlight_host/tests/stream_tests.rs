@@ -1007,6 +1007,32 @@ fn rejected_call_closes_its_reader_and_future() {
     });
 }
 
+/// `call_host_function` forwards a reader the guest received, so it returns to its origin.
+#[test]
+fn guest_forwards_a_reader_through_a_dynamic_host_call() {
+    let (sender, receiver) = mpsc::channel();
+    let configure = |builder: SandboxBuilder| {
+        builder.host_function("HostKeepStream", move |reader: StreamReader<u8>| {
+            sender.send(reader).unwrap();
+        })
+    };
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        let (reader, mut writer) = stream::new();
+        sandbox
+            .call::<()>("FuzzHostFunc", ("HostKeepStream", reader))
+            .unwrap();
+
+        let mut reader = receiver.try_recv().unwrap();
+        let mut received = Vec::new();
+
+        assert_eq!(write_ready(&mut writer, b"back"), 4);
+        writer.close();
+        assert!(read_received(&mut reader, &mut received));
+        assert_eq!(received, b"back");
+    });
+}
+
 /// The host reads the stream to its end before awaiting the future. Awaiting first would stall
 /// once the stream fills its window.
 #[test]

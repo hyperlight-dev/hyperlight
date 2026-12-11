@@ -38,7 +38,7 @@ impl FfiByteChunk {
     /// # Safety
     ///
     /// `data` must reference `len` readable bytes when `len` is nonzero.
-    unsafe fn as_slice(&self) -> &[u8] {
+    pub(crate) unsafe fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             &[]
         } else {
@@ -78,17 +78,26 @@ pub struct FfiByteChunks {
 }
 
 impl FfiByteChunks {
+    /// Borrow each chunk's bytes in place.
+    ///
     /// # Safety
     ///
     /// `chunks` must reference `count` live descriptors when `count` is
     /// nonzero. Each descriptor must reference its declared number of bytes.
-    pub(crate) unsafe fn copy_to_bytes(self) -> Vec<Bytes> {
-        // SAFETY: required by the caller.
-        unsafe { self.as_slice() }
+    /// Both must stay live and unchanged for `'a`.
+    pub(crate) unsafe fn chunk_slices<'a>(self) -> Vec<&'a [u8]> {
+        let chunks: &'a [FfiByteChunk] = if self.count == 0 {
+            &[]
+        } else {
+            // SAFETY: required by the caller.
+            unsafe { slice::from_raw_parts(self.chunks, self.count) }
+        };
+
+        chunks
             .iter()
             .map(|chunk| {
                 // SAFETY: required by the caller.
-                Bytes::copy_from_slice(unsafe { chunk.as_slice() })
+                unsafe { chunk.as_slice() }
             })
             .collect()
     }

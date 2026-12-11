@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use alloc::borrow::Cow;
 use alloc::ffi::CString;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 
-use hyperlight_common::flatbuffer_wrappers::function_types::Value;
+use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueRef};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 
@@ -116,31 +117,56 @@ impl OwnedFfiParameter {
 }
 
 impl FfiParameter {
-    /// Copies self into a new `Value`.
+    /// Borrow self as a host call argument.
     /// # Safety
-    /// Every pointer selected by `tag` must reference a live value of the
-    /// declared length.
-    pub unsafe fn copy_to_parameter_value(&self) -> Value {
-        match self.tag {
-            FfiValueType::Int => Value::Int(unsafe { self.value.Int }),
-            FfiValueType::UInt => Value::UInt(unsafe { self.value.UInt }),
-            FfiValueType::Long => Value::Long(unsafe { self.value.Long }),
-            FfiValueType::ULong => Value::ULong(unsafe { self.value.ULong }),
-            FfiValueType::Float => Value::Float(unsafe { self.value.Float }),
-            FfiValueType::Double => Value::Double(unsafe { self.value.Double }),
-            FfiValueType::Bool => Value::Bool(unsafe { self.value.Bool }),
-            FfiValueType::String => Value::String(
-                unsafe { CStr::from_ptr(self.value.String) }
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            FfiValueType::VecBytes => Value::VecBytes(unsafe { self.value.VecBytes.copy_to_vec() }),
-            FfiValueType::ByteChunks => {
-                // SAFETY: required by the caller.
-                Value::ByteChunks(unsafe { self.value.ByteChunks.copy_to_bytes() })
+    /// `tag` must select the initialized field. A string pointer must be NUL-terminated and
+    /// readable through the terminator within one allocation. Every other pointer it selects
+    /// must reference a live value of the declared length. All must stay unchanged while the
+    /// result is borrowed.
+    pub(crate) unsafe fn to_argument(&self) -> FfiArgument<'_> {
+        // SAFETY: required by the caller.
+        unsafe {
+            match self.tag {
+                FfiValueType::Int => FfiArgument::Value(ValueRef::Int(self.value.Int)),
+                FfiValueType::UInt => FfiArgument::Value(ValueRef::UInt(self.value.UInt)),
+                FfiValueType::Long => FfiArgument::Value(ValueRef::Long(self.value.Long)),
+                FfiValueType::ULong => FfiArgument::Value(ValueRef::ULong(self.value.ULong)),
+                FfiValueType::Float => FfiArgument::Value(ValueRef::Float(self.value.Float)),
+                FfiValueType::Double => FfiArgument::Value(ValueRef::Double(self.value.Double)),
+                FfiValueType::Bool => FfiArgument::Value(ValueRef::Bool(self.value.Bool)),
+                FfiValueType::String => {
+                    FfiArgument::String(CStr::from_ptr(self.value.String).to_string_lossy())
+                }
+                FfiValueType::VecBytes => {
+                    FfiArgument::Value(ValueRef::Bytes(self.value.VecBytes.as_slice()))
+                }
+                // One span borrows in place without a slice list.
+                FfiValueType::ByteChunks => match self.value.ByteChunks.as_slice() {
+                    [] => FfiArgument::Value(ValueRef::Bytes(&[])),
+                    [chunk] => FfiArgument::Value(ValueRef::Bytes(chunk.as_slice())),
+                    _ => FfiArgument::ByteSlices(self.value.ByteChunks.chunk_slices()),
+                },
+                FfiValueType::Void => panic!("C guests cannot send void parameters"),
+                FfiValueType::StreamReader => panic!("C guests cannot send stream readers"),
             }
-            FfiValueType::Void => panic!("C guests cannot send void parameters"),
-            FfiValueType::StreamReader => panic!("C guests cannot send stream readers"),
+        }
+    }
+}
+
+/// A host call argument borrowed from an [`FfiParameter`], with the storage its slot borrows.
+pub(crate) enum FfiArgument<'a> {
+    Value(ValueRef<'a>),
+    /// A copy only when the C string is not valid UTF-8.
+    String(Cow<'a, str>),
+    ByteSlices(Vec<&'a [u8]>),
+}
+
+impl FfiArgument<'_> {
+    pub(crate) fn as_value_ref(&self) -> ValueRef<'_> {
+        match self {
+            Self::Value(value) => *value,
+            Self::String(value) => ValueRef::String(value),
+            Self::ByteSlices(value) => ValueRef::ByteSlices(value),
         }
     }
 }
@@ -167,13 +193,14 @@ mod tests {
         assert_eq!(descriptors[1].data(), addresses[1]);
 
         // SAFETY: `parameter` keeps every pointer in `ffi` alive.
-        let copied = unsafe { ffi.copy_to_parameter_value() };
-        assert_eq!(
-            copied,
-            Value::ByteChunks(vec![
-                Bytes::from_static(b"first"),
-                Bytes::from_static(b"second")
-            ])
-        );
+        let argument = unsafe { ffi.to_argument() };
+        let ValueRef::ByteSlices(borrowed) = argument.as_value_ref() else {
+            panic!("expected ByteSlices");
+        };
+        let borrowed = borrowed
+            .iter()
+            .map(|chunk| chunk.as_ptr())
+            .collect::<Vec<_>>();
+        assert_eq!(borrowed, addresses);
     }
 }

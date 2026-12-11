@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::ffi::CString;
 use alloc::slice;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{CStr, c_char};
 
-use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
+};
 use hyperlight_common::flatbuffer_wrappers::function_types::Values;
-use hyperlight_guest::bail;
+use hyperlight_common::func::Readers;
 use hyperlight_guest::error::Result;
+use hyperlight_guest::{bail, transport};
 
-use crate::types::{FfiParameter, FfiValueType, OwnedFfiParameter};
+use crate::types::{FfiArgument, FfiParameter, FfiValueType, OwnedFfiParameter};
 
 /// An FFI version of `FunctionCall`
 #[repr(C)]
@@ -79,38 +82,63 @@ impl OwnedFfiFunctionCall {
 }
 
 impl FfiFunctionCall {
-    /// Copies the parameters of `self` into a new [`Values`].
+    /// Call the host function `self` names, borrowing its name and parameters in place.
     /// # Safety
-    /// Every pointer in `self` must reference a live value of the declared
-    /// length.
-    pub unsafe fn copy_parameters(&self) -> Values {
-        let slice = if self.parameters_len == 0 {
+    /// `function_name` must point to a NUL-terminated string, and `return_type` must be a valid
+    /// [`FfiValueType`]. `parameters` must reference `parameters_len` parameters whose tags
+    /// select initialized fields. Every string pointer they select must be NUL-terminated and
+    /// readable through the terminator within one allocation. Every other pointer must
+    /// reference a value of the declared length. All must stay live and unchanged until this
+    /// call returns.
+    pub(crate) unsafe fn call_host(&self) -> Result<Values> {
+        // SAFETY: required by the caller.
+        let function_name = unsafe { self.function_name() };
+        // SAFETY: required by the caller.
+        let parameters = unsafe { self.parameters() };
+        let arguments = parameters
+            .iter()
+            .map(|parameter| {
+                // SAFETY: required by the caller.
+                unsafe { parameter.to_argument() }
+            })
+            .collect::<Vec<_>>();
+        let args = arguments
+            .iter()
+            .map(FfiArgument::as_value_ref)
+            .collect::<Vec<_>>();
+        let return_type = self.return_type.value_type();
+
+        // C guests cannot pass readers.
+        let call = OutgoingCall::new(
+            &function_name,
+            &args,
+            Readers::new(),
+            FunctionCallType::Host,
+            return_type.as_slice(),
+        );
+
+        transport::with_ctx(|ctx| ctx.call_host(call))
+    }
+
+    /// Borrow the parameters of `self`.
+    /// # Safety
+    /// `parameters` must reference `parameters_len` live values when `parameters_len` is
+    /// nonzero. They must stay live and unchanged while the result is borrowed.
+    unsafe fn parameters(&self) -> &[FfiParameter] {
+        if self.parameters_len == 0 {
             &[]
         } else {
             // SAFETY: required by the caller.
             unsafe { slice::from_raw_parts(self.parameters, self.parameters_len) }
-        };
-        slice
-            .iter()
-            .map(|param| unsafe { param.copy_to_parameter_value() })
-            .collect()
-    }
-
-    /// Copies the function name of `self` into a new `String`.
-    /// # Safety
-    /// `function_name` must point to a live NUL-terminated string.
-    pub unsafe fn copy_function_name(&self) -> String {
-        unsafe {
-            CStr::from_ptr(self.function_name)
-                .to_string_lossy()
-                .into_owned()
         }
     }
 
-    /// Copies the return type of `self` into a new `FfiValueType`.
+    /// Borrow the function name of `self`, replacing invalid UTF-8.
     /// # Safety
-    /// `return_type` must contain a valid [`FfiValueType`] discriminant.
-    pub unsafe fn copy_return_type(&self) -> FfiValueType {
-        self.return_type
+    /// `function_name` must point to a NUL-terminated string that stays live and unchanged
+    /// while the result is borrowed.
+    pub(crate) unsafe fn function_name(&self) -> Cow<'_, str> {
+        // SAFETY: required by the caller.
+        unsafe { CStr::from_ptr(self.function_name) }.to_string_lossy()
     }
 }
