@@ -401,21 +401,16 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
             }
         },
         Value::Stream(vt) => {
-            if s.is_wasmtime_guest {
-                panic!("streams are not supported in wasmtime guest bindings");
-            }
-
             if !vt.as_ref().as_ref().is_some_and(is_u8) {
                 panic!("only stream<u8> is supported");
             }
 
-            quote! { ::hyperlight_common::stream::StreamReader<u8> }
+            match crate::hl::emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::StreamReader<u8> },
+                None => quote! { ::hyperlight_common::stream::StreamReader<u8> },
+            }
         }
         Value::Future(vt) => {
-            if s.is_wasmtime_guest {
-                panic!("futures are not supported in wasmtime guest bindings");
-            }
-
             // A payload crosses as the bytes of one value, which cannot carry readers.
             let vt = match vt.as_ref() {
                 Some(vt) if crate::hl::has_stream(vt) => {
@@ -424,7 +419,11 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
                 Some(vt) => emit_value(s, vt),
                 None => quote! { () },
             };
-            quote! { ::hyperlight_common::future::FutureReader<#vt> }
+
+            match crate::hl::emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::FutureReader<#vt> },
+                None => quote! { ::hyperlight_common::future::FutureReader<#vt> },
+            }
         }
         Value::Var(Some(tv), _) => emit_var_ref(s, tv),
         Value::Var(None, _) => panic!("value type with recorded but unknown var"),
@@ -725,10 +724,6 @@ fn emit_extern_decl<'a, 'b, 'c>(
         ExternDesc::CoreModule(_) => panic!("core module (im/ex)ports are not supported"),
         ExternDesc::Func(ft) => {
             if ft.async_ {
-                if s.is_wasmtime_guest {
-                    panic!("async functions are not supported in wasmtime guest bindings");
-                }
-
                 // An async call returns a future of its result, whose payload cannot carry readers.
                 if ft.result.as_ref().is_some_and(crate::hl::has_stream) {
                     panic!("async function results cannot hold streams or futures");
