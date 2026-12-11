@@ -735,7 +735,8 @@ impl Sandbox {
     /// with [`ReaderClosed`](hyperlight_common::stream::StreamError::ReaderClosed).
     /// Readers from the guest fail with
     /// [`Aborted`](hyperlight_common::stream::StreamError::Aborted) after their
-    /// buffered bytes, unless their stream already ended.
+    /// buffered bytes, unless their stream already ended. Restore also drops
+    /// the tasks of unfinished `host_bindgen!` async host functions.
     ///
     /// The sandbox's registered host functions must be a superset of
     /// those required by the snapshot (matched by name and
@@ -1163,9 +1164,10 @@ impl Sandbox {
 
     /// Run `work` on this thread, driving calls, streams and ready guest tasks while it waits.
     ///
-    /// The drive polls async host functions. It enters the guest for queued calls, host function
-    /// results, pending stream records or ready tasks. Otherwise it parks the thread until woken.
-    /// It returns once `work` completes. Other pending work waits for a later drive.
+    /// The drive polls async host functions, including those of `host_bindgen!` bindings. It enters
+    /// the guest for queued calls, host function results, pending stream records or ready tasks.
+    /// Otherwise it parks the thread until woken. It returns once `work` completes. Other pending
+    /// work waits for a later drive.
     ///
     /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
     /// streams and buffers, and need not be `Send`.
@@ -1259,6 +1261,8 @@ impl Sandbox {
                 return Ok(output);
             }
 
+            // The tasks run after the work, which may call the guest and start more.
+            self.session.host_tasks.poll(&mut cx);
             #[cfg(feature = "async-calls")]
             self.poll_host_calls(&mut cx);
 

@@ -745,7 +745,7 @@ fn emit_extern_decl<'a, 'b, 'c>(
 
             let mut s = s.push_origin(origin_was_export, ed.kebab_name);
 
-            // Host tasks run async imports, and the sandbox wrapper that holds them is `Send`.
+            // Host tasks run async imports, and the sandbox that holds them is `Send`.
             let send = if s.is_guest {
                 TokenStream::new()
             } else {
