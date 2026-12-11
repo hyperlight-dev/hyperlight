@@ -368,9 +368,9 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                         })
                         .await
                     });
+                    ::hyperlight_host::sandbox::spawn_host_task(__hl_task)?;
                     let mut __rts = __captured_rts.lock()
                         .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                    __rts.tasks.spawn(__hl_task);
                 }
             } else if ft.params.iter().any(|p| has_borrow(&p.ty)) {
                 // Borrows point into the resource table, so it stays locked for the call. The
@@ -573,21 +573,14 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             {
                 let sh = ::hyperlight_common::access::SyncHandle::new();
                 let rt = self.rt.clone();
-                let tasks = rt.lock()
-                    .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?
-                    .tasks
-                    .clone();
                 self.sb.with_sync(|sb| ::hyperlight_host::sandbox::BlockOn::block_on(sb, |ch| async move {
                     let mut fut = ::core::pin::pin!(work(sh.clone()));
-                    ::std::future::poll_fn(|cx| {
-                        let hl_poll = sh.with(&mut Self {
+                    ::std::future::poll_fn(|cx|
+                        sh.with(&mut Self {
                             sb: SyncOrAsync::Async(ch.clone()),
                             rt: rt.clone(),
-                        }, || fut.as_mut().poll(cx));
-                        // The tasks run after the work, which may call the guest and start more.
-                        tasks.poll(cx);
-                        hl_poll
-                    }).await
+                        }, || fut.as_mut().poll(cx))
+                    ).await
                 }))
             }
 

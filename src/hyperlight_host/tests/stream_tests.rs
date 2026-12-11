@@ -1878,7 +1878,7 @@ fn async_host_function_returns_a_token() {
     assert_eq!(value, 7);
 }
 
-/// A sync call starts the host task, and a later `block_on` runs it.
+/// A sync call starts the host task, and a later `Sandbox::block_on` runs it.
 #[test]
 fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
     let (gate, writer) = future::new();
@@ -1893,13 +1893,38 @@ fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
     let output = sb.guest_streams().wait_on_host().unwrap();
     writer.write(7).unwrap();
     let value = sb
-        .block_on(|_| async { anyhow::Ok(output.await?) })
+        .sb
+        .with_sync(|sb| sb.block_on(async { anyhow::Ok(output.await?) }))
         .unwrap();
 
     assert_eq!(value, 7);
 }
 
-/// The table holds the unpolled host task of `async-make-token`, and the task holds the
+/// The host task of `wait-gate` takes the gate on its first poll, so dropping the task closes it.
+#[test]
+fn restore_drops_a_pending_host_task() {
+    let (gate, writer) = future::new();
+    let mut sb = wit_sandbox_with(WitHost {
+        kept_tokens: None,
+        gate: Some(gate),
+        on_resolve: None,
+        on_value: None,
+        on_delay: None,
+    });
+    let snapshot = sb.sb.with_sync(|sb| sb.snapshot()).unwrap();
+
+    let _output = sb.guest_streams().wait_on_host().unwrap();
+    sb.block_on(|_| async {
+        yield_once().await;
+        anyhow::Ok(())
+    })
+    .unwrap();
+    sb.sb.with_sync(|sb| sb.restore(snapshot)).unwrap();
+
+    assert_eq!(writer.write(7), Err(StreamError::ReaderClosed));
+}
+
+/// The sandbox holds the unpolled host task of `async-make-token`, and the task holds the
 /// encoder of the token's future, which uses the table.
 #[test]
 fn resource_table_drops_with_a_pending_host_task() {

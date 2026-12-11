@@ -25,10 +25,10 @@ use tracing_core::LevelFilter;
 
 #[cfg(feature = "streams")]
 use super::BlockOn;
-use super::Callable;
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{Snapshot, SnapshotOptions};
+use super::{Callable, HostTasks};
 use crate::func::ValueTuple;
 #[cfg(feature = "streams")]
 use crate::hypervisor::CancelScope;
@@ -699,7 +699,8 @@ impl Sandbox {
     /// with [`ReaderClosed`](hyperlight_common::stream::StreamError::ReaderClosed).
     /// Readers from the guest fail with
     /// [`Aborted`](hyperlight_common::stream::StreamError::Aborted) after their
-    /// buffered bytes, unless their stream already ended.
+    /// buffered bytes, unless their stream already ended. Restore also drops
+    /// the tasks of unfinished `host_bindgen!` async host functions.
     ///
     /// The sandbox's registered host functions must be a superset of
     /// those required by the snapshot (matched by name and
@@ -851,8 +852,9 @@ impl Sandbox {
             return Err(error);
         }
 
-        // Restoring memory replaces the stream session.
+        // Restoring memory replaces the stream session and drops the host tasks.
         self.status = SandboxStatus::Poisoned;
+        self.mem_mgr.host_tasks = HostTasks::default();
         #[cfg(feature = "streams")]
         {
             self.progress_pending = false;
@@ -1094,11 +1096,14 @@ impl Sandbox {
         })
     }
 
-    /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
+    /// Run `work` on this thread, driving stream traffic, host tasks and ready guest tasks while
+    /// it waits.
     ///
-    /// The drive enters the guest when host stream records are pending or the guest reports
-    /// ready tasks. Otherwise it parks the thread until `work` or a stream wakes it. It returns
-    /// once `work` completes, so other pending stream work waits for a later drive or call.
+    /// The drive polls the host tasks, which run `host_bindgen!` async host functions, after each
+    /// poll of `work`. It enters the guest when host stream records are pending or the guest
+    /// reports ready tasks. Otherwise it parks the thread until `work`, a host task or a stream
+    /// wakes it. It returns once `work` completes, so other pending stream work waits for a later
+    /// drive or call, and unfinished host tasks wait for a later drive.
     ///
     /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
     /// streams and buffers, and need not be `Send`.
@@ -1191,6 +1196,9 @@ impl Sandbox {
             if let Poll::Ready(output) = sh.with(self, || work.as_mut().poll(&mut cx)) {
                 return Ok(output);
             }
+
+            // The tasks run after the work, which may call the guest and start more.
+            self.mem_mgr.host_tasks.poll(&mut cx);
 
             // The guest is not running, so the sandbox stays ready.
             if cancel.is_requested() {

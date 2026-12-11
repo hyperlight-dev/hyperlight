@@ -23,6 +23,7 @@ use crate::hypervisor::virtual_machine::ScratchReset;
 use crate::mem::memory_region::MemoryRegion;
 #[cfg(crashdump)]
 use crate::mem::memory_region::{CrashDumpRegion, MemoryRegionFlags, MemoryRegionType};
+use crate::sandbox::HostTasks;
 use crate::sandbox::snapshot::{NextAction, Snapshot, SnapshotMemoryBacking};
 use crate::{HyperlightError, Result, new_error};
 
@@ -388,6 +389,8 @@ pub(crate) struct SandboxMemoryManager<S: SharedMemory> {
     pub(crate) h2g_consumer: Option<H2gConsumer>,
     /// The stream session's Mux. Function calls and results move readers through it.
     pub(crate) mux: Mux,
+    /// The tasks of the async host functions that the guest calls.
+    pub(crate) host_tasks: HostTasks,
     /// Reusable control storage for outgoing messages.
     pub(crate) encode_buffer: Vec<u8>,
     /// Correlation ID sequence survives consumer replacement and manager cloning.
@@ -407,6 +410,7 @@ impl<S: Clone + SharedMemory> Clone for SandboxMemoryManager<S> {
             g2h_consumer: None,
             h2g_consumer: None,
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
+            host_tasks: HostTasks::default(),
             encode_buffer: Vec::new(),
             next_guest_cid: self.next_guest_cid,
         }
@@ -554,6 +558,7 @@ where
             g2h_consumer: None,
             h2g_consumer: None,
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
+            host_tasks: HostTasks::default(),
             encode_buffer: Vec::new(),
             next_guest_cid: 1,
         }
@@ -614,6 +619,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             g2h_consumer: None,
             h2g_consumer: None,
             mux: self.mux,
+            host_tasks: self.host_tasks,
             encode_buffer: self.encode_buffer,
             next_guest_cid: self.next_guest_cid,
         };
@@ -628,6 +634,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             g2h_consumer: None,
             h2g_consumer: None,
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
+            host_tasks: HostTasks::default(),
             encode_buffer: Vec::new(),
             next_guest_cid: self.next_guest_cid,
         };

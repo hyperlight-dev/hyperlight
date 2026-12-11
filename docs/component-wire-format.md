@@ -118,9 +118,9 @@ parameters are not supported. The C# generator and the hyperlight-wasm guest
 runtime reject async functions.
 
 A guest call of an async import calls the host at once, and its future awaits
-the result. The exports wrapper's `block_on` polls the host tasks after its own
-future. `Sandbox::block_on` does not poll them. Host async trait methods return
-`Send` futures, since the wrapper holds the tasks and is `Send`.
+the result. The sandbox holds the host tasks and is `Send`, so host async trait
+methods return `Send` futures. `Sandbox::block_on` polls the tasks after its
+own future, and a restore drops them.
 
 ## Tests
 

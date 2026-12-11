@@ -1061,8 +1061,8 @@ pub(crate) fn has_borrow(vt: &Value) -> bool {
 /// Emit a statement that downgrades the `Arc` of the resource table into `__hl_table`, for a
 /// future codec that outlives the call.
 ///
-/// The table can hold the codec through a resource or a host task, so a strong reference would
-/// keep the table alive after its sandbox drops.
+/// The table can hold the codec through a resource, so a strong reference would keep the table
+/// alive after its sandbox drops.
 fn emit_table_weak(s: &State) -> TokenStream {
     let Some(arc) = &s.rts_arc else {
         panic!("host future codecs need the resource table");

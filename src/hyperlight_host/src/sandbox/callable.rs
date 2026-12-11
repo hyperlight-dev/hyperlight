@@ -9,8 +9,8 @@ use std::{mem, ptr};
 
 use hyperlight_common::access::SyncHandle;
 
-use crate::Result;
 use crate::func::ValueTuple;
+use crate::{Result, new_error};
 
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 pub trait Callable {
@@ -43,10 +43,10 @@ type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// The tasks that run the async host functions that a guest calls.
 ///
 /// A `host_bindgen!` async host function returns a future at once, and spawns a task that runs
-/// the function and writes its result to the future. The exports wrapper's `block_on` polls the
-/// tasks after its own future. A plain [`BlockOn::block_on`] does not poll them.
+/// the function and writes its result to the future. The sandbox holds the tasks. Its
+/// `block_on` polls them after its work, and a restore drops them.
 #[derive(Clone, Default)]
-pub struct HostTasks {
+pub(crate) struct HostTasks {
     queue: Arc<Mutex<Queue>>,
 }
 
@@ -59,7 +59,7 @@ struct Queue {
 
 impl HostTasks {
     /// Add `task`, which the next [`poll`](Self::poll) polls, and wake the last poll's waker.
-    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut queue = self.lock();
         queue.tasks.push(Box::pin(task));
         let waker = queue.waker.take();
@@ -75,7 +75,8 @@ impl HostTasks {
     ///
     /// The next [`spawn`](Self::spawn) wakes the waker of `cx`. The tasks run without the lock
     /// held, so a task can spawn another. The next poll polls it.
-    pub fn poll(&self, cx: &mut Context<'_>) {
+    #[cfg_attr(not(feature = "streams"), allow(dead_code))]
+    pub(crate) fn poll(&self, cx: &mut Context<'_>) {
         let mut queue = self.lock();
 
         let replaced = match &mut queue.waker {
@@ -97,10 +98,50 @@ impl HostTasks {
         queue.tasks = tasks;
     }
 
+    /// Make these tasks the ones that [`spawn_host_task`] spawns on, until the returned scope
+    /// drops.
+    pub(crate) fn enter(&self) -> TasksScope {
+        TasksScope(CURRENT_TASKS.replace(Some(self.clone())))
+    }
+
     /// Lock the queue. A poisoned lock stays usable, since a panic leaves the queue valid.
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+thread_local! {
+    /// The tasks that [`spawn_host_task`] spawns on, set by [`HostTasks::enter`].
+    static CURRENT_TASKS: RefCell<Option<HostTasks>> = const { RefCell::new(None) };
+}
+
+/// The scope of a [`HostTasks::enter`]. It holds the tasks that were current before it.
+pub(crate) struct TasksScope(Option<HostTasks>);
+
+impl Drop for TasksScope {
+    /// Make the earlier tasks current again, so scopes nest.
+    fn drop(&mut self) {
+        CURRENT_TASKS.replace(self.0.take());
+    }
+}
+
+/// Spawn `task` on the tasks of the sandbox whose host function runs on this thread.
+///
+/// The glue of `host_bindgen!` async host functions spawns their tasks with it. It fails
+/// outside a host function call.
+// TODO: the glue spawns through a thread-local, since the host function registry has no async
+// host functions. Remove this, `CURRENT_TASKS` and `TasksScope` once the dispatcher spawns them.
+#[doc(hidden)]
+pub fn spawn_host_task(task: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+    let Some(tasks) = CURRENT_TASKS.with_borrow(Option::clone) else {
+        return Err(new_error!(
+            "spawn_host_task called outside a host function call"
+        ));
+    };
+
+    tasks.spawn(task);
+
+    Ok(())
 }
 
 thread_local! {
@@ -239,6 +280,24 @@ mod tests {
         tasks.spawn(async {});
 
         assert!(flag.0.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn spawn_host_task_fails_outside_a_host_function_call() {
+        assert!(spawn_host_task(async {}).is_err());
+    }
+
+    #[test]
+    fn a_nested_scope_puts_back_the_outer_tasks() {
+        let outer = HostTasks::default();
+        let inner = HostTasks::default();
+        let _outer_scope = outer.enter();
+        drop(inner.enter());
+
+        spawn_host_task(async {}).unwrap();
+
+        assert_eq!(outer.lock().tasks.len(), 1);
+        assert!(inner.lock().tasks.is_empty());
     }
 
     #[test]
