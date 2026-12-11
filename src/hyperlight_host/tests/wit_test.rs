@@ -24,6 +24,8 @@ mod char_array_bindings {
 
             world test {
                 import roundtrip: func(x: list<char, 2>) -> list<char, 2>;
+                import roundtrip-arr: func(arr: list<char, 2>) -> list<char, 2>;
+                import roundtrip-elem: func(elem: list<char, 2>) -> list<char, 2>;
                 import roundtrip-empty: func(x: list<string, 0>) -> list<string, 0>;
                 import resources;
             }
@@ -69,6 +71,14 @@ impl char_array_bindings::test::char_array::TestImports<Negative> for CharArrayH
 
     fn roundtrip(&mut self, x: [char; 2]) -> [char; 2] {
         x
+    }
+
+    fn roundtrip_arr(&mut self, arr: [char; 2]) -> [char; 2] {
+        arr
+    }
+
+    fn roundtrip_elem(&mut self, elem: [char; 2]) -> [char; 2] {
+        elem
     }
 
     fn roundtrip_empty(&mut self, x: [String; 0]) -> [String; 0] {
@@ -614,6 +624,8 @@ mod wit_test {
                 2u32.to_le_bytes().to_vec(),
             ),
             ("roundtrip", u32::from('a').to_le_bytes().to_vec()),
+            ("roundtrip-arr", u32::from('a').to_le_bytes().to_vec()),
+            ("roundtrip-elem", u32::from('a').to_le_bytes().to_vec()),
         ] {
             for invalid in [0xD800u32, 0xDFFF, 0x110000, u32::MAX] {
                 let mut bytes = prefix.clone();
