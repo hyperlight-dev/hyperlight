@@ -101,7 +101,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
 
                     if ft.async_ {
                         // The call returns the future of the result at once. The future
-                        // resolves while the wrapper's `block_on` runs the guest.
+                        // resolves while the wrapper's `block_on` or `run_until` runs the guest.
                         quote! {
                             async fn #n(__slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
                                 let __hl_future = __slf.get(|__slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
@@ -566,24 +566,49 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             #(#exports)*
         }
         impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::BlockOn> #wrapper_name<I, S> {
+            /// Run `work` on this thread until it completes. `work` gets a handle that
+            /// lends this wrapper while it is polled, so it can call async exports.
             pub fn block_on<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> ::std::result::Result<T, E>
             where
                 F: ::core::future::Future<Output = ::std::result::Result<T, E>>,
                 E: From<::hyperlight_host::error::HyperlightError>
             {
-                let sh = ::hyperlight_common::access::SyncHandle::new();
                 let rt = self.rt.clone();
-                self.sb.with_sync(|sb| ::hyperlight_host::sandbox::BlockOn::block_on(sb, |ch| async move {
-                    let mut fut = ::core::pin::pin!(work(sh.clone()));
-                    ::std::future::poll_fn(|cx|
-                        sh.with(&mut Self {
-                            sb: SyncOrAsync::Async(ch.clone()),
-                            rt: rt.clone(),
-                        }, || fut.as_mut().poll(cx))
-                    ).await
-                }))
+                self.sb.with_sync(|sb| ::hyperlight_host::sandbox::BlockOn::block_on(sb, |ch| Self::__lend(ch, rt, work)))
             }
 
+            /// Like `block_on`, but returns a future for an async executor. It fails on
+            /// the wrapper that a drive lends to its `work`. Use `block_on` there.
+            pub async fn run_until<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> ::std::result::Result<T, E>
+            where
+                F: ::core::future::Future<Output = ::std::result::Result<T, E>>,
+                E: From<::hyperlight_host::error::HyperlightError>
+            {
+                let SyncOrAsync::Sync(sb) = &mut self.sb else {
+                    return ::std::result::Result::Err(E::from(::hyperlight_host::error::HyperlightError::Error(
+                        ::std::string::String::from("run_until cannot nest in another drive, use block_on"),
+                    )));
+                };
+                let rt = self.rt.clone();
+                ::hyperlight_host::sandbox::BlockOn::run_until(sb, |ch| Self::__lend(ch, rt, work)).await
+            }
+
+            /// Poll the future that `work` returns. Each poll lends `work` a wrapper
+            /// around the sandbox that `ch` lends.
+            async fn __lend<F: ::core::future::Future>(
+                ch: ::hyperlight_common::access::SyncHandle<S>,
+                rt: ::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>,
+                work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F,
+            ) -> F::Output {
+                let sh = ::hyperlight_common::access::SyncHandle::new();
+                let mut fut = ::core::pin::pin!(work(sh.clone()));
+                ::std::future::poll_fn(|cx|
+                    sh.with(&mut Self {
+                        sb: SyncOrAsync::Async(ch.clone()),
+                        rt: rt.clone(),
+                    }, || fut.as_mut().poll(cx))
+                ).await
+            }
         }
         // The allow is emitted into the caller's crate so that users of the
         // bindgen macros are not warned about generated code they did not write.

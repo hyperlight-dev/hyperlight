@@ -627,8 +627,8 @@ impl HyperlightVm {
         self.interrupt_handle.state().is_cancelled()
     }
 
-    /// The nesting depth of running [`Sandbox::block_on`](crate::Sandbox::block_on) drives. Zero
-    /// outside any drive.
+    /// The nesting depth of running [`Sandbox::run_until`](crate::Sandbox::run_until) drives.
+    /// Zero outside any drive.
     #[cfg(feature = "streams")]
     pub(crate) fn drive_depth(&self) -> usize {
         self.interrupt_handle.state().drive_depth()

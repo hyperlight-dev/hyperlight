@@ -530,6 +530,89 @@ fn block_on_wakes_for_a_kill_after_a_nested_block_on() {
     });
 }
 
+/// The ticker counts the polls that end while the read waits. Each progress turn ends a poll.
+#[test]
+fn run_until_yields_between_progress_turns() {
+    let window = DEFAULT_WINDOW.get() as usize;
+    let pattern: Vec<u8> = (0..4 * window).map(|i| (i % 251) as u8).collect();
+
+    with_rust_sandbox(|mut sandbox| {
+        let mut reader: StreamReader<u8> =
+            sandbox.call("StreamPattern", pattern.len() as u32).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let ticks = Cell::new(0);
+
+        let read = sandbox.run_until(async {
+            let mut received = Vec::new();
+
+            while let Some(chunk) = reader.read_chunk().await? {
+                received.extend_from_slice(&chunk);
+            }
+
+            Ok::<_, DriveError>(received)
+        });
+
+        let ticker = poll_fn(|_| {
+            ticks.set(ticks.get() + 1);
+            Poll::<()>::Pending
+        });
+
+        let received = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                received = read => received.unwrap(),
+                () = ticker => unreachable!(),
+            }
+        });
+
+        assert_eq!(received, pattern);
+        assert!(ticks.get() > 0);
+    });
+}
+
+/// A kill on another thread wakes the drive's task, and ends the drive without poisoning.
+#[test]
+fn run_until_wakes_for_a_kill_on_another_thread() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+        let (polled_tx, polled_rx) = mpsc::channel();
+
+        let killer = thread::spawn(move || {
+            polled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(10));
+
+            // The guest is not running, so the kill interrupts no vCPU.
+            assert!(!handle.kill());
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let work = async {
+            polled_tx.send(()).unwrap();
+            pending::<Result<(), HyperlightError>>().await
+        };
+
+        let result = runtime.block_on(async {
+            // The timer goes first, so its wake fails the test before the drive sees the kill.
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("kill did not wake the drive"),
+                result = sandbox.run_until(work) => result,
+            }
+        });
+
+        killer.join().unwrap();
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+    });
+}
+
 /// Entries 1 and 2 of the `hello` example. Capture fails until entry 2.
 #[test]
 fn guest_function_returns_a_written_stream() {
@@ -1804,6 +1887,20 @@ fn exports_wrapper_runs_async_calls_on_another_thread() {
     .unwrap();
 
     assert_eq!(ret, 5);
+}
+
+/// A multi-threaded runtime spawns only `Send` futures.
+#[test]
+fn exports_wrapper_run_until_runs_in_a_spawned_task() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    let mut sb = wit_sandbox();
+
+    let task = runtime.spawn(async move {
+        sb.run_until(|sh| async { GuestStreams::delay_on_host(sh, 5).await })
+            .await
+    });
+
+    assert_eq!(runtime.block_on(task).unwrap().unwrap(), 5);
 }
 
 /// The host task yields once, so the guest awaits its result over several turns.

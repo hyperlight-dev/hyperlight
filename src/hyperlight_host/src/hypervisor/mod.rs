@@ -42,8 +42,8 @@ use std::time::Duration;
 pub(crate) struct InterruptHandleStateMachine {
     /// The running, cancel, and debug interrupt bits.
     flags: AtomicU8,
-    /// The waker of the innermost [`Sandbox::block_on`](crate::Sandbox::block_on) drive,
-    /// which cancellation wakes.
+    /// The waker of the innermost [`Sandbox::run_until`](crate::Sandbox::run_until) drive's
+    /// last poll, which cancellation wakes.
     #[cfg(feature = "streams")]
     waker: Mutex<Option<Waker>>,
     /// The nesting depth of running drives.
@@ -123,6 +123,19 @@ impl InterruptHandleStateMachine {
         std::mem::replace(&mut *guard, waker)
     }
 
+    /// Store `waker` as the drive's waker, unless the stored one wakes the same task, and
+    /// return the replaced one.
+    #[cfg(feature = "streams")]
+    fn register_waker(&self, waker: &Waker) -> Option<Waker> {
+        let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // The caller drops the replaced waker outside the lock.
+        match &mut *guard {
+            Some(stored) if stored.will_wake(waker) => None,
+            slot => slot.replace(waker.clone()),
+        }
+    }
+
     /// The nesting depth of running drives. Zero outside any drive.
     #[cfg(feature = "streams")]
     pub(crate) fn drive_depth(&self) -> usize {
@@ -168,11 +181,11 @@ impl InterruptHandleStateMachine {
     }
 }
 
-/// The cancellation scope of one [`Sandbox::block_on`](crate::Sandbox::block_on) drive.
+/// The cancellation scope of one [`Sandbox::run_until`](crate::Sandbox::run_until) drive.
 ///
 /// The outermost scope clears cancellation when it starts, so a nested drive keeps a kill of the
-/// drive it runs in. Until a scope drops, cancellation wakes its drive. Dropping it gives the
-/// waker back to the drive it runs in.
+/// drive it runs in. Until a scope drops, cancellation wakes the waker its drive registered last.
+/// Dropping it gives the waker back to the drive it runs in.
 #[cfg(feature = "streams")]
 pub(crate) struct CancelScope {
     /// The interrupt handle of the sandbox this scope runs in.
@@ -183,19 +196,24 @@ pub(crate) struct CancelScope {
 
 #[cfg(feature = "streams")]
 impl CancelScope {
-    /// Clear cancellation unless a drive is running, then register `waker` for cancellation to
-    /// wake.
-    pub(crate) fn start(handle: Arc<dyn InterruptHandle>, waker: &Waker) -> Self {
+    /// Clear cancellation unless a drive is running, and take the waker of the drive this one
+    /// runs in.
+    pub(crate) fn start(handle: Arc<dyn InterruptHandle>) -> Self {
         let state = handle.state();
 
-        // Clear first, so a kill between the two steps stays set for the drive to see.
         if state.drive_depth.fetch_add(1, Ordering::Relaxed) == 0 {
             state.clear_cancel();
         }
 
-        let outer = state.set_waker(Some(waker.clone()));
+        let outer = state.set_waker(None);
 
         Self { handle, outer }
+    }
+
+    /// Register `waker` for cancellation to wake. A drive registers the waker of each poll
+    /// before it checks [`is_requested`](Self::is_requested), so it misses no kill.
+    pub(crate) fn register(&self, waker: &Waker) {
+        let _replaced = self.handle.state().register_waker(waker);
     }
 
     /// Whether cancellation was requested since the outermost drive started.
@@ -247,7 +265,7 @@ pub trait InterruptHandle: Send + Sync + Debug + InterruptHandleInternal {
     /// Interrupt the corresponding sandbox from running.
     ///
     /// - If this is called while the the sandbox currently executing a guest function call, it will interrupt the sandbox and return `true`.
-    /// - If this is called during `Sandbox::block_on` while the guest is not running, it ends the drive and returns `false`.
+    /// - If this is called during `Sandbox::run_until` or `Sandbox::block_on` while the guest is not running, it ends the drive and returns `false`.
     /// - If this is called while the sandbox is not running (for example before or after calling a guest function), it will do nothing and return `false`.
     ///
     /// # Note

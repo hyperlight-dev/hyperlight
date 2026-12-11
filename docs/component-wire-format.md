@@ -119,8 +119,8 @@ runtime reject async functions.
 
 A guest call of an async import calls the host at once, and its future awaits
 the result. The sandbox holds the host tasks and is `Send`, so host async trait
-methods return `Send` futures. `Sandbox::block_on` polls the tasks after its
-own future, and a restore drops them.
+methods return `Send` futures. `Sandbox::run_until` and `Sandbox::block_on` poll
+the tasks after their own future, and a restore drops them.
 
 ## Tests
 
