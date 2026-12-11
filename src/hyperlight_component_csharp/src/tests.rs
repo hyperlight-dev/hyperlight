@@ -84,6 +84,7 @@ fn wire_names_match_rust_host_bindings() {
     assert!(cs_names.contains("test:wit/roundtrip#roundtrip-composite"));
     assert!(cs_names.contains("test:wit/host-resource#[constructor]testresource"));
     assert!(cs_names.contains("test:wit/host-resource#[method]testresource.append-char"));
+    assert!(cs_names.contains("test:wit/host-resource#[resource-drop]testresource"));
     assert!(cs_names.contains("now"));
     assert!(cs_names.contains("run"));
 }

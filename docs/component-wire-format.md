@@ -58,6 +58,15 @@ passing `borrow<R>` adds it until the call returns. The guest returns a handle
 to give the value back or to lend it to a host method. Resources defined by the
 guest are not supported.
 
+When a native Rust guest drops an `own<R>` handle, it passes the handle to
+the host function `[resource-drop]R`. The name follows the same rules as
+other resource functions, e.g. `wasi:http/types@0.2.0#[resource-drop]fields`.
+The hyperlight-wasm guest runtime does not make this call.
+
+Both host bindings reject handles the guest does not own. The Rust host takes
+the value out of its table and drops it. The C# host removes the table's
+reference without calling `Dispose`.
+
 ## Tests
 
 The Rust and C# host bindings are both tested against

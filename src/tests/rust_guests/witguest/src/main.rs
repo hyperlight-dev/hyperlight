@@ -222,8 +222,6 @@ impl test::wit::TestHostResource<Positive, <Host as Testresource<Negative>>::T> 
     }
     fn test_accepts_own(&mut self, r: <Host as Testresource<Negative>>::T) {
         let mut host = Host {};
-        // TODO: add test about the old contents of this being
-        // dropped, when #810 is fixed.
         <Host as Testresource<Negative>>::append_char(&mut host, &r, 'b');
         self.host_resource = Some(r);
     }
@@ -232,6 +230,9 @@ impl test::wit::TestHostResource<Positive, <Host as Testresource<Negative>>::T> 
         let r = self.host_resource.take().unwrap();
         <Host as Testresource<Negative>>::append_char(&mut host, &r, 'c');
         r
+    }
+    fn test_drops_own(&mut self, r: <Host as Testresource<Negative>>::T) {
+        drop(r);
     }
 }
 
