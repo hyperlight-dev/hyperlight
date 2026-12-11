@@ -92,19 +92,20 @@ impl NoopMux {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-    use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
-    use crate::func::ValueTuple;
+    use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
+    use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
+    use crate::func::{Readers, ValueTuple};
     use crate::future::{self, FutureReader};
     use crate::stream::{self, DEFAULT_WINDOW};
     use crate::transport::PendingMessage;
     use crate::virtq::Segments;
 
     /// A guest call to `read` returning `T`.
-    fn call_returning<T: ValueTuple>() -> FunctionCall {
-        FunctionCall::new(
-            "read".into(),
-            Values::new(),
+    fn call_returning<T: ValueTuple>() -> OutgoingCall<'static> {
+        OutgoingCall::new(
+            "read",
+            &[],
+            Readers::new(),
             FunctionCallType::Guest,
             T::TYPES,
         )
@@ -135,12 +136,7 @@ mod tests {
     fn rejects_a_future_argument() {
         let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
         let (reader, _writer) = future::new::<()>();
-        let call = FunctionCall::new(
-            "read".into(),
-            reader.into_value(),
-            FunctionCallType::Guest,
-            &[],
-        );
+        let call = OutgoingCall::moving(smallvec::smallvec![reader.into_stream()]);
 
         let err = PendingMessage::new_call(call, 1, &mut mux).err().unwrap();
         assert_eq!(err.downcast_ref(), Some(&ProtocolError::Disabled));

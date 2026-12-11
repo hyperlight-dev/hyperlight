@@ -172,6 +172,59 @@ pub enum Value {
 /// Function arguments or results in order. Up to two are stored without allocating.
 pub type Values = SmallVec<[Value; 2]>;
 
+/// A borrowed argument value. Encoding reads strings and bytes in place.
+///
+/// `Bytes` arrives as `Value::VecBytes`. `Chunks` arrives as `Value::ByteChunks`.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueRef<'a> {
+    /// i32
+    Int(i32),
+    /// u32
+    UInt(u32),
+    /// i64
+    Long(i64),
+    /// u64
+    ULong(u64),
+    /// f32
+    Float(f32),
+    /// f64
+    Double(f64),
+    /// String
+    String(&'a str),
+    /// bool
+    Bool(bool),
+    /// Contiguous bytes.
+    Bytes(&'a [u8]),
+    /// Bytes held in `Bytes` chunks.
+    Chunks(&'a [Bytes]),
+    /// Bytes held in borrowed slices, as C callers provide them. Arrives as `Value::ByteChunks`.
+    #[doc(hidden)]
+    ByteSlices(&'a [&'a [u8]]),
+    /// The slot of the call's next moved reader.
+    StreamReader,
+}
+
+/// Borrow `value`. A reader becomes a `StreamReader` slot.
+impl<'a> From<&'a Value> for ValueRef<'a> {
+    fn from(value: &'a Value) -> Self {
+        match value {
+            Value::Int(v) => Self::Int(*v),
+            Value::UInt(v) => Self::UInt(*v),
+            Value::Long(v) => Self::Long(*v),
+            Value::ULong(v) => Self::ULong(*v),
+            Value::Float(v) => Self::Float(*v),
+            Value::Double(v) => Self::Double(*v),
+            Value::String(v) => Self::String(v),
+            Value::Bool(v) => Self::Bool(*v),
+            Value::VecBytes(v) => Self::Bytes(v),
+            Value::ByteChunks(v) => Self::Chunks(v),
+            Value::StreamReader(_) => Self::StreamReader,
+        }
+    }
+}
+
 /// The type of a [`Value`]. Variant order is the wire tag.
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]

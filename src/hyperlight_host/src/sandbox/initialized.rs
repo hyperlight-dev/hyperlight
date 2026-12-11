@@ -15,10 +15,13 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "streams")]
 use std::thread::{self, Thread};
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    FunctionCallResult, ValueType, Values,
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
 };
+#[cfg(feature = "fuzzing")]
+use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
+use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
+use hyperlight_common::func::with_value_args;
 use hyperlight_common::stream::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -1141,11 +1144,15 @@ impl Sandbox {
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
         maybe_time_and_emit_guest_call(func_name, || {
-            let ret = self.call_guest_function_by_name_no_reset(
-                func_name,
-                args.into_value(),
-                Output::TYPES,
-            );
+            let ret = with_value_args(args.into_value(), |args, readers| {
+                self.call_guest_function_by_name_no_reset(OutgoingCall::new(
+                    func_name,
+                    args,
+                    readers,
+                    FunctionCallType::Guest,
+                    Output::TYPES,
+                ))
+            });
             // Use the ? operator to allow converting any hyperlight_common::func::Error
             // returned by from_value into a HyperlightError
             let ret = Output::from_value(ret?)?;
@@ -1350,16 +1357,19 @@ impl Sandbox {
         self.snapshot = None;
 
         maybe_time_and_emit_guest_call(func_name, || {
-            self.call_guest_function_by_name_no_reset(func_name, args, return_types)
+            with_value_args(args, |args, readers| {
+                self.call_guest_function_by_name_no_reset(OutgoingCall::new(
+                    func_name,
+                    args,
+                    readers,
+                    FunctionCallType::Guest,
+                    return_types,
+                ))
+            })
         })
     }
 
-    fn call_guest_function_by_name_no_reset(
-        &mut self,
-        function_name: &str,
-        args: Values,
-        return_types: &[ValueType],
-    ) -> Result<Values> {
+    fn call_guest_function_by_name_no_reset(&mut self, call: OutgoingCall<'_>) -> Result<Values> {
         self.check_ready()?;
 
         // ===== KILL() TIMING POINT 1 =====
@@ -1374,14 +1384,7 @@ impl Sandbox {
         }
 
         let result = self.with_guest_execution(|sbox| {
-            let fc = FunctionCall::new(
-                function_name.to_string(),
-                args,
-                FunctionCallType::Guest,
-                return_types,
-            );
-
-            let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
+            let cid = sbox.mem_mgr.write_guest_function_call(call)?;
             sbox.dispatch_turn(DispatchKind::Call)?;
             on_call_halt(&mut sbox.mem_mgr, cid).map_err(Into::into)
         })?;
@@ -1726,12 +1729,11 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::{assert_matches, thread};
 
-    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
     #[cfg(feature = "streams")]
     use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
-    use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-    use hyperlight_common::func::{Bytes, ValueTuple};
+    use hyperlight_common::func::{Bytes, Readers, ValueTuple};
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, DEFAULT_WINDOW, Mux, Side, StatusFlags};
     #[cfg(feature = "streams")]
@@ -3289,9 +3291,10 @@ mod tests {
 
         let error = sandbox
             .with_guest_execution(|sandbox| {
-                let call = FunctionCall::new(
-                    "GetStatic".into(),
-                    Values::new(),
+                let call = OutgoingCall::new(
+                    "GetStatic",
+                    &[],
+                    Readers::new(),
                     FunctionCallType::Guest,
                     i32::TYPES,
                 );

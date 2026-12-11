@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::result;
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, OutgoingCall};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueType, Values, max_result_len,
 };
@@ -180,8 +180,8 @@ impl GuestContext {
 
     /// Call a host function via the G2H virtqueue.
     ///
-    /// `return_types` lists the type of each returned value in order, as
-    /// [`ValueTuple::TYPES`] does. They declare the returned values and size
+    /// The call's return types list the type of each returned value in order,
+    /// as [`ValueTuple::TYPES`] does. They declare the returned values and size
     /// the reply.
     ///
     /// Slot-aligned external values use a separate readable region. The same
@@ -193,27 +193,14 @@ impl GuestContext {
     /// or response validation fails.
     ///
     /// [`ValueTuple::TYPES`]: hyperlight_common::func::ValueTuple::TYPES
-    pub fn call_host_function(
-        &mut self,
-        function_name: &str,
-        parameters: Values,
-        return_types: &[ValueType],
-    ) -> Result<Values> {
-        let fc = FunctionCall::new(
-            function_name.into(),
-            parameters,
-            FunctionCallType::Host,
-            return_types,
-        );
-
+    pub fn call_host(&mut self, call: OutgoingCall<'_>) -> Result<Values> {
+        let reply_cap = ReplyCapacity::for_return_types(call.return_types());
         let cid = self.allocate_cid();
-        let pending = PendingMessage::new_call(fc, cid, &mut self.mux)
+        let pending = PendingMessage::new_call(call, cid, &mut self.mux)
             .with_context(|| "failed to prepare host function call")?;
         let message = pending
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode host function call")?;
-
-        let reply_cap = ReplyCapacity::for_return_types(return_types);
 
         // Submit once more after forcing the host to drain on backpressure.
         let mut res = Self::try_send(&mut self.g2h_producer, &message, reply_cap);

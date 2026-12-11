@@ -9,15 +9,17 @@
 //! `docs/snapshot-versioning.md`.
 
 use alloc::string::ToString;
+#[cfg(feature = "trace_guest")]
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::function_call::{FunctionCall, FunctionCallType};
-use super::function_types::{FunctionCallResult, Value, ValueType, Values, smallvec};
+use super::function_call::{FunctionCallType, OutgoingCall};
+use super::function_types::{FunctionCallResult, Value, ValueRef, ValueType, Values, smallvec};
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
 use super::wire::WireValue;
+use crate::func::Readers;
 use crate::stream::{Side, StreamId, Transfer};
 use crate::transport::{ExternalValues, MsgHeader, MsgKind};
 
@@ -52,13 +54,15 @@ fn message_header() {
 
 #[test]
 fn function_call() {
-    let call = FunctionCall::new(
-        "add".to_string(),
-        smallvec![
-            Value::Int(-1),
-            Value::String("hi".to_string()),
-            Value::VecBytes(vec![1, 2, 3]),
-        ],
+    let args = [
+        ValueRef::Int(-1),
+        ValueRef::String("hi"),
+        ValueRef::Bytes(&[1, 2, 3]),
+    ];
+    let call = OutgoingCall::new(
+        "add",
+        &args,
+        Readers::new(),
         FunctionCallType::Host,
         &[ValueType::Long],
     );

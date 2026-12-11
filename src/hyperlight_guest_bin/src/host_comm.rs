@@ -4,10 +4,12 @@
 use alloc::format;
 use alloc::string::ToString;
 
-use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
+};
 use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::func::ValueTuple;
+use hyperlight_common::func::{ValueTuple, with_value_args};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::transport;
 
@@ -17,7 +19,17 @@ pub fn call_host_function(
     parameters: Values,
     return_types: &[ValueType],
 ) -> Result<Values> {
-    transport::with_ctx(|ctx| ctx.call_host_function(function_name, parameters, return_types))
+    with_value_args(parameters, |args, readers| {
+        let call = OutgoingCall::new(
+            function_name,
+            args,
+            readers,
+            FunctionCallType::Host,
+            return_types,
+        );
+
+        transport::with_ctx(|ctx| ctx.call_host(call))
+    })
 }
 
 /// Call a host function returning `T`, and convert its response outside the transport borrow.
@@ -25,10 +37,7 @@ pub fn call_host<T: ValueTuple>(
     function_name: impl AsRef<str>,
     args: impl ValueTuple,
 ) -> Result<T> {
-    let func = function_name.as_ref();
-    let params = args.into_value();
-
-    let values = transport::with_ctx(|ctx| ctx.call_host_function(func, params, T::TYPES))?;
+    let values = call_host_function(function_name.as_ref(), args.into_value(), T::TYPES)?;
 
     // `?` would report a host reply mismatch with guest argument error codes.
     T::from_value(values).map_err(|err| {

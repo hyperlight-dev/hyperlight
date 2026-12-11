@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, Value, ValueType, smallvec};
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
+};
+use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, ValueRef, ValueType};
+use hyperlight_common::func::Readers;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 use hyperlight_common::transport::PendingMessage;
 use hyperlight_common::vmem::PAGE_SIZE;
@@ -674,15 +677,20 @@ impl ExternalValueSource for BenchExternalSource<'_> {
     }
 }
 
-fn codec_benchmark_call(parameter: Value) -> FunctionCall {
-    FunctionCall::new(
-        "TestFunction".to_string(),
-        smallvec![
-            parameter,
-            Value::String("argument".to_string()),
-            Value::Int(42),
-            Value::Bool(true),
-        ],
+fn codec_benchmark_args(bytes: ValueRef<'_>) -> [ValueRef<'_>; 4] {
+    [
+        bytes,
+        ValueRef::String("argument"),
+        ValueRef::Int(42),
+        ValueRef::Bool(true),
+    ]
+}
+
+fn codec_benchmark_call<'a>(args: &'a [ValueRef<'a>]) -> OutgoingCall<'a> {
+    OutgoingCall::new(
+        "TestFunction",
+        args,
+        Readers::new(),
         FunctionCallType::Guest,
         &[ValueType::Int],
     )
@@ -697,14 +705,14 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
         .map(|_| Bytes::from(vec![1; CHUNK_SIZE]))
         .collect::<Vec<_>>();
 
-    let vec_call = codec_benchmark_call(Value::VecBytes(vec_bytes.clone()));
-    let chunk_call = codec_benchmark_call(Value::ByteChunks(byte_chunks.clone()));
+    let vec_args = codec_benchmark_args(ValueRef::Bytes(&vec_bytes));
+    let chunk_args = codec_benchmark_args(ValueRef::Chunks(&byte_chunks));
     let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
     let mut buffer = Vec::new();
     let mut group = c.benchmark_group("function_call_codec");
 
-    for (name, function_call) in [("vec_bytes", vec_call), ("byte_chunks", chunk_call)] {
-        let pending = PendingMessage::new_call(function_call, 1, &mut mux).unwrap();
+    for (name, args) in [("vec_bytes", &vec_args), ("byte_chunks", &chunk_args)] {
+        let pending = PendingMessage::new_call(codec_benchmark_call(args), 1, &mut mux).unwrap();
 
         group.bench_function(BenchmarkId::new("encode_control", name), |b| {
             b.iter(|| {
@@ -714,16 +722,12 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
         });
     }
 
-    let vec_control = PendingMessage::new_call(
-        codec_benchmark_call(Value::VecBytes(vec_bytes.clone())),
-        1,
-        &mut mux,
-    )
-    .unwrap()
-    .encode(&mut buffer)
-    .unwrap()
-    .control()
-    .to_vec();
+    let vec_control = PendingMessage::new_call(codec_benchmark_call(&vec_args), 1, &mut mux)
+        .unwrap()
+        .encode(&mut buffer)
+        .unwrap()
+        .control()
+        .to_vec();
 
     group.bench_function("decode_vec_bytes_copy", |b| {
         b.iter(|| {
@@ -733,16 +737,12 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
         });
     });
 
-    let chunk_control = PendingMessage::new_call(
-        codec_benchmark_call(Value::ByteChunks(byte_chunks.clone())),
-        1,
-        &mut mux,
-    )
-    .unwrap()
-    .encode(&mut buffer)
-    .unwrap()
-    .control()
-    .to_vec();
+    let chunk_control = PendingMessage::new_call(codec_benchmark_call(&chunk_args), 1, &mut mux)
+        .unwrap()
+        .encode(&mut buffer)
+        .unwrap()
+        .control()
+        .to_vec();
 
     group.bench_function("decode_byte_chunks_owner_backed", |b| {
         b.iter(|| {

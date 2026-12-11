@@ -13,7 +13,7 @@ pub use bytes::Buf;
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};
 
-use crate::flatbuffer_wrappers::function_call::FunctionCall;
+use crate::flatbuffer_wrappers::function_call::OutgoingCall;
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
 use crate::stream::{BatchEncoder, Mux, Record, StatusFlags, Transfer};
@@ -347,22 +347,22 @@ impl<'a> ExternalValueSink<'a> for ExternalValues<'a> {
     }
 }
 
-/// Owned values and prepared stream changes held until publication settles.
+/// Message contents and prepared stream changes held until publication settles.
 ///
 /// Publish [`Self::encode`], retrying on backpressure, then pass the publication result to
 /// [`Self::settle`]. Dropping an unpublished message closes transferred readers and leaves stream
 /// records pending. The Mux stays exclusively borrowed until settlement.
 #[must_use = "settle it with the publication result"]
 pub struct PendingMessage<'a> {
-    body: PendingBody,
+    body: PendingBody<'a>,
     streams: &'a mut Mux,
 }
 
 /// Message contents and the stream changes their publication commits.
-enum PendingBody {
+enum PendingBody<'a> {
     Call {
         cid: u32,
-        call: FunctionCall,
+        call: OutgoingCall<'a>,
         xfers: SmallVec<[Transfer; 4]>,
     },
     Result {
@@ -377,9 +377,12 @@ enum PendingBody {
 }
 
 impl<'a> PendingMessage<'a> {
-    /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        FunctionCall::check_return_types(&call.return_types)?;
+    /// Hold `call` and prepare its reader transfers for publication as `cid`.
+    ///
+    /// A call whose reader slots do not match its readers fails before `streams` changes. A
+    /// failure closes the call's readers.
+    pub fn new_call(call: OutgoingCall<'a>, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        call.check()?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
         let body = PendingBody::Call { call, cid, xfers };
@@ -436,7 +439,7 @@ impl<'a> PendingMessage<'a> {
         Some(Self { streams, body })
     }
 
-    /// Encode a complete wire view, borrowing external bytes from this owner.
+    /// Encode a complete wire view, borrowing external bytes from the message contents.
     ///
     /// Reuse the view for retries. Drop it before settling the publication.
     pub fn encode<'m>(&'m self, buffer: &'m mut Vec<u8>) -> Result<EncodedMessage<'m>> {
@@ -480,7 +483,8 @@ impl<'a> PendingMessage<'a> {
                 match self.body {
                     PendingBody::Call { call, xfers, .. } => {
                         let readers = call.into_readers();
-                        self.streams.commit_transfers(readers.zip(xfers));
+                        self.streams
+                            .commit_transfers(readers.into_iter().zip(xfers));
                     }
                     PendingBody::Result { result, xfers, .. } => {
                         let readers = result.into_readers();
@@ -779,5 +783,360 @@ mod tests {
         }
 
         source.finish().unwrap();
+    }
+
+    #[cfg(not(loom))]
+    mod calls {
+        use alloc::sync::Arc;
+
+        use super::*;
+        use crate::flatbuffer_wrappers::function_call::{
+            FunctionCall, FunctionCallType, OutgoingCall,
+        };
+        use crate::flatbuffer_wrappers::function_types::{Value, ValueRef, smallvec};
+        use crate::func::{Readers, with_value_args};
+        use crate::stream::{self, DEFAULT_WINDOW, Mux, Side};
+
+        #[test]
+        fn external_chunks_point_at_caller_storage() {
+            let bytes = [1, 2, 3];
+            let chunks = [Bytes::from_static(b"de"), Bytes::from_static(b"f")];
+            let slices: [&[u8]; 2] = [b"g", b"hi"];
+            let args = [
+                ValueRef::Bytes(&bytes),
+                ValueRef::Chunks(&chunks),
+                ValueRef::ByteSlices(&slices),
+            ];
+            let call = OutgoingCall::new("f", &args, Readers::new(), FunctionCallType::Guest, &[]);
+            let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+            let mut buffer = Vec::new();
+            let pending = PendingMessage::new_call(call, 1, &mut mux).unwrap();
+            let message = pending.encode(&mut buffer).unwrap();
+            let ptrs: Vec<_> = message.external_chunks().map(<[u8]>::as_ptr).collect();
+
+            assert_eq!(
+                ptrs,
+                [
+                    bytes.as_ptr(),
+                    chunks[0].as_ptr(),
+                    chunks[1].as_ptr(),
+                    slices[0].as_ptr(),
+                    slices[1].as_ptr(),
+                ]
+            );
+
+            let mut externals =
+                Segments::new(message.external_chunks().map(Bytes::copy_from_slice));
+            let mut peer = Mux::new(Side::Guest, DEFAULT_WINDOW);
+            let call = FunctionCall::decode(message.control(), &mut externals, &mut peer).unwrap();
+
+            assert_eq!(
+                call.parameters[..],
+                [
+                    Value::VecBytes(bytes.to_vec()),
+                    Value::ByteChunks(chunks.to_vec()),
+                    Value::ByteChunks(vec![Bytes::from_static(b"g"), Bytes::from_static(b"hi")]),
+                ]
+            );
+        }
+
+        #[test]
+        fn value_args_keep_reader_order() {
+            let (a, _a) = stream::new();
+            let (b, _b) = stream::new();
+            let pipes = [Arc::clone(a.pipe()), Arc::clone(b.pipe())];
+            let values = smallvec![
+                Value::StreamReader(a),
+                Value::String("s".into()),
+                Value::StreamReader(b),
+                Value::Int(1),
+            ];
+
+            with_value_args(values, |args, readers| {
+                assert_eq!(
+                    args,
+                    [
+                        ValueRef::StreamReader,
+                        ValueRef::String("s"),
+                        ValueRef::StreamReader,
+                        ValueRef::Int(1),
+                    ]
+                );
+                assert_eq!(readers.len(), 2);
+                assert!(Arc::ptr_eq(readers[0].pipe(), &pipes[0]));
+                assert!(Arc::ptr_eq(readers[1].pipe(), &pipes[1]));
+            });
+        }
+
+        #[cfg(feature = "streams")]
+        mod readers {
+            use core::assert_matches;
+            use core::pin::pin;
+            use core::task::{Context, Poll, Waker};
+
+            use super::*;
+            use crate::flatbuffer_wrappers::function_types::Values;
+            use crate::func::SupportedType;
+            use crate::future::{self, FutureReader};
+            use crate::stream::{MAX_TRANSFERS, StreamError, StreamReader, StreamWriter};
+
+            fn pair() -> (Mux, Mux) {
+                (
+                    Mux::new(Side::Host, DEFAULT_WINDOW),
+                    Mux::new(Side::Guest, DEFAULT_WINDOW),
+                )
+            }
+
+            fn cx() -> Context<'static> {
+                Context::from_waker(Waker::noop())
+            }
+
+            /// A local stream holding `data`, and its writer.
+            fn holding(data: &[u8]) -> (StreamReader<u8>, StreamWriter<u8>) {
+                let (reader, mut writer) = stream::new();
+                let written = pin!(writer.write(data)).poll(&mut cx());
+                assert_matches!(written, Poll::Ready(Ok(n)) if n == data.len());
+                (reader, writer)
+            }
+
+            /// Poll one write to `writer`.
+            fn write(writer: &mut StreamWriter<u8>) -> Poll<Result<usize, StreamError>> {
+                pin!(writer.write(b"x")).poll(&mut cx())
+            }
+
+            /// Read up to `len` buffered bytes from `reader`.
+            fn read(reader: &StreamReader<u8>, len: usize) -> Vec<u8> {
+                let mut buf = vec![0; len];
+                let Poll::Ready(Ok(n)) = reader.pipe().poll_read(&mut cx(), &mut buf) else {
+                    panic!("expected buffered bytes");
+                };
+                buf.truncate(n);
+                buf
+            }
+
+            /// Publish `out` and return its control data and external values.
+            fn publish(out: PendingMessage<'_>) -> (Vec<u8>, Segments) {
+                let mut buffer = Vec::new();
+                let message = out.encode(&mut buffer).unwrap();
+                let control = message.control().to_vec();
+                let externals = message.external_chunks().map(Bytes::copy_from_slice);
+                let externals = Segments::new(externals);
+
+                drop(message);
+                out.settle(Ok(())).unwrap();
+                (control, externals)
+            }
+
+            /// Publish a call moving `readers` out of `from` and decode it on `to`.
+            fn send(from: &mut Mux, to: &mut Mux, readers: Readers) -> Values {
+                let pending = PendingMessage::new_call(OutgoingCall::moving(readers), 1, from);
+                let (control, mut externals) = publish(pending.unwrap());
+                FunctionCall::decode(&control, &mut externals, to)
+                    .unwrap()
+                    .parameters
+            }
+
+            /// Deliver the pending stream records of `from` to `to`.
+            fn flush(from: &mut Mux, to: &mut Mux) {
+                let out = PendingMessage::next_stream(from, 4096).unwrap();
+                let (control, mut payloads) = publish(out);
+                to.recv_records(&control, &mut payloads).unwrap();
+            }
+
+            /// Take the reader from `value`.
+            fn reader(value: Value) -> StreamReader<u8> {
+                StreamReader::from_value(value).unwrap()
+            }
+
+            /// Whether `mux` still accepts a call moving a reader.
+            fn usable(mux: &mut Mux) -> bool {
+                let call = OutgoingCall::moving(smallvec![stream::new().0]);
+                PendingMessage::new_call(call, 2, mux).is_ok()
+            }
+
+            #[test]
+            fn slots_take_readers_in_order() {
+                let (mut host, mut guest) = pair();
+                let (a, _a) = holding(b"a");
+                let (b, _b) = holding(b"b");
+                let chunks = [Bytes::from_static(b"cd")];
+                let args = [
+                    ValueRef::String("s"),
+                    ValueRef::StreamReader,
+                    ValueRef::Bytes(b"xy"),
+                    ValueRef::StreamReader,
+                    ValueRef::Chunks(&chunks),
+                    ValueRef::Int(3),
+                ];
+                let call =
+                    OutgoingCall::new("f", &args, smallvec![a, b], FunctionCallType::Guest, &[]);
+                let (control, mut externals) =
+                    publish(PendingMessage::new_call(call, 1, &mut host).unwrap());
+                let mut params = FunctionCall::decode(&control, &mut externals, &mut guest)
+                    .unwrap()
+                    .parameters
+                    .into_iter();
+
+                flush(&mut host, &mut guest);
+
+                assert_eq!(params.next(), Some(Value::String("s".into())));
+                assert_eq!(read(&reader(params.next().unwrap()), 8), b"a");
+                assert_eq!(params.next(), Some(Value::VecBytes(b"xy".to_vec())));
+                assert_eq!(read(&reader(params.next().unwrap()), 8), b"b");
+                assert_eq!(params.next(), Some(Value::ByteChunks(chunks.to_vec())));
+                assert_eq!(params.next(), Some(Value::Int(3)));
+                assert!(params.next().is_none());
+            }
+
+            #[test]
+            fn rejected_calls_close_their_readers_and_keep_the_session() {
+                let (mut host, _) = pair();
+
+                // More slots than readers, and more readers than slots.
+                for slots in [2, 0] {
+                    let (a, mut a_writer) = stream::new();
+                    let args = [ValueRef::StreamReader; 2];
+                    let call = OutgoingCall::new(
+                        "f",
+                        &args[..slots],
+                        smallvec![a],
+                        FunctionCallType::Guest,
+                        &[],
+                    );
+
+                    let err = PendingMessage::new_call(call, 1, &mut host).err().unwrap();
+                    assert_eq!(
+                        err.to_string(),
+                        alloc::format!("Reader count mismatch: slots {slots}, readers 1")
+                    );
+                    assert_matches!(
+                        write(&mut a_writer),
+                        Poll::Ready(Err(StreamError::ReaderClosed))
+                    );
+                }
+
+                let (readers, mut writers): (Readers, Vec<_>) =
+                    (0..=MAX_TRANSFERS).map(|_| stream::new()).unzip();
+
+                assert!(
+                    PendingMessage::new_call(OutgoingCall::moving(readers), 1, &mut host).is_err()
+                );
+                for writer in &mut writers {
+                    assert_matches!(write(writer), Poll::Ready(Err(StreamError::ReaderClosed)));
+                }
+
+                assert!(usable(&mut host));
+            }
+
+            #[test]
+            fn encode_failure_closes_readers_and_keeps_the_session() {
+                static MIB: [u8; 1 << 20] = [0; 1 << 20];
+
+                let (mut host, _) = pair();
+                let (a, mut a_writer) = stream::new();
+                // More than 4 GiB of external bytes, borrowed from one buffer.
+                let slices = vec![&MIB[..]; 4097];
+                let args = [ValueRef::StreamReader, ValueRef::ByteSlices(&slices)];
+                let call =
+                    OutgoingCall::new("f", &args, smallvec![a], FunctionCallType::Guest, &[]);
+                let pending = PendingMessage::new_call(call, 1, &mut host).unwrap();
+                let mut buffer = Vec::new();
+
+                assert!(pending.encode(&mut buffer).is_err());
+                drop(pending);
+
+                assert_matches!(
+                    write(&mut a_writer),
+                    Poll::Ready(Err(StreamError::ReaderClosed))
+                );
+                assert!(usable(&mut host));
+            }
+
+            #[test]
+            fn retried_encoding_commits_each_reader_once() {
+                let (mut host, mut guest) = pair();
+                let (a, mut a_writer) = stream::new();
+                let (b, mut b_writer) = stream::new();
+                let call = OutgoingCall::moving(smallvec![a, b]);
+                let pending = PendingMessage::new_call(call, 1, &mut host).unwrap();
+                let mut buffer = Vec::new();
+
+                let first = pending.encode(&mut buffer).unwrap().control().to_vec();
+                let (control, mut externals) = publish(pending);
+                assert_eq!(control, first);
+
+                let mut params = FunctionCall::decode(&control, &mut externals, &mut guest)
+                    .unwrap()
+                    .parameters
+                    .into_iter()
+                    .map(reader);
+
+                assert_matches!(write(&mut a_writer), Poll::Ready(Ok(1)));
+                assert_matches!(write(&mut b_writer), Poll::Ready(Ok(1)));
+                flush(&mut host, &mut guest);
+
+                assert_eq!(read(&params.next().unwrap(), 8), b"x");
+                assert_eq!(read(&params.next().unwrap(), 8), b"x");
+            }
+
+            #[test]
+            fn failed_publication_closes_readers() {
+                use crate::virtq::VirtqError;
+
+                for (error, keeps_session) in [
+                    (VirtqError::Backpressure, true),
+                    (VirtqError::MemoryWriteError, false),
+                ] {
+                    let (mut host, _) = pair();
+                    let (a, mut a_writer) = stream::new();
+                    let call = OutgoingCall::moving(smallvec![a]);
+                    let pending = PendingMessage::new_call(call, 1, &mut host).unwrap();
+
+                    assert!(pending.settle(Err::<(), _>(error)).is_err());
+                    assert_matches!(
+                        write(&mut a_writer),
+                        Poll::Ready(Err(StreamError::ReaderClosed))
+                    );
+                    assert_eq!(usable(&mut host), keeps_session);
+                }
+            }
+
+            #[test]
+            fn returning_reader_keeps_its_consumed_position() {
+                let (mut host, mut guest) = pair();
+                let (a, _a) = holding(b"abcdef");
+
+                let a = reader(send(&mut host, &mut guest, smallvec![a]).remove(0));
+                flush(&mut host, &mut guest);
+                assert_eq!(read(&a, 2), b"ab");
+
+                let call = OutgoingCall::moving(smallvec![a]);
+                let (control, mut externals) =
+                    publish(PendingMessage::new_call(call, 1, &mut guest).unwrap());
+
+                // Guest call to `f`, no return types, StreamReader of host sid 1 at position 2.
+                assert_eq!(control, [1, b'f', 0, 0, 1, 9, 2, 2]);
+
+                let mut params = FunctionCall::decode(&control, &mut externals, &mut host)
+                    .unwrap()
+                    .parameters;
+                assert_eq!(read(&reader(params.remove(0)), 8), b"cdef");
+            }
+
+            #[test]
+            fn future_in_a_slot_resolves_on_the_peer() {
+                let (mut host, mut guest) = pair();
+                let (future, writer) = future::new::<String>();
+
+                let mut params = send(&mut host, &mut guest, smallvec![future.into_stream()]);
+                let future = FutureReader::<String>::from_value(params.remove(0)).unwrap();
+
+                writer.write("done".into()).unwrap();
+                flush(&mut host, &mut guest);
+
+                let read = pin!(future.into_future()).poll(&mut cx());
+                assert_matches!(read, Poll::Ready(Ok(value)) if value == "done");
+            }
+        }
     }
 }

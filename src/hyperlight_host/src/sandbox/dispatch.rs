@@ -274,9 +274,10 @@ fn recv_result(
 
 #[cfg(test)]
 mod tests {
-    use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+    use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
     use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
     use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
+    use hyperlight_common::func::{Readers, ValueRef};
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::StatusFlags;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
@@ -333,12 +334,8 @@ mod tests {
     /// Pass the correlation ID to the callback so it can record call order.
     fn request(cid: u32) -> Vec<u8> {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            cid.into_value(),
-            FunctionCallType::Host,
-            &[],
-        );
+        let args = [ValueRef::UInt(cid)];
+        let call = OutgoingCall::new("record", &args, Readers::new(), FunctionCallType::Host, &[]);
         encode(PendingMessage::new_call(call, cid, &mut guest).unwrap())
     }
 
