@@ -59,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 * Component bindings return an error when a guest passes an invalid `char` to a host function.
 * Dropping an owned host resource handle in a native Rust guest now removes the value from the host table. The `[resource-drop]R` call requires Rust or C# host bindings from the same Hyperlight version. See https://github.com/hyperlight-dev/hyperlight/issues/810.
+* A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 
 ## [v0.20.0] - 2026-12-09
 
