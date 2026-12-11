@@ -1129,13 +1129,12 @@ dependencies = [
 
 [[package]]
 name = "framehop"
-version = "0.16.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f54fe4785e899d4d6f43793b151c63c5647240fc630b005509d2614a939f693"
+checksum = "445d6d7a733d496d1d693b699d6b77a024366553900f6864e85c2f945c59b1bc"
 dependencies = [
  "arrayvec",
  "cfg-if",
- "fallible-iterator",
  "gimli 0.33.0",
  "macho-unwind-info",
  "pe-unwind-info",
@@ -1768,7 +1767,6 @@ dependencies = [
  "crossbeam-queue",
  "elfcore",
  "env_logger",
- "fallible-iterator",
  "framehop",
  "gdbstub",
  "gdbstub_arch",
