@@ -133,8 +133,8 @@ scratch memory. Snapshot restores use the saved transport layout.
 Pool size sets the transport budget. Buffer size determines how many buffers
 share that budget.
 
-The guest cannot know the size of a reply holding a `String`, `VecBytes`, or
-`ByteChunks` in advance. It reserves as many reply buffers as the pool and
+The guest cannot know the size of a reply holding a `String` or bytes in
+advance. It reserves as many reply buffers as the pool and
 queue allow. Even a small reply can therefore require many buffers to be
 managed. Other replies reserve only their maximum size.
 
@@ -246,21 +246,23 @@ control data out of guest writable scratch.
 ### Choosing a value type
 
 * `String`: UTF-8 text, encoded inside the control data.
-* `VecBytes`: small binary values, or a receiver that needs a contiguous `Vec<u8>`.
-* `ByteChunks`: large binary data or data already held in chunks.
+* `ByteChunks` (`Vec<Bytes>`): binary data, sent outside the control data.
+  Senders pass `&[u8]`, `&[Bytes]`, or borrowed C spans. Receivers get the
+  chunks in place and call `concat()` when they need one contiguous buffer.
 
-For small `String` or `VecBytes` values, aim to fit the complete guest-sent G2H
+For small `String` or byte values, aim to fit the complete guest-sent G2H
 message in 256 bytes. The payload budget is `256 - 16 - envelope_overhead`.
 The 16-byte header is fixed. Control data overhead varies with the call. This is a sizing guideline, not a
 limit on the value types.
 
 ### External byte values
 
-`VecBytes` and `ByteChunks` payloads stay outside the control data. It contains
-the total logical value length and whether the value is chunked.
-`PendingMessage` owns the original call or result until publication settles.
-Its `encode` method returns a complete `EncodedMessage` that borrows those bytes
-for publication and retries. `ExternalValues` collects the borrowed slices
+Byte payloads stay outside the control data. It contains the total logical
+value length. Every borrowed byte form encodes the same way. `PendingMessage`
+holds the call or result until publication settles. A call borrows its name,
+argument slots and return types from the caller, and owns the readers it moves.
+Its `encode` method returns a complete `EncodedMessage` that borrows the caller's
+bytes for publication and retries. `ExternalValues` collects the borrowed slices
 through `ExternalValueSink`.
 
 The transports own publication and reusable control buffers. `Mux` prepares
@@ -280,24 +282,26 @@ then see `Aborted` unless the guest already sent END.
 `ExternalValueSource` is implemented by `RecvChain` for host decoding and by
 `Segments` for guest decoding.
 
-Payload copying for `ByteChunks` follows the receiver's ownership model:
+Payload copying for bytes follows the receiver's ownership model:
 
 ```text
- H2G request / G2H reply: host  --copy--> pool slots --borrow--> guest ByteChunks
- G2H request / result:   guest --copy--> pool slots --copy----> host ByteChunks
+ H2G request / G2H reply: host  --copy--> pool slots --borrow--> guest Vec<Bytes>
+ G2H request / result:   guest --copy--> pool slots --copy----> host Vec<Bytes>
 ```
 
 Guest views use `Bytes::from_owner` and keep each slot allocated until its
 final owner drops. Host copies isolate host code from guest writable scratch.
-`VecBytes` copies external data into one contiguous `Vec<u8>`.
+The host copy is one chunk per nonempty value and no chunks for an empty value.
 
-C guest function parameters expose `ByteChunks` as a borrowed
-`hl_ByteChunks` array. Each `hl_ByteChunk` contains a pointer and length. The
+C guest function parameters expose bytes as a borrowed `hl_ByteChunks`
+array. Each `hl_ByteChunk` contains a pointer and length. The
 descriptor array is allocated, but its payload pointers reference the
 underlying `Bytes` directly. The view is valid until the guest function
 returns. `hl_get_host_return_value_as_ByteChunks` returns an owning view that
-must be released with `hl_free_byte_chunks`. Chunk arrays produced by C are
-copied by `hl_result_from_ByteChunks`.
+must be released with `hl_free_byte_chunks`. `hl_byte_chunks_concat` copies a
+view into one `hl_Vec`, released with `hl_free_vec`. Chunk arrays produced by C
+are copied by `hl_result_from_ByteChunks`. `hl_call_host_function` sends C
+strings and spans in place.
 
 The wire format does not preserve the sender's `Vec<Bytes>` boundaries. It
 records one total length, not each source chunk length. The receiver sees the
@@ -310,7 +314,7 @@ example uses 1 KiB of metadata.
 ```text
 Sender chunks:      [AB] [CDEFG] [HIJ]    2 + 5 + 3 KiB
 H2G slots (4 KiB):  [metadata: 1 KiB | ABC] [DEFG] [HIJ | unused: 1 KiB]
-Guest ByteChunks:                     [ABC] [DEFG] [HIJ]    3 + 4 + 3 KiB
+Guest Vec<Bytes>:                     [ABC] [DEFG] [HIJ]    3 + 4 + 3 KiB
 ```
 
 Guest chunks exclude the metadata and unused space.
@@ -322,7 +326,7 @@ data can consume part of the first slot. The final slot can also be partial.
 #### Example: keeping a payload in one chunk
 
 An application can keep a payload in one piece while using the guest's
-zero-copy receive path through `ByteChunks`. For example, consider one
+zero-copy receive path. For example, consider one
 8 KiB payload with at most 256 bytes of metadata:
 
 * **Host to guest:** allow space for both payload and metadata.
@@ -418,13 +422,14 @@ initialized lengths follow the `BufferMap` safety contract.
 
 Some stages are skipped by one-way messages.
 
-* H2G `ByteChunks` can retain host written receive slots after a guest function
-  returns. The guest posts other slots in their place.
+* H2G byte arguments can keep host written receive slots after a guest
+  function returns. The guest posts other slots in their place.
 * The guest copies each stream DATA record part of up to 128 bytes. A part is
   the record's bytes in one H2G slot. Larger parts keep their slots until the
   last chunk drops, even after the reader returns credit.
-* G2H host responses can become owner-backed guest `Bytes`.
-* `VecBytes` values copy into a contiguous `Vec<u8>`.
+* G2H host responses become owner-backed guest `Bytes`. Guest code that keeps
+  them holds their G2H slots. `concat()` copies them so the slots can be
+  released.
 * Multiple `Bytes` clones or slices backed by one owner keep one slot live.
 * The final owner unmaps its alias and returns the virtual range for reuse.
   Its lease releases the slot in its original pool.

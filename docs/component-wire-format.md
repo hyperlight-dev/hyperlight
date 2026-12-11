@@ -9,9 +9,9 @@ and guest must be built from the same Hyperlight version.
 ## Calls
 
 A component function is a Hyperlight guest or host function. Each WIT
-parameter is a separate `VecBytes` argument holding the encoded value. The
-result is one `VecBytes` value. A function without a result returns an empty
-buffer.
+parameter is a separate byte argument holding the encoded value. The result
+is one byte value, a `Vec<Bytes>`. A function without a result returns no
+bytes.
 
 ## Function names
 

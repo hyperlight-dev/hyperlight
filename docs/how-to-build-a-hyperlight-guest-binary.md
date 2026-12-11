@@ -105,10 +105,13 @@ what the host loads with `GuestBinary::FilePath(...)`.
 #### What the macros generate
 
 * `#[guest_function]` registers the function with the guest runtime so the host
-  can call it by name. Argument and return types must be supported parameter
-  and return types, or `Result<T, HyperlightGuestError>` wrapping one.
+  can call it by name. Parameter and return types must implement
+  `SupportedType`, or the return type is a tuple of them or a
+  `Result<T, HyperlightGuestError>` wrapping one. Bytes are `Vec<Bytes>`.
 * `#[host_function]` turns an `extern`-style signature into a stub that
-  marshals arguments to the host and returns the host's reply.
+  sends its arguments to the host and returns the host's reply. Parameters are
+  borrowed call arguments, such as `&str` for strings and `&[u8]` or `&[Bytes]`
+  for bytes.
 * The runtime provides a default `hyperlight_main` entry point and a default
   dispatch function. You do not need to write either one for a typical guest.
 
@@ -151,21 +154,20 @@ one of two routes:
 | | Host function reply | Guest function argument |
 |---|---|---|
 | Started by | The guest, in `hyperlight_main` | The host, in a guest call |
-| Host code | Register the function before `SandboxBuilder::build` or `UninitializedSandbox::evolve` | Call the guest function with a `Vec<Bytes>` argument |
+| Host code | Register the function before `SandboxBuilder::build` or `UninitializedSandbox::evolve` | Call the guest function with a byte argument, such as `&[u8]` |
 | Available | Before the first guest call | After the call that sends it |
 | Pool size | `SandboxBuilder::g2h_pool_pages` | `SandboxBuilder::h2g_pool_pages` |
 
 Use a host function reply for data the guest needs at startup. Use a guest
 function argument for data the host supplies or replaces later.
 
-Either route can retain or copy the data. The Rust type of the host function's
-return value or the guest function's parameter decides:
+Either route delivers the bytes in their transport buffers without copying.
+The buffers stay valid across calls, snapshots, restores, and forks until the
+last clone drops. To release them, call `concat()` to copy the bytes into one
+`Vec<u8>` and drop the original.
 
-* `Vec<Bytes>` retains the transport buffers without copying. The buffers stay
-  valid across calls, snapshots, restores, and forks until the last clone
-  drops.
-* `Vec<u8>` copies the data into guest memory and releases the transport
-  buffers at once.
+Every host function reply with bytes arrives this way.
+Guest code that keeps reply bytes holds their G2H slots until it drops them.
 
 Retained buffers keep their pool slots. Retained host function replies reduce
 the G2H capacity left for later calls. Size `g2h_pool_pages` for the retained

@@ -47,7 +47,7 @@ CPU features. Each word gets at most ten attempts. Missing hardware or exhausted
 retries call the optional `HostGetEntropy` host function. Hyperlight provides no
 host implementation or registration helper. Consumers can register
 `HostGetEntropy` through `SandboxBuilder::host_function` with the signature
-`FnMut(i32) -> Result<Vec<u8>>`. Implementations must validate the requested count
+`FnMut(i32) -> Result<Vec<Bytes>>`. Implementations must validate the requested count
 is between 0 and 256 and return exactly that many cryptographically secure bytes.
 No guest pointers cross the interface. The guest rejects responses with the
 wrong length. A missing function or failed host call returns `EIO`.

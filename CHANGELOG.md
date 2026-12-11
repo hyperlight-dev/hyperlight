@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 * Add `hl_byte_chunks_concat` and `hl_free_vec`, which copy `hl_ByteChunks` into one `hl_Vec` and free it.
+* Add `Arguments`, the borrowed arguments of a call: `()`, one argument, or a tuple of up to 32. `hyperlight_host::func` and `hyperlight_guest::types` re-export it. Strings are `&str` and bytes are `&[u8]` or `&[Bytes]`. Stream and future readers move in as elements. A tuple without readers is `Copy`, so one tuple serves many calls. `hyperlight_guest::types` also re-exports `Bytes`.
 
 ### Changed
 * **Breaking:** `hyperlight_common::outb::VmAction::Wait` replaces
@@ -63,6 +64,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** C guests no longer have `hl_ValueType_VecBytes`, the `VecBytes` field of `hl_Value`, or `hl_get_host_return_value_as_VecBytes`. Use `hl_ValueType_ByteChunks`, the `ByteChunks` field and `hl_get_host_return_value_as_ByteChunks` instead. Later `hl_ValueType` constants shift.
 * **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
 * **Breaking:** Snapshots use ABI 15 and config v9, because byte values have one wire type. Config v9 no longer accepts the value type `"vec_bytes"`. Rebuild guests and regenerate snapshots.
+* **Breaking:** `Sandbox::call`, `Callable::call` and `call_guest_function_by_name` take `impl Arguments` instead of `impl ValueTuple`. Encoding reads strings and bytes from the caller's storage, so a call no longer allocates its name or argument list. Calls no longer accept owned `String` or `Vec<u8>` arguments. Pass `s.as_str()` or `&bytes[..]` instead. Custom `SupportedType` and `ValueTuple` types are no longer arguments. Pass their underlying values instead. They still work as parameter and return types.
+* **Breaking:** Guest `host_comm::call_host` takes `impl Arguments`. `#[host_function]` declarations take borrowed parameters, such as `&str` instead of `String` and `&[u8]` instead of `Vec<u8>`.
+* **Breaking:** `FunctionCall` is receive only. `FunctionCall::new` and `FunctionCall::encode` are removed. `GuestContext::call_host` replaces `GuestContext::call_host_function` and takes an `OutgoingCall`.
+* `hl_call_host_function` reads C strings and byte spans in place. They must stay valid and unchanged until it returns.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.
