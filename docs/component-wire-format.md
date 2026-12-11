@@ -58,14 +58,23 @@ passing `borrow<R>` adds it until the call returns. The guest returns a handle
 to give the value back or to lend it to a host method. Resources defined by the
 guest are not supported.
 
-When a native Rust guest drops an `own<R>` handle, it passes the handle to
-the host function `[resource-drop]R`. The name follows the same rules as
-other resource functions, e.g. `wasi:http/types@0.2.0#[resource-drop]fields`.
-The hyperlight-wasm guest runtime does not make this call.
+In a native Rust guest, `drop(handle)` and normal scope exit both run the
+generated destructor for an `own<R>` handle. It calls `[resource-drop]R` to
+tell the host which entry to release. Ending a borrow or transferring the
+handle back to the host does not send a drop call.
+
+The host bindings register one drop function per resource type. For example,
+dropping `fields` handle `42` calls `wasi:http/types@0.2.0#[resource-drop]fields`
+with `42` as a little-endian `u32`. The function name selects the `fields`
+table for that interface. The argument selects the entry.
 
 Both host bindings reject handles the guest does not own. The Rust host takes
 the value out of its table and drops it. The C# host removes the table's
 reference without calling `Dispose`.
+
+A Wasm component drops its handle through Wasmtime. The hyperlight-wasm guest
+runtime does not forward that drop to the host, so the value stays in the
+host table.
 
 ## Tests
 
