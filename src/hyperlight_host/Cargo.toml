@@ -45,7 +45,7 @@ crossbeam-channel = "0.5.15"
 thiserror = "2.0.18"
 jiff = { version = "1.0", optional = true }
 anyhow = "1.0"
-metrics = "0.24.6"
+metrics = "0.25.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 elfcore = { version = "2.0", optional = true }
@@ -104,8 +104,8 @@ opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 tokio = { version = "1.52.3", features = ["full"] }
 criterion = "0.8.2"
 tracing-chrome = "0.7.2"
-metrics-util = "0.20.4"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics-util = "0.21.0"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 serde_json = "1.0"
 hyperlight-component-macro = { workspace = true }
 libtest-mimic = "0.8.2"

@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* **Breaking:** Hyperlight metrics require a recorder compatible with `metrics` 0.25,
+  such as `metrics-exporter-prometheus` 0.19. Applications using only a `metrics`
+  0.24 recorder silently lose Hyperlight metrics.
 * **Breaking:** `SandboxBuilder` queue methods and constants use
   `host_to_guest` and `guest_to_host` direction names.
 * `SandboxBuilder` exposes sandbox configuration defaults.
