@@ -2078,3 +2078,23 @@ mod stream_params_named_like_generated_locals {
         world: "w",
     });
 }
+
+mod char_future_payloads {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:char-futures;
+
+            interface chars {
+                take-future: func(f: future<char>);
+                make-future: func() -> future<char>;
+                get-char: async func() -> char;
+            }
+
+            world w {
+                import chars;
+                export chars;
+            }
+        "#,
+        world: "w",
+    });
+}

@@ -1052,15 +1052,27 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
 /// its stream carries.
 ///
 /// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
-/// trailing bytes make it invalid. A host payload with an owned resource takes it from the
-/// resource table, which the function locks. The function returns `None` when the table is gone
-/// or held by the reading thread.
+/// trailing bytes make it invalid. Host unmarshaling errors, such as an invalid `char`, make it
+/// invalid too. A host payload with an owned resource takes it from the resource table, which the
+/// function locks. The function returns `None` for an invalid value, or when the table is gone or
+/// held by the reading thread.
 fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
         return quote! { ::hyperlight_common::future::FutureValue::decode };
     };
 
     let unmarshal = emit_hl_unmarshal_value(s, format_ident!("__hl_payload"), vt);
+
+    let unmarshal = if s.is_guest {
+        unmarshal
+    } else {
+        quote! {
+            (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                ::std::result::Result::Ok({ #unmarshal })
+            })()
+            .ok()?
+        }
+    };
 
     let (table, lock) = if !s.is_guest && has_own(vt) {
         (emit_table_weak(s), emit_table_lock())
