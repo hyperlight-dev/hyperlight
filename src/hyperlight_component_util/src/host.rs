@@ -556,6 +556,33 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             pub(crate) sb: SyncOrAsync<S>,
             pub(crate) rt: ::std::sync::Arc<::std::sync::Mutex<#rtsid<T>>>,
         }
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative>, S: ::hyperlight_host::sandbox::Callable> #wrapper_name<I, S> {
+            /// Wrap `sb`, a sandbox whose host functions `register_host_functions`
+            /// registered, with the resource table `rt` that it returned.
+            /// `instantiate` wraps the sandbox it creates this way.
+            pub fn new(sb: S, rt: ::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>) -> Self {
+                Self {
+                    sb: SyncOrAsync::Sync(sb),
+                    rt,
+                }
+            }
+
+            /// Take the wrapper apart into its sandbox and resource table, for
+            /// example to call a method that consumes the sandbox. `new` puts
+            /// them back together.
+            ///
+            /// # Panics
+            ///
+            /// Panics on the wrapper that `block_on` or `run_until` lends to its
+            /// `work`, which does not own its sandbox.
+            pub fn into_parts(self) -> (S, ::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>) {
+                let SyncOrAsync::Sync(sb) = self.sb else {
+                    panic!("into_parts cannot take apart the wrapper that a drive lends to its work");
+                };
+
+                (sb, self.rt)
+            }
+        }
         pub(crate) fn register_host_functions<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::func::Registerable>(sb: &mut S, i: I) -> <::hyperlight_common::component::Positive as ::hyperlight_common::component::Positivity>::CallResult<::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>> {
             let rts = ::std::sync::Arc::new(::std::sync::Mutex::new(#rtsid::new()));
             let #import_id = ::std::sync::Arc::new(::std::sync::Mutex::new(i));
@@ -618,10 +645,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             fn instantiate<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static>(mut self, i: I) -> <::hyperlight_common::component::Positive as ::hyperlight_common::component::Positivity>::CallResult<Self::Exports<I>> {
                 let rts = register_host_functions(&mut self, i)?;
                 let sb = self.evolve()?;
-                Ok(#wrapper_name {
-                    sb: SyncOrAsync::Sync(sb),
-                    rt: rts,
-                })
+                Ok(#wrapper_name::new(sb, rts))
             }
         }
     });

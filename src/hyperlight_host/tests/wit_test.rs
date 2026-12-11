@@ -442,8 +442,9 @@ mod wit_test {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use hyperlight_common::access::SyncHandle;
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-    use hyperlight_host::HyperlightError;
+    use hyperlight_host::{HostFunctions, HyperlightError, SandboxBuilder};
     use proptest::prelude::*;
 
     use crate::bindings::test::wit::{
@@ -451,8 +452,9 @@ mod wit_test {
     };
     #[allow(deprecated)]
     use crate::{
-        GuestBinary, UninitializedSandbox, c_simple_guest_as_pathbuf, sb, sb_from_guest,
-        simple_guest_as_pathbuf,
+        GuestBinary, Host, Sandbox, SyncOrAsync, TestSandbox, UninitializedSandbox,
+        c_simple_guest_as_pathbuf, register_host_functions, sb, sb_from_guest,
+        simple_guest_as_pathbuf, wit_guest_as_pathbuf,
     };
 
     #[test]
@@ -990,6 +992,46 @@ mod wit_test {
         }
         assert!(crate::HAS_BEEN_DROPPED.load(Relaxed));
         drop(guard);
+    }
+
+    #[test]
+    fn wrapper_new_and_into_parts_keep_the_resource_table() {
+        let guard = crate::SERIALIZE_TEST_RESOURCE_TESTS.lock();
+        crate::HAS_BEEN_DROPPED.store(false, Relaxed);
+
+        {
+            let mut funcs = HostFunctions::default();
+            let rt = register_host_functions(&mut funcs, Host {}).unwrap();
+            let sandbox = SandboxBuilder::from_file(wit_guest_as_pathbuf())
+                .host_functions(funcs)
+                .build()
+                .unwrap();
+            let mut sb = TestSandbox::new(sandbox, rt);
+            let inst = sb.test_host_resource();
+            let r = inst.test_makes().unwrap();
+            inst.test_accepts_borrow(&r).unwrap();
+
+            let (sandbox, rt) = sb.into_parts();
+            let mut sb = TestSandbox::new(sandbox, rt);
+            let inst = sb.test_host_resource();
+            inst.test_accepts_own(r).unwrap();
+            inst.test_returns().unwrap();
+        }
+
+        assert!(crate::HAS_BEEN_DROPPED.load(Relaxed));
+        drop(guard);
+    }
+
+    #[test]
+    #[should_panic(expected = "into_parts cannot take apart the wrapper that a drive lends")]
+    fn into_parts_panics_on_a_lent_wrapper() {
+        let rt = register_host_functions(&mut HostFunctions::default(), Host {}).unwrap();
+        let lent: TestSandbox<Host, Sandbox> = TestSandbox {
+            sb: SyncOrAsync::Async(SyncHandle::new()),
+            rt,
+        };
+
+        lent.into_parts();
     }
 }
 
