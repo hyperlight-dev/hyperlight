@@ -37,9 +37,6 @@ pub trait ExternalValueSink<'a> {
 /// Implementations must validate `length` against available input and the
 /// resource budget before allocating.
 pub trait ExternalValueSource {
-    /// Take the next external value as contiguous bytes.
-    fn take_bytes(&mut self, length: usize) -> Result<Vec<u8>>;
-
     /// Take the next external value as owned byte chunks.
     fn take_chunks(&mut self, length: usize) -> Result<Vec<Bytes>>;
 
@@ -147,7 +144,7 @@ mod tests {
         #[rustfmt::skip]
         let expected = [
             1, b'f', 0, // name, guest
-            1, 10,      // return types: 1, StreamReader
+            1, 9,       // return types: 1, StreamReader
             3,          // parameter count
             9, 2, 0,    // StreamReader, host sid 1 at position 0
             0, 2,       // Int(1)
@@ -198,7 +195,7 @@ mod tests {
 
         let values = smallvec![
             readers.next().unwrap(),
-            Value::VecBytes(vec![7, 8]),
+            Value::ByteChunks(vec![Bytes::from_static(&[7, 8])]),
             Value::Int(1),
             readers.next().unwrap(),
             Value::ByteChunks(chunks()),
@@ -211,10 +208,10 @@ mod tests {
         let expected = [
             0, 5,    // Ok, 5 values
             9, 2, 0, // StreamReader, host sid 1 at position 0
-            8, 2, 0, // ExternalBytes { length: 2, chunked: false }
+            8, 2,    // ExternalBytes { length: 2 }
             0, 2,    // Int(1)
             9, 4, 0, // StreamReader, host sid 2 at position 0
-            8, 3, 1, // ExternalBytes { length: 3, chunked: true }
+            8, 3,    // ExternalBytes { length: 3 }
         ];
         assert_eq!(control, expected);
         assert_eq!(externals.len(), 5);
@@ -225,7 +222,10 @@ mod tests {
         assert_eq!(values.len(), 5);
 
         assert_matches!(&values[0], Value::StreamReader(a) if Arc::ptr_eq(a.pipe(), &a_pipe));
-        assert_eq!(values[1], Value::VecBytes(vec![7, 8]));
+        assert_eq!(
+            values[1],
+            Value::ByteChunks(vec![Bytes::from_static(&[7, 8])])
+        );
         assert_eq!(values[2], Value::Int(1));
         assert_matches!(&values[3], Value::StreamReader(b) if Arc::ptr_eq(b.pipe(), &b_pipe));
         assert_eq!(values[4], Value::ByteChunks(chunks()));
@@ -253,7 +253,10 @@ mod tests {
             .unwrap()
             .parameters;
 
-        assert_eq!(params[0], Value::VecBytes(vec![1, 2]));
+        assert_eq!(
+            params[0],
+            Value::ByteChunks(vec![Bytes::from_static(&[1, 2])])
+        );
         assert_matches!(params[1], Value::StreamReader(_));
         assert_eq!(params[2], Value::ByteChunks(chunks()));
 
@@ -376,10 +379,7 @@ mod tests {
 
         let params = [
             WireValue::StreamReader(arriving(1)),
-            WireValue::ExternalBytes {
-                length: 1,
-                chunked: false,
-            },
+            WireValue::ExternalBytes { length: 1 },
         ];
 
         assert!(decode_raw(&mut host, &params).is_err());
@@ -425,10 +425,7 @@ mod tests {
         // The byte value between the readers has no external value.
         let values = [
             WireValue::StreamReader(arriving(1)),
-            WireValue::ExternalBytes {
-                length: 1,
-                chunked: false,
-            },
+            WireValue::ExternalBytes { length: 1 },
             WireValue::StreamReader(arriving(2)),
         ];
 

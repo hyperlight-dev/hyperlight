@@ -10,7 +10,7 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueRef};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 
-use crate::types::{FfiByteChunksOwner, FfiValue, FfiValueType, FfiVec};
+use crate::types::{FfiByteChunksOwner, FfiValue, FfiValueType};
 
 /// An FFI view of a [`Value`].
 #[repr(C)]
@@ -24,7 +24,6 @@ pub struct FfiParameter {
 enum FfiParameterOwner {
     None,
     String { _value: CString },
-    VecBytes { _value: Vec<u8> },
     ByteChunks { _value: FfiByteChunksOwner },
 }
 
@@ -80,14 +79,6 @@ impl OwnedFfiParameter {
                     FfiParameterOwner::String { _value: value },
                 )
             }
-            Value::VecBytes(mut v) => {
-                let view = FfiVec::from_mut_slice(&mut v);
-                (
-                    FfiValueType::VecBytes,
-                    FfiValue { VecBytes: view },
-                    FfiParameterOwner::VecBytes { _value: v },
-                )
-            }
             Value::ByteChunks(v) => {
                 let owner = FfiByteChunksOwner::new(v);
                 (
@@ -136,9 +127,6 @@ impl FfiParameter {
                 FfiValueType::Bool => FfiArgument::Value(ValueRef::Bool(self.value.Bool)),
                 FfiValueType::String => {
                     FfiArgument::String(CStr::from_ptr(self.value.String).to_string_lossy())
-                }
-                FfiValueType::VecBytes => {
-                    FfiArgument::Value(ValueRef::Bytes(self.value.VecBytes.as_slice()))
                 }
                 // One span borrows in place without a slice list.
                 FfiValueType::ByteChunks => match self.value.ByteChunks.as_slice() {

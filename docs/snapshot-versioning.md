@@ -23,8 +23,8 @@ A snapshot carries three independently evolvable version markers:
   `MT_SNAPSHOT_CURRENT`. This is the on-wire format of the snapshot
   blob: framing, section ordering, alignment, dirty/zero-page elision,
   anything about how the bytes are packed inside the OCI layer.
-* **Config schema**, `MT_CONFIG_V8`
-  (`application/vnd.hyperlight.snapshot.config.v8+json`), aliased as
+* **Config schema**, `MT_CONFIG_V9`
+  (`application/vnd.hyperlight.snapshot.config.v9+json`), aliased as
   `MT_CONFIG_CURRENT`. This is the JSON shape of the config blob:
   field names, types, required vs optional, the descriptors the loader
   needs in order to reconstruct the sandbox (memory sizes, buffer
@@ -36,6 +36,7 @@ A snapshot carries three independently evolvable version markers:
   Version 7 adds a required snapshot ID and optional inherited base IDs.
   Version 8 replaces host function `return_type` with a `return_types` list,
   one type per returned value.
+  Version 9 removes the `vec_bytes` value type.
 
 ABI 6 requires checkpoint readiness after guest initialization and permits
 H2G prefill to omit retained slots. Earlier snapshots must be regenerated.
@@ -69,6 +70,10 @@ memory-layer encoding are unchanged.
 ABI 14 requires config v8. A call lists its return types in order, and a
 result lists its values. Rebuild guests and regenerate earlier snapshots. The
 memory-layer encoding is unchanged.
+
+ABI 15 requires config v9. Byte values have one wire type, so the call return
+type tags and the external byte encoding change. Rebuild guests and regenerate
+earlier snapshots. The memory-layer encoding is unchanged.
 
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.

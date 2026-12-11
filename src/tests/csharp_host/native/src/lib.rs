@@ -11,6 +11,7 @@ use std::ptr;
 
 #[allow(deprecated)]
 use hyperlight_host::UninitializedSandbox;
+use hyperlight_host::func::Bytes as Chunk;
 use hyperlight_host::{GuestBinary, HyperlightError, Sandbox};
 
 /// Bytes the caller owns.
@@ -212,7 +213,9 @@ pub unsafe extern "C" fn hltest_register(
     macro_rules! register {
         ($($n:literal => ($($a:ident),*)),*) => {
             match count {
-                $($n => uninit.register(&name, move |$($a: Vec<u8>),*| cb.call(vec![$($a),*])),)*
+                $($n => uninit.register(&name, move |$($a: Vec<Chunk>),*| {
+                    cb.call(vec![$($a.concat()),*]).map(|bytes| vec![Chunk::from(bytes)])
+                }),)*
                 n => return report(format!("host functions take at most 2 parameters, not {n}")),
             }
         };
@@ -310,7 +313,7 @@ pub unsafe extern "C" fn hltest_call(
             match count {
                 $($n => {
                     $(let $a = args.next().unwrap();)*
-                    sb.call::<Vec<u8>>(&name, ($($a,)*))
+                    sb.call::<Vec<Chunk>>(&name, ($($a,)*)).map(|chunks| chunks.concat())
                 })*
                 n => return report(format!("guest functions take at most 2 parameters, not {n}")),
             }

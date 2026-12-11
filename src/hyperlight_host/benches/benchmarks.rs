@@ -626,8 +626,9 @@ fn guest_call_benchmark_large_param(c: &mut Criterion) {
 // Benchmark Category: Function Call Codec
 // ============================================================================
 
+/// An external value. `Copy` copies its bytes into one chunk, as the host receive path does.
 enum BenchExternalValue<'a> {
-    Bytes(&'a [u8]),
+    Copy(&'a [u8]),
     Chunks(&'a [Bytes]),
 }
 
@@ -642,28 +643,17 @@ impl<'a> BenchExternalSource<'a> {
 }
 
 impl ExternalValueSource for BenchExternalSource<'_> {
-    fn take_bytes(&mut self, length: usize) -> Result<Vec<u8>> {
-        let Some(BenchExternalValue::Bytes(value)) = self.value.take() else {
-            bail!("expected external bytes");
-        };
-        if value.len() != length {
-            bail!(
-                "external byte length mismatch: expected {length}, got {}",
-                value.len()
-            );
-        }
-        Ok(value.to_vec())
-    }
-
     fn take_chunks(&mut self, length: usize) -> Result<Vec<Bytes>> {
-        let Some(BenchExternalValue::Chunks(value)) = self.value.take() else {
-            bail!("expected external byte chunks");
+        let chunks = match self.value.take() {
+            Some(BenchExternalValue::Copy(value)) => vec![Bytes::copy_from_slice(value)],
+            Some(BenchExternalValue::Chunks(value)) => value.to_vec(),
+            None => bail!("missing external value"),
         };
-        let actual = value.iter().map(Bytes::len).sum::<usize>();
+        let actual = chunks.iter().map(Bytes::len).sum::<usize>();
         if actual != length {
-            bail!("external chunk length mismatch: expected {length}, got {actual}");
+            bail!("external byte length mismatch: expected {length}, got {actual}");
         }
-        Ok(value.to_vec())
+        Ok(chunks)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -728,7 +718,7 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
 
     group.bench_function("decode_vec_bytes_copy", |b| {
         b.iter(|| {
-            let mut src = BenchExternalSource::new(BenchExternalValue::Bytes(&vec_bytes));
+            let mut src = BenchExternalSource::new(BenchExternalValue::Copy(&vec_bytes));
             let function_call = FunctionCall::decode(&vec_control, &mut src, &mut mux).unwrap();
             std::hint::black_box(function_call);
         });
@@ -759,6 +749,7 @@ fn function_call_codec_benchmark(c: &mut Criterion) {
 fn sample_workloads_benchmark(c: &mut Criterion) {
     let mut group = c.benchmark_group("sample_workloads");
 
+    /// Includes the guest and host `concat()` of the bytes into one buffer.
     #[allow(deprecated)]
     fn bench_24k_in_8k_out(b: &mut criterion::Bencher, guest_path: std::path::PathBuf) {
         let mut cfg = SandboxConfiguration::default();
@@ -771,12 +762,16 @@ fn sample_workloads_benchmark(c: &mut Criterion) {
         let input = vec![1u8; 24 * 1024];
         warm_up(|| {
             sandbox
-                .call::<Vec<u8>>("24K_in_8K_out", &input[..])
+                .call::<Vec<Bytes>>("24K_in_8K_out", &input[..])
                 .unwrap()
+                .concat()
         });
 
         b.iter(|| {
-            let ret: Vec<u8> = sandbox.call("24K_in_8K_out", &input[..]).unwrap();
+            let ret = sandbox
+                .call::<Vec<Bytes>>("24K_in_8K_out", &input[..])
+                .unwrap()
+                .concat();
             assert_eq!(ret.len(), 8 * 1024, "Expected output length to be 8K");
             std::hint::black_box(ret);
         });
@@ -992,19 +987,23 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
 fn g2h_streams_benchmark(c: &mut Criterion) {
     use hyperlight_host::stream::StreamReader;
 
-    /// Calls `ReturnVecBytes` in each iteration.
+    /// Calls `ReturnVecBytes` in each iteration. Includes the host `concat()` into one buffer.
     fn bench_call_vec_bytes(b: &mut criterion::Bencher, count: u32, len: u32) {
         let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
         let total = count as usize * len as usize;
 
         warm_up(|| {
             sandbox
-                .call::<Vec<u8>>("ReturnVecBytes", (count, len))
+                .call::<Vec<Bytes>>("ReturnVecBytes", (count, len))
                 .unwrap()
+                .concat()
         });
 
         b.iter(|| {
-            let bytes: Vec<u8> = sandbox.call("ReturnVecBytes", (count, len)).unwrap();
+            let bytes = sandbox
+                .call::<Vec<Bytes>>("ReturnVecBytes", (count, len))
+                .unwrap()
+                .concat();
             assert_eq!(bytes.len(), total);
             bytes
         });
@@ -1146,7 +1145,7 @@ fn h2g_streams_benchmark(c: &mut Criterion) {
     use hyperlight_host::future::FutureReader;
     use hyperlight_host::stream;
 
-    /// Calls `VecBytesLen` in each iteration.
+    /// Calls `VecBytesLen` in each iteration. Includes the guest `concat()` into one buffer.
     fn bench_call_vec_bytes(b: &mut criterion::Bencher, count: u32, len: u32) {
         let mut sandbox = create_multiuse_sandbox_with_size(SandboxSize::Default);
         let data = vec![0x5a; count as usize * len as usize];

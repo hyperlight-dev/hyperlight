@@ -34,7 +34,7 @@ pub(super) enum WireValue<'a> {
     Double(f64),
     String(&'a str),
     Bool(bool),
-    ExternalBytes { length: u64, chunked: bool },
+    ExternalBytes { length: u64 },
     StreamReader(Transfer),
 }
 
@@ -46,27 +46,7 @@ impl<'a> WireValue<'a> {
         value: &'a Value,
         xfers: &mut impl Iterator<Item = Transfer>,
     ) -> Result<Self> {
-        Ok(match value {
-            Value::Int(v) => Self::Int(*v),
-            Value::UInt(v) => Self::UInt(*v),
-            Value::Long(v) => Self::Long(*v),
-            Value::ULong(v) => Self::ULong(*v),
-            Value::Float(v) => Self::Float(*v),
-            Value::Double(v) => Self::Double(*v),
-            Value::String(v) => Self::String(v),
-            Value::Bool(v) => Self::Bool(*v),
-            Value::VecBytes(v) => Self::ExternalBytes {
-                length: v.len() as u64,
-                chunked: false,
-            },
-            Value::ByteChunks(v) => Self::ExternalBytes {
-                length: byte_chunks_len(v) as u64,
-                chunked: true,
-            },
-            Value::StreamReader(_) => {
-                Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
-            }
-        })
+        Self::from_arg(ValueRef::from(value), xfers)
     }
 
     /// Encode `arg` with the next prepared transfer for a reader slot.
@@ -87,15 +67,12 @@ impl<'a> WireValue<'a> {
             ValueRef::Bool(v) => Self::Bool(v),
             ValueRef::Bytes(v) => Self::ExternalBytes {
                 length: v.len() as u64,
-                chunked: false,
             },
             ValueRef::Chunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
-                chunked: true,
             },
             ValueRef::ByteSlices(v) => Self::ExternalBytes {
                 length: v.iter().map(|slice| slice.len()).sum::<usize>() as u64,
-                chunked: true,
             },
             ValueRef::StreamReader => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
@@ -182,7 +159,7 @@ fn max_value_len(ty: ValueType) -> Option<usize> {
         ValueType::Bool => 1,
         // A transfer's stream ID and position.
         ValueType::StreamReader => 20,
-        ValueType::String | ValueType::VecBytes | ValueType::ByteChunks => return None,
+        ValueType::String | ValueType::ByteChunks => return None,
     };
 
     // The tag takes one byte.

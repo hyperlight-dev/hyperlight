@@ -50,7 +50,15 @@ pub use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunct
 ///
 /// ```compile_fail
 /// # fn call(sandbox: &mut hyperlight_host::Sandbox) {
-/// let _ = sandbox.call::<Vec<u8>>("Echo", vec![1u8, 2, 3]);
+/// let _ = sandbox.call::<()>("Take", vec![1u8, 2, 3]);
+/// # }
+/// ```
+///
+/// Bytes arrive as `Vec<Bytes>`, so `Vec<u8>` is not a result type.
+///
+/// ```compile_fail
+/// # fn call(sandbox: &mut hyperlight_host::Sandbox) {
+/// let _ = sandbox.call::<Vec<u8>>("Echo", &[1u8, 2, 3][..]);
 /// # }
 /// ```
 pub use hyperlight_common::func::Arguments;

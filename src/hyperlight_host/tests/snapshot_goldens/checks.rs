@@ -12,6 +12,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use hyperlight_host::func::Bytes;
 use hyperlight_host::sandbox::snapshot::{OciTag, Snapshot};
 use hyperlight_host::{HostFunctions, Sandbox, SandboxBuilder};
 
@@ -110,14 +111,15 @@ fn captured_bss(golden: &GoldenTest) -> Result<(), String> {
     Ok(())
 }
 
-/// Captured heap state restores exactly: the pinned `Vec<u8>`
+/// Captured heap state restores exactly: the pinned byte
 /// pattern produced by `AllocAndWritePattern` survives across
 /// save/load.
 fn captured_heap_pattern(golden: &GoldenTest) -> Result<(), String> {
     let mut sbox = golden.load_sandbox()?;
-    let got: Vec<u8> = sbox
-        .call("ReadPattern", ())
-        .map_err(|e| format!("ReadPattern: {e}"))?;
+    let got = sbox
+        .call::<Vec<Bytes>>("ReadPattern", ())
+        .map_err(|e| format!("ReadPattern: {e}"))?
+        .concat();
     let expected: Vec<u8> = (0..HEAP_PATTERN_LEN as usize)
         .map(|i| (i & 0xff) as u8)
         .collect();
@@ -205,9 +207,10 @@ fn guest_types_round_trip(golden: &GoldenTest) -> Result<(), String> {
         vec![0u8, 1, 2, 3, 0xff],
         (0..256u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>(),
     ] {
-        let got: Vec<u8> = sbox
-            .call("GetSizePrefixedBuffer", &v)
-            .map_err(|e| format!("GetSizePrefixedBuffer(len={}): {e}", v.len()))?;
+        let got = sbox
+            .call::<Vec<Bytes>>("GetSizePrefixedBuffer", &v)
+            .map_err(|e| format!("GetSizePrefixedBuffer(len={}): {e}", v.len()))?
+            .concat();
         if got != v {
             return Err(format!(
                 "GetSizePrefixedBuffer(len={}) did not round-trip",
@@ -263,12 +266,14 @@ fn host_round_trips(golden: &GoldenTest) -> Result<(), String> {
         "round-trip".to_string(),
         |v| v
     );
-    rt!(
-        "RoundTripHostVecBytes",
-        Vec<u8>,
-        vec![0u8, 1, 2, 3, 0xff],
-        |v| v
-    );
+    // Chunk boundaries are a storage detail, so compare the joined bytes.
+    let bytes = vec![Bytes::from_static(&[0, 1, 2, 3, 0xff])];
+    let got: Vec<Bytes> = sbox
+        .call("RoundTripHostVecBytes", &bytes)
+        .map_err(|e| format!("RoundTripHostVecBytes({bytes:?}): {e}"))?;
+    if got.concat() != bytes.concat() {
+        return Err(format!("RoundTripHostVecBytes({bytes:?}) returned {got:?}"));
+    }
     let _: () = sbox
         .call("RoundTripHostNoOp", ())
         .map_err(|e| format!("RoundTripHostNoOp: {e}"))?;

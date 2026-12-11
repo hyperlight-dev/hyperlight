@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use hyperlight_host::func::Bytes;
 #[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
 #[allow(deprecated)]
@@ -40,7 +41,7 @@ pub fn with_test_entropy(builder: SandboxBuilder) -> SandboxBuilder {
         SysRng
             .try_fill_bytes(&mut bytes)
             .map_err(|error| hyperlight_host::new_error!("test entropy failed: {error}"))?;
-        Ok::<_, hyperlight_host::HyperlightError>(bytes)
+        Ok::<_, hyperlight_host::HyperlightError>(vec![Bytes::from(bytes)])
     })
 }
 

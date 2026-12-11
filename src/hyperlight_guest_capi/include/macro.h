@@ -8,7 +8,7 @@
 //
 // Parameters: 1. A function name
 //             2. The return type of the function. This must be one of the variant names in hl_ValueType
-//                  Note: This macro does not work for functions that return VecBytes or ByteChunks. Instead,
+//                  Note: This macro does not work for functions that return ByteChunks. Instead,
 //                  use `hl_register_function_definition` directly. You'll also need to return
 //                  an hl_ReturnValue* using the hl_result_from_* functions.
 //                  See c_simpleguest/main.c for an example.

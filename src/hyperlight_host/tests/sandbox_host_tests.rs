@@ -66,7 +66,7 @@ fn guest_host_entropy_is_not_registered_by_default() {
 fn guest_host_entropy_failure_preserves_buffer() {
     with_c_sandbox_from(
         |builder| {
-            builder.host_function("HostGetEntropy", |_len: i32| -> Result<Vec<u8>> {
+            builder.host_function("HostGetEntropy", |_len: i32| -> Result<Vec<Bytes>> {
                 Err(new_error!("entropy source unavailable"))
             })
         },
@@ -82,7 +82,9 @@ fn guest_host_entropy_rejects_bad_response_lengths() {
     for len in [0, 255, 257] {
         with_c_sandbox_from(
             |builder| {
-                builder.host_function("HostGetEntropy", move |_requested: i32| vec![0x42u8; len])
+                builder.host_function("HostGetEntropy", move |_requested: i32| {
+                    vec![Bytes::from(vec![0x42u8; len])]
+                })
             },
             |mut sandbox| {
                 let result: i32 = sandbox.call("CheckHostGetentropy", false).unwrap();
@@ -164,10 +166,10 @@ fn pass_byte_array() {
     with_all_sandboxes(|mut sandbox| {
         const LEN: usize = 10;
         let bytes = vec![1u8; LEN];
-        let res: Vec<u8> = sandbox
-            .call("SetByteArrayToZero", &bytes)
-            .expect("Expected VecBytes");
-        assert_eq!(res, [0; LEN]);
+        let res = sandbox
+            .call::<Vec<Bytes>>("SetByteArrayToZero", &bytes)
+            .expect("Expected bytes");
+        assert_eq!(res.concat(), [0; LEN]);
 
         sandbox
             .call::<i32>("SetByteArrayToZeroNoLength", &bytes)
@@ -343,7 +345,10 @@ fn argument_tuple_serves_two_sandboxes() {
             .unwrap();
 
         sandbox.call::<()>("LargeParameters", args).unwrap();
-        let echoed: Vec<u8> = sandbox.call("GetSizePrefixedBuffer", args.0).unwrap();
+        let echoed = sandbox
+            .call::<Vec<Bytes>>("GetSizePrefixedBuffer", args.0)
+            .unwrap()
+            .concat();
         assert_eq!(echoed, data);
     }
 }
@@ -503,7 +508,7 @@ fn c_registered_error_drops_returned_value() {
             // 32 leaked 16 KiB results would exceed `LEAK_TEST_SCRATCH_SIZE`.
             for _ in 0..32 {
                 let error = sbox
-                    .call::<Vec<u8>>("ReturnValueWithError", ())
+                    .call::<Vec<Bytes>>("ReturnValueWithError", ())
                     .unwrap_err();
                 assert!(matches!(
                     error,
@@ -527,7 +532,7 @@ fn c_fallback_error_drops_returned_value() {
             // 32 leaked 16 KiB results would exceed `LEAK_TEST_SCRATCH_SIZE`.
             for _ in 0..32 {
                 let error = sbox
-                    .call::<Vec<u8>>("FallbackValueWithError", ())
+                    .call::<Vec<Bytes>>("FallbackValueWithError", ())
                     .unwrap_err();
                 assert!(matches!(
                     error,
@@ -617,7 +622,10 @@ fn simple_test_helper() {
         assert_eq!(res, "world");
 
         let buffer = [1u8, 2, 3, 4, 5, 6];
-        let res: Vec<u8> = sandbox.call("GetSizePrefixedBuffer", &buffer).unwrap();
+        let res = sandbox
+            .call::<Vec<Bytes>>("GetSizePrefixedBuffer", &buffer)
+            .unwrap()
+            .concat();
         assert_eq!(res, buffer);
     });
 
@@ -695,7 +703,7 @@ fn callback_test() {
 fn host_external_bytes_round_trip() {
     with_rust_uninit_sandbox(|mut sandbox| {
         sandbox
-            .register("HostEchoVecBytes", |value: Vec<u8>| value)
+            .register("HostEchoVecBytes", |value: Vec<Bytes>| value)
             .unwrap();
 
         sandbox
@@ -706,7 +714,10 @@ fn host_external_bytes_round_trip() {
         let mut sandbox = sandbox.evolve().unwrap();
         let expected: Vec<u8> = (0..6 * 1024).map(|index| (index % 251) as u8).collect();
 
-        let contiguous: Vec<u8> = sandbox.call("RoundTripHostVecBytes", &expected).unwrap();
+        let contiguous = sandbox
+            .call::<Vec<Bytes>>("RoundTripHostVecBytes", &expected)
+            .unwrap()
+            .concat();
 
         assert_eq!(contiguous, expected);
 
@@ -733,7 +744,10 @@ fn guest_external_bytes_round_trip_and_retention() {
         let mut sandbox = sandbox.evolve().unwrap();
         let expected: Vec<u8> = (0..9 * 1024).map(|index| (index % 251) as u8).collect();
 
-        let contiguous: Vec<u8> = sandbox.call("EchoGuestVecBytes", &expected).unwrap();
+        let contiguous = sandbox
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(contiguous, expected);
 
         let input = vec![
@@ -762,7 +776,10 @@ fn guest_external_bytes_round_trip_and_retention() {
         let released_len: i32 = sandbox.call("ReleaseGuestByteChunks", ()).unwrap();
         assert_eq!(released_len as usize, retained.len());
 
-        let retried: Vec<u8> = sandbox.call("EchoGuestVecBytes", &expected).unwrap();
+        let retried = sandbox
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(retried, expected);
     });
 }
@@ -778,14 +795,17 @@ fn h2g_capacity_failure_does_not_poison_sandbox() {
 
         // The request alone needs 5 of the 4 posted buffers.
         let error = sandbox
-            .call::<Vec<u8>>("EchoGuestVecBytes", &[0u8; 16 * 1024])
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &[0u8; 16 * 1024])
             .unwrap_err();
 
         assert!(error.to_string().contains("H2G capacity"));
         assert!(!sandbox.status().is_poisoned());
 
         let expected = vec![0x5a; 9 * 1024];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", &expected).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
     });
 }
@@ -927,7 +947,7 @@ fn assert_g2h_reply_capacity_failure_is_recoverable(queue_size: usize, pool_page
         let calls = Arc::new(AtomicUsize::new(0));
         let host_calls = Arc::clone(&calls);
         sandbox
-            .register("HostEchoVecBytes", move |value: Vec<u8>| {
+            .register("HostEchoVecBytes", move |value: Vec<Bytes>| {
                 host_calls.fetch_add(1, Ordering::Relaxed);
                 value
             })
@@ -935,7 +955,7 @@ fn assert_g2h_reply_capacity_failure_is_recoverable(queue_size: usize, pool_page
         let mut sandbox = sandbox.evolve().unwrap();
 
         let error = sandbox
-            .call::<Vec<u8>>("RoundTripHostVecBytes", &[0u8; 4096])
+            .call::<Vec<Bytes>>("RoundTripHostVecBytes", &[0u8; 4096])
             .unwrap_err();
 
         assert!(
@@ -945,7 +965,10 @@ fn assert_g2h_reply_capacity_failure_is_recoverable(queue_size: usize, pool_page
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         let expected = vec![1u8; 32];
-        let result: Vec<u8> = sandbox.call("RoundTripHostVecBytes", &expected).unwrap();
+        let result = sandbox
+            .call::<Vec<Bytes>>("RoundTripHostVecBytes", &expected)
+            .unwrap()
+            .concat();
 
         assert_eq!(result, expected);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -978,7 +1001,7 @@ fn g2h_reply_capacity_retained_buffers_are_recoverable() {
             })
             .unwrap();
         sandbox
-            .register("HostEchoVecBytes", |value: Vec<u8>| value)
+            .register("HostEchoVecBytes", |value: Vec<Bytes>| value)
             .unwrap();
         sandbox.register("HostNoOp", || {}).unwrap();
         let mut sandbox = sandbox.evolve().unwrap();
@@ -989,7 +1012,7 @@ fn g2h_reply_capacity_retained_buffers_are_recoverable() {
         assert_eq!(retained, 8);
 
         let error = sandbox
-            .call::<Vec<u8>>("RoundTripHostVecBytes", &[] as &[u8])
+            .call::<Vec<Bytes>>("RoundTripHostVecBytes", &[] as &[u8])
             .unwrap_err();
         assert!(
             matches!(&error, HyperlightError::GuestError(_, message) if message.contains("G2H call retry")),
@@ -1001,7 +1024,10 @@ fn g2h_reply_capacity_retained_buffers_are_recoverable() {
         assert_eq!(released, retained);
 
         let expected = vec![1u8; 32];
-        let result: Vec<u8> = sandbox.call("RoundTripHostVecBytes", &expected).unwrap();
+        let result = sandbox
+            .call::<Vec<Bytes>>("RoundTripHostVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(result, expected);
     });
 }
@@ -1059,11 +1085,16 @@ fn g2h_reply_capacity_uses_available_upper_buffers() {
         let expected = vec![1u8; 9 * 1024];
         let host_result = expected.clone();
         sandbox
-            .register("HostEchoVecBytes", move |_: Vec<u8>| host_result.clone())
+            .register("HostEchoVecBytes", move |_: Vec<Bytes>| {
+                vec![Bytes::from(host_result.clone())]
+            })
             .unwrap();
         let mut sandbox = sandbox.evolve().unwrap();
 
-        let result: Vec<u8> = sandbox.call("RoundTripHostVecBytes", &[] as &[u8]).unwrap();
+        let result = sandbox
+            .call::<Vec<Bytes>>("RoundTripHostVecBytes", &[] as &[u8])
+            .unwrap()
+            .concat();
         assert_eq!(result, expected);
     });
 }
@@ -1072,14 +1103,16 @@ fn g2h_reply_capacity_uses_available_upper_buffers() {
 fn oversized_host_response_returns_transport_error() {
     with_rust_uninit_sandbox(|mut sandbox| {
         sandbox
-            .register("HostOversizedVecBytes", || vec![0u8; 64 * 1024])
+            .register("HostOversizedVecBytes", || {
+                vec![Bytes::from(vec![0u8; 64 * 1024])]
+            })
             .unwrap();
 
         sandbox.register("HostNoOp", || {}).unwrap();
         let mut sandbox = sandbox.evolve().unwrap();
 
         let error = sandbox
-            .call::<Vec<u8>>("GetOversizedHostVecBytes", ())
+            .call::<Vec<Bytes>>("GetOversizedHostVecBytes", ())
             .unwrap_err();
 
         assert!(matches!(
@@ -1102,7 +1135,7 @@ fn oversized_guest_result_returns_guest_error() {
             .call::<()>("AllocAndWritePattern", 64 * 1024_u64)
             .unwrap();
 
-        let error = sandbox.call::<Vec<u8>>("ReadPattern", ()).unwrap_err();
+        let error = sandbox.call::<Vec<Bytes>>("ReadPattern", ()).unwrap_err();
 
         assert!(
             matches!(
@@ -1118,7 +1151,10 @@ fn oversized_guest_result_returns_guest_error() {
             .call::<()>("AllocAndWritePattern", 8 * 1024_u64)
             .unwrap();
 
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
+        let pattern = sandbox
+            .call::<Vec<Bytes>>("ReadPattern", ())
+            .unwrap()
+            .concat();
         assert_eq!(pattern.len(), 8 * 1024);
     });
 }

@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
+* Add `hl_byte_chunks_concat` and `hl_free_vec`, which copy `hl_ByteChunks` into one `hl_Vec` and free it.
 
 ### Changed
 * **Breaking:** `hyperlight_common::outb::VmAction::Wait` replaces
@@ -58,7 +59,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Guest function calls with `VecBytes` or `ByteChunks` arguments can use every posted H2G buffer. The host no longer keeps one spare for a later call to release retained values, since the guest reposts its buffers after every turn.
 * **Breaking:** `VirtqConsumer::poll_batch` no longer takes `keep_avail`. Call `poll_batch(count, max_recv_len)`. To leave `n` chains available, check `avail_count() >= count + n` first.
 * Guest stream reads use H2G slots directly for DATA records larger than 128 bytes.
+* **Breaking:** `Value::VecBytes` and `ValueType::VecBytes` are removed. Every byte value is a `Value::ByteChunks(Vec<Bytes>)`. `Vec<u8>` is no longer a `SupportedType`. Guest and host functions take and return `Vec<Bytes>`, and `concat()` copies it into one buffer. Guest code that keeps the bytes of a host function reply holds their G2H slots until it drops them, and kept byte parameters hold their H2G slots the same way. To release them, call `concat()` and drop the original. `ExternalValueSource::take_bytes` is removed.
+* **Breaking:** C guests no longer have `hl_ValueType_VecBytes`, the `VecBytes` field of `hl_Value`, or `hl_get_host_return_value_as_VecBytes`. Use `hl_ValueType_ByteChunks`, the `ByteChunks` field and `hl_get_host_return_value_as_ByteChunks` instead. Later `hl_ValueType` constants shift.
 * **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
+* **Breaking:** Snapshots use ABI 15 and config v9, because byte values have one wire type. Config v9 no longer accepts the value type `"vec_bytes"`. Rebuild guests and regenerate snapshots.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.

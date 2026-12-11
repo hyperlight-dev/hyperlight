@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::file::digest::HashState;
-use crate::func::Registerable;
+use crate::func::{Bytes, Registerable};
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemory as _};
 use crate::sandbox::snapshot::{
     OciDigest, OciReference, OciTag, Snapshot, SnapshotBlob, SnapshotMemory,
@@ -558,16 +558,16 @@ fn layered_writer_preserves_blobs_and_transport_geometry() {
     let layers = manifest["layers"].as_array().unwrap();
     assert_eq!(
         manifest["config"]["mediaType"],
-        "application/vnd.hyperlight.snapshot.config.v8+json"
+        "application/vnd.hyperlight.snapshot.config.v9+json"
     );
     // `artifactType` mirrors `config.mediaType` so registries that surface
     // the distribution-spec referrers API report a useful type, and tooling
     // that falls back to `config.mediaType` sees the same value.
     assert_eq!(
         manifest["artifactType"],
-        "application/vnd.hyperlight.snapshot.config.v8+json"
+        "application/vnd.hyperlight.snapshot.config.v9+json"
     );
-    assert_eq!(config["abi_version"], 14);
+    assert_eq!(config["abi_version"], 15);
     let blobs = snapshot.snapshot_memory().blobs().collect::<Vec<_>>();
     assert_eq!(layers.len(), blobs.len());
 
@@ -1672,7 +1672,10 @@ fn restore_missing_transport_preserves_target() {
     let args = (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, true);
     let expected = vec![0x5a; hyperlight_common::vmem::PAGE_SIZE];
     assert_eq!(
-        target.call::<Vec<u8>>("ReadMappedBuffer", args).unwrap(),
+        target
+            .call::<Vec<Bytes>>("ReadMappedBuffer", args)
+            .unwrap()
+            .concat(),
         expected
     );
 
@@ -1691,11 +1694,12 @@ fn restore_missing_transport_preserves_target() {
     assert_eq!(target.mem_mgr.snapshot_count, generation);
     assert_eq!(
         target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, false),
             )
-            .unwrap(),
+            .unwrap()
+            .concat(),
         expected
     );
     assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 5);
@@ -1726,7 +1730,10 @@ fn load_invalid_transport_layout_preserves_target() {
     let args = (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, true);
     let expected = vec![0x5a; hyperlight_common::vmem::PAGE_SIZE];
     assert_eq!(
-        target.call::<Vec<u8>>("ReadMappedBuffer", args).unwrap(),
+        target
+            .call::<Vec<Bytes>>("ReadMappedBuffer", args)
+            .unwrap()
+            .concat(),
         expected
     );
     let cached = target.snapshot().unwrap();
@@ -1748,11 +1755,12 @@ fn load_invalid_transport_layout_preserves_target() {
 
     assert_eq!(
         target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, hyperlight_common::vmem::PAGE_SIZE as u64, false),
             )
-            .unwrap(),
+            .unwrap()
+            .concat(),
         expected
     );
     assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 5);
@@ -3313,6 +3321,7 @@ fn legacy_config_versions_rejected() {
         "application/vnd.hyperlight.snapshot.config.v5+json",
         "application/vnd.hyperlight.snapshot.config.v6+json",
         "application/vnd.hyperlight.snapshot.config.v7+json",
+        "application/vnd.hyperlight.snapshot.config.v8+json",
     ] {
         let (_dir, path) = save_for_mutation();
         rewrite_manifest(&path, |m| {

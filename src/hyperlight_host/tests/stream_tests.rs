@@ -788,7 +788,10 @@ fn guest_result_without_stream_state_fills_g2h() {
             .call::<()>("AllocAndWritePattern", RESULT_LEN as u64)
             .unwrap();
 
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
+        let pattern = sandbox
+            .call::<Vec<Bytes>>("ReadPattern", ())
+            .unwrap()
+            .concat();
         assert_eq!(pattern.len(), RESULT_LEN);
     });
 }
@@ -808,7 +811,10 @@ fn guest_result_with_an_idle_task_fills_g2h() {
             .unwrap();
         sandbox.call::<()>("StartLocalTask", ()).unwrap();
 
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
+        let pattern = sandbox
+            .call::<Vec<Bytes>>("ReadPattern", ())
+            .unwrap()
+            .concat();
         assert_eq!(pattern.len(), len);
     });
 }
@@ -837,7 +843,7 @@ fn guest_result_keeps_g2h_room_for_status() {
         drop(reader);
 
         // The call applies CLOSE_READER and drops the producer.
-        let result = sandbox.call::<Vec<u8>>("ReadPattern", ());
+        let result = sandbox.call::<Vec<Bytes>>("ReadPattern", ());
 
         assert_matches!(
             result,
@@ -847,7 +853,10 @@ fn guest_result_keeps_g2h_room_for_status() {
         assert!(sandbox.status().is_ready());
 
         // The last STATUS is zero.
-        let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
+        let pattern = sandbox
+            .call::<Vec<Bytes>>("ReadPattern", ())
+            .unwrap()
+            .concat();
         assert_eq!(pattern.len(), RESULT_LEN);
     });
 }
@@ -1071,7 +1080,7 @@ fn produced_future_resolves_after_a_stream_kept_by_the_host() {
 /// A stream of `"one"`, 1 KiB of bytes, and a future of `"two"`.
 ///
 /// The bytes exceed the reply capacity that a guest reserves for a scalar.
-fn stream_bytes_and_future() -> (StreamReader<u8>, Vec<u8>, FutureReader<String>) {
+fn stream_bytes_and_future() -> (StreamReader<u8>, Vec<Bytes>, FutureReader<String>) {
     let (one, mut one_writer) = stream::new();
     let (two, two_writer) = future::new::<String>();
 
@@ -1079,7 +1088,7 @@ fn stream_bytes_and_future() -> (StreamReader<u8>, Vec<u8>, FutureReader<String>
     one_writer.close();
     two_writer.write("two".to_string()).unwrap();
 
-    (one, vec![7; 1024], two)
+    (one, vec![Bytes::from(vec![7; 1024])], two)
 }
 
 /// The host reads the stream to its end, then awaits the future of its producer's outcome.
@@ -1118,13 +1127,13 @@ fn host_function_tuple_returns_to_its_origin() {
         |builder: SandboxBuilder| builder.host_function("HostTuple", stream_bytes_and_future);
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        let (mut one, bytes, two): (StreamReader<u8>, Vec<u8>, FutureReader<String>) =
+        let (mut one, bytes, two): (StreamReader<u8>, Vec<Bytes>, FutureReader<String>) =
             sandbox.call("ForwardHostTuple", ()).unwrap();
         let mut received = Vec::new();
 
         assert!(read_received(&mut one, &mut received));
         assert_eq!(received, b"one");
-        assert_eq!(bytes, vec![7; 1024]);
+        assert_eq!(bytes.concat(), vec![7; 1024]);
         assert_eq!(
             poll_once(two.into_future()),
             Poll::Ready(Ok("two".to_string()))

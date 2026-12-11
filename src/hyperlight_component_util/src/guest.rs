@@ -43,7 +43,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 .iter()
                 .map(|p| {
                     let me = emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty);
-                    quote! { args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#me)); }
+                    quote! { args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::ByteChunks(::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_from_vec(#me))); }
                 })
                 .collect::<Vec<_>>();
             let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
@@ -63,10 +63,11 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
                         #hln,
                         args,
-                        &[::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
+                        &[::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::ByteChunks],
                     )
-                    .and_then(|values| ::core::result::Result::Ok(<::alloc::vec::Vec<u8> as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
+                    .and_then(|values| ::core::result::Result::Ok(<::alloc::vec::Vec<::hyperlight_common::flatbuffer_wrappers::function_types::Bytes> as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
                     let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
+                    let #ret = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#ret);
                     #[allow(clippy::unused_unit)]
                     #unmarshal
                 }
@@ -168,11 +169,14 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     panic!("resources exported from wasm not yet supported")
                 }
             };
-            let pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
+            let pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::ByteChunks }).collect::<Vec<_>>();
             let (pds, pus) = ft.params.iter().enumerate()
                 .map(|(i, p)| {
                     let id = kebab_to_var(p.name.name);
-                    let pd = quote! { let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#id) = &fc.parameters[#i] else { panic!("invariant violation: host passed non-VecBytes core hyperlight argument"); }; };
+                    let pd = quote! {
+                        let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::ByteChunks(#id) = &fc.parameters[#i] else { panic!("invariant violation: host passed a non-bytes core hyperlight argument"); };
+                        let #id = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(#id);
+                    };
                     let pu = emit_hl_unmarshal_param(s, id, &p.ty);
                     (pd, pu)
                 })
@@ -200,14 +204,14 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         #(#pds)*
                         #(#get_instance)*
                         let #ret = #trait_path::#n(state, #(#pus,)*);
-                        ::core::result::Result::Ok(::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result)])
+                        ::core::result::Result::Ok(::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::ByteChunks(::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_from_vec(#marshal_result))])
                     })
                 }
                 ::hyperlight_guest_bin::guest_function::register::register_function(
                     ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
                         ::alloc::string::ToString::to_string(#fname),
                         ::alloc::vec![#(#pts),*],
-                        ::alloc::vec![::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
+                        ::alloc::vec![::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::ByteChunks],
                         #n::<T>
                     )
                 );
@@ -298,7 +302,7 @@ fn emit_component<'a, 'b, 'c>(
                 quote! {
                     impl ::core::ops::Drop for #id {
                         fn drop(&mut self) {
-                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<u8>>(
+                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<::hyperlight_common::flatbuffer_wrappers::function_types::Bytes>>(
                                 #hln,
                                 (&u32::to_le_bytes(self.rep),),
                             );

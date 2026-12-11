@@ -243,16 +243,14 @@ impl GuestContext {
             UsedChain::Ack(_) => bail!("G2H: response was ack-only"),
         };
 
-        // Decode external ByteChunks without flattening their transport-backed
-        // segments.
+        // Decode external bytes without flattening their transport-backed segments.
         let fcr = codec::decode_response(segments, cid, &mut self.mux)?;
         Ok(fcr.into_inner()?)
     }
 
     /// Receive one host-to-guest dispatch action.
     ///
-    /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
-    /// `VecBytes` values copy directly into their final `Vec<u8>`.
+    /// External bytes keep their owner-backed H2G slots.
     pub fn recv_h2g_dispatch(&mut self) -> Result<DispatchAction> {
         self.g2h_producer
             .reclaim()
@@ -577,7 +575,7 @@ impl GuestContext {
 
     /// Keep the bootstrap count of writable H2G buffers posted.
     ///
-    /// Guest code can retain H2G buffers past its turn, such as `ByteChunks` arguments. Their
+    /// Guest code can keep H2G buffers past its turn, such as byte arguments. Their
     /// slots stay allocated until the last view drops, so the pool grows on fresh scratch pages
     /// and the host keeps its receive capacity.
     fn prefill_h2g(&mut self) -> Result<()> {
@@ -946,7 +944,7 @@ mod tests {
 
     #[test]
     fn tuple_reply_with_bytes_takes_available_capacity() {
-        let cap = ReplyCapacity::for_return_types(&[ValueType::VecBytes, ValueType::UInt]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::ByteChunks, ValueType::UInt]);
         assert_matches!(cap, ReplyCapacity::Available);
     }
 

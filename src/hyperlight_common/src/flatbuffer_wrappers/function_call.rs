@@ -224,19 +224,13 @@ mod tests {
     use crate::transport::{EncodedMessage, ExternalValues, MsgKind, PendingMessage};
     use crate::virtq::Segments;
 
-    #[derive(Debug, Clone, PartialEq)]
-    enum TestExternalValue {
-        VecBytes(Vec<u8>),
-        ByteChunks(Vec<Bytes>),
-    }
-
     #[derive(Default)]
     struct TestExternalValues {
-        values: VecDeque<TestExternalValue>,
+        values: VecDeque<Vec<Bytes>>,
     }
 
     impl TestExternalValues {
-        fn from_values(values: impl IntoIterator<Item = TestExternalValue>) -> Self {
+        fn from_values(values: impl IntoIterator<Item = Vec<Bytes>>) -> Self {
             Self {
                 values: values.into_iter().collect(),
             }
@@ -244,24 +238,10 @@ mod tests {
     }
 
     impl ExternalValueSource for TestExternalValues {
-        fn take_bytes(&mut self, _length: usize) -> Result<Vec<u8>> {
-            match self.values.pop_front() {
-                Some(TestExternalValue::VecBytes(value)) => Ok(value),
-                Some(TestExternalValue::ByteChunks(_)) => {
-                    anyhow::bail!("Expected external VecBytes value")
-                }
-                None => anyhow::bail!("Missing external VecBytes value"),
-            }
-        }
-
         fn take_chunks(&mut self, _length: usize) -> Result<Vec<Bytes>> {
-            match self.values.pop_front() {
-                Some(TestExternalValue::ByteChunks(value)) => Ok(value),
-                Some(TestExternalValue::VecBytes(_)) => {
-                    anyhow::bail!("Expected external ByteChunks value")
-                }
-                None => anyhow::bail!("Missing external ByteChunks value"),
-            }
+            self.values
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("Missing external byte value"))
         }
 
         fn finish(&mut self) -> Result<()> {
@@ -387,13 +367,8 @@ mod tests {
         let (_, _, params): (CallHead, Vec<ValueType>, Vec<WireValue>) =
             decode_value(&encoded).unwrap();
 
-        for (index, length, chunked) in [
-            (7, 4096, false),
-            (9, 17, true),
-            (10, 0, false),
-            (11, 0, true),
-        ] {
-            assert_eq!(params[index], WireValue::ExternalBytes { length, chunked });
+        for (index, length) in [(7, 4096), (9, 17), (10, 0), (11, 0)] {
+            assert_eq!(params[index], WireValue::ExternalBytes { length });
         }
 
         let decoded = decode(&encoded, &mut external_values).unwrap();
@@ -405,10 +380,10 @@ mod tests {
             Value::Float(1.25),
             Value::Double(2.5),
             Value::Bool(true),
-            Value::VecBytes(bytes.clone()),
+            Value::ByteChunks(vec![Bytes::copy_from_slice(&bytes)]),
             Value::String("middle".to_string()),
             Value::ByteChunks(chunks.to_vec()),
-            Value::VecBytes(Vec::new()),
+            Value::ByteChunks(Vec::new()),
             Value::ByteChunks(Vec::new()),
         ];
         assert_eq!(decoded.function_name, "external_bytes");
@@ -443,19 +418,14 @@ mod tests {
         let mut missing = TestExternalValues::default();
         assert!(decode(&encoded, &mut missing).is_err());
 
-        let mut wrong_type =
-            TestExternalValues::from_values([TestExternalValue::ByteChunks(vec![
-                Bytes::from_static(b"123"),
-            ])]);
-        assert!(decode(&encoded, &mut wrong_type).is_err());
-
-        let mut wrong_length =
-            TestExternalValues::from_values([TestExternalValue::VecBytes(vec![1, 2])]);
-        assert!(decode(&encoded, &mut wrong_length).is_err());
+        for value in [&b"12"[..], b"1234"] {
+            let mut values = TestExternalValues::from_values([vec![Bytes::from_static(value)]]);
+            assert!(decode(&encoded, &mut values).is_err());
+        }
 
         let mut extra = TestExternalValues::from_values([
-            TestExternalValue::VecBytes(vec![1, 2, 3]),
-            TestExternalValue::VecBytes(Vec::new()),
+            vec![Bytes::from_static(b"\x01\x02\x03")],
+            Vec::new(),
         ]);
         assert!(decode(&encoded, &mut extra).is_err());
     }

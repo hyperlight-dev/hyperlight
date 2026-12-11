@@ -72,8 +72,7 @@ use sealed::{Argument, Sealed};
 /// |---|---|
 /// | `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `bool` | same |
 /// | `&str`, `&String` | `String` |
-/// | `&[u8]`, `&[u8; N]`, `&Vec<u8>`, `&Bytes` | `Vec<u8>` |
-/// | `&[Bytes]`, `&Vec<Bytes>` | `Vec<Bytes>` |
+/// | `&[u8]`, `&[u8; N]`, `&Vec<u8>`, `&Bytes`, `&[Bytes]`, `&Vec<Bytes>` | `Vec<Bytes>` |
 /// | `StreamReader<u8>` | `StreamReader<u8>` |
 /// | `FutureReader<T>` | `FutureReader<T>` |
 #[diagnostic::on_unimplemented(

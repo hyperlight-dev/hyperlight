@@ -443,7 +443,7 @@ mod wit_test {
     use std::sync::atomic::AtomicUsize;
 
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-    use hyperlight_host::func::{Arguments, ValueTuple};
+    use hyperlight_host::func::{Arguments, Bytes, ValueTuple};
     use hyperlight_host::sandbox::Callable;
     use hyperlight_host::{HostFunctions, HyperlightError};
     use proptest::prelude::*;
@@ -634,7 +634,7 @@ mod wit_test {
                 bytes.extend(invalid.to_le_bytes());
                 let result = target
                     .sb
-                    .call::<Vec<u8>>("FuzzHostFunc", (function, &bytes));
+                    .call::<Vec<Bytes>>("FuzzHostFunc", (function, &bytes));
                 assert!(matches!(
                     result,
                     Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -647,8 +647,9 @@ mod wit_test {
                 assert_eq!(
                     target
                         .sb
-                        .call::<Vec<u8>>("FuzzHostFunc", (function, &valid))
-                        .unwrap(),
+                        .call::<Vec<Bytes>>("FuzzHostFunc", (function, &valid))
+                        .unwrap()
+                        .concat(),
                     valid
                 );
             }
@@ -667,8 +668,9 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", ("roundtrip-empty", &[0u8; 0]),)
-                .unwrap(),
+                .call::<Vec<Bytes>>("FuzzHostFunc", ("roundtrip-empty", &[0u8; 0]),)
+                .unwrap()
+                .concat(),
             Vec::<u8>::new()
         );
     }
@@ -692,12 +694,12 @@ mod wit_test {
             for index in 0..2 {
                 let handle = target
                     .sb
-                    .call::<Vec<u8>>(
+                    .call::<Vec<Bytes>>(
                         "FuzzHostFunc",
                         "test:char-array/resources#[constructor]tracked",
                     )
                     .unwrap();
-                bytes.extend(handle);
+                bytes.extend(handle.concat());
                 let scalar = if invalid_index == Some(index) {
                     0xD800
                 } else {
@@ -707,7 +709,7 @@ mod wit_test {
             }
             assert_eq!(drop_counts(), [0, 0]);
 
-            let result = target.sb.call::<Vec<u8>>(
+            let result = target.sb.call::<Vec<Bytes>>(
                 "FuzzHostFunc",
                 ("test:char-array/resources#consume", &bytes),
             );
@@ -718,7 +720,7 @@ mod wit_test {
                         if message == "invalid char"
                 ));
             } else {
-                assert!(result.unwrap().is_empty());
+                assert!(result.unwrap().concat().is_empty());
             }
             assert_eq!(
                 drop_counts(),
@@ -742,7 +744,7 @@ mod wit_test {
         let handle = u32::MAX.to_le_bytes().to_vec();
         let err = target
             .sb
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "FuzzHostFunc",
                 (
                     "test:wit/host-resource#[resource-drop]testresource",
@@ -762,7 +764,7 @@ mod wit_test {
     fn host_rejects_a_truncated_value_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
+        let result = target.sb.call::<Vec<Bytes>>(
             "FuzzHostFunc",
             ("test:wit/roundtrip#roundtrip-u32", &[1u8, 2]),
         );
@@ -777,7 +779,7 @@ mod wit_test {
     fn host_rejects_a_string_longer_than_its_buffer() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
+        let result = target.sb.call::<Vec<Bytes>>(
             "FuzzHostFunc",
             ("test:wit/roundtrip#roundtrip-string", &[5, 0, 0, 0, b'a']),
         );
@@ -792,7 +794,7 @@ mod wit_test {
     fn host_rejects_invalid_utf8_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
+        let result = target.sb.call::<Vec<Bytes>>(
             "FuzzHostFunc",
             ("test:wit/roundtrip#roundtrip-string", &[1u8, 0, 0, 0, 0xff]),
         );
@@ -807,7 +809,7 @@ mod wit_test {
     fn host_rejects_an_unknown_enum_case_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
+        let result = target.sb.call::<Vec<Bytes>>(
             "FuzzHostFunc",
             ("test:wit/roundtrip#roundtrip-enum", &3u32.to_le_bytes()),
         );
@@ -825,7 +827,7 @@ mod wit_test {
 
         let result = target
             .sb
-            .call::<Vec<u8>>("FuzzHostFunc", (function, &4u32.to_le_bytes()));
+            .call::<Vec<Bytes>>("FuzzHostFunc", (function, &4u32.to_le_bytes()));
 
         assert!(matches!(
             result,
@@ -837,8 +839,9 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", (function, &variant_a))
-                .unwrap(),
+                .call::<Vec<Bytes>>("FuzzHostFunc", (function, &variant_a))
+                .unwrap()
+                .concat(),
             variant_a
         );
     }
@@ -850,7 +853,7 @@ mod wit_test {
 
         let result = target
             .sb
-            .call::<Vec<u8>>("FuzzHostFunc", (function, &[0u8; 3]));
+            .call::<Vec<Bytes>>("FuzzHostFunc", (function, &[0u8; 3]));
 
         assert!(matches!(
             result,
@@ -862,8 +865,9 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", (function, &variant_a))
-                .unwrap(),
+                .call::<Vec<Bytes>>("FuzzHostFunc", (function, &variant_a))
+                .unwrap()
+                .concat(),
             variant_a
         );
     }
@@ -872,7 +876,7 @@ mod wit_test {
     fn host_rejects_an_invalid_owned_handle_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
+        let result = target.sb.call::<Vec<Bytes>>(
             "FuzzHostFunc",
             ("test:wit/host-resource#return-own", &99u32.to_le_bytes()),
         );
@@ -887,7 +891,7 @@ mod wit_test {
     fn host_rejects_an_invalid_borrowed_handle_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
+        let result = target.sb.call::<Vec<Bytes>>(
             "FuzzHostFunc",
             (
                 "test:wit/host-resource#[method]testresource.append-char",
@@ -909,7 +913,8 @@ mod wit_test {
         use hyperlight_host::{Sandbox, SandboxBuilder};
 
         use super::{
-            Arguments, Callable, ErrorCode, HyperlightError, ValueTuple, simple_guest_as_pathbuf,
+            Arguments, Bytes, Callable, ErrorCode, HyperlightError, ValueTuple,
+            simple_guest_as_pathbuf,
         };
 
         mod bindings {
@@ -978,7 +983,7 @@ mod wit_test {
                     _ => panic!("expected one byte argument"),
                 });
 
-                let result = self.0.call::<Vec<u8>>(
+                let result = self.0.call::<Vec<Bytes>>(
                     "FuzzHostFunc",
                     ("test:borrowed-resource/resources#consume", &handle),
                 );
@@ -1020,7 +1025,9 @@ mod wit_test {
             _func_name: &str,
             _args: impl Arguments,
         ) -> hyperlight_host::Result<Output> {
-            Ok(Output::from_value(self.0.clone().into_value())?)
+            Ok(Output::from_value(
+                vec![Bytes::from(self.0.clone())].into_value(),
+            )?)
         }
     }
 

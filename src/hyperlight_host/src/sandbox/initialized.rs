@@ -2053,7 +2053,7 @@ mod tests {
             // The guard-page backing is outside the guest allocator.
             let address = hyperlight_common::layout::scratch_transport_end_gpa();
             sandbox
-                .call::<Vec<u8>>("ReadMappedBuffer", (address, 4u64, true))
+                .call::<Vec<Bytes>>("ReadMappedBuffer", (address, 4u64, true))
                 .unwrap();
             assert!(matches!(
                 request(&mut sandbox, DebugMsg::AddSwBreakpoint(address)),
@@ -2081,7 +2081,7 @@ mod tests {
 
             // The guest maps this address, but the hypervisor has no backing for it.
             let error = sandbox
-                .call::<Vec<u8>>("ReadMappedBuffer", (0x1_0000_0000u64, 1u64, true))
+                .call::<Vec<Bytes>>("ReadMappedBuffer", (0x1_0000_0000u64, 1u64, true))
                 .unwrap_err();
             let stop = debugger.try_recv().unwrap_or_else(|receive_error| {
                 panic!("Missing crash stop: {receive_error:?}, guest error: {error:?}")
@@ -2429,8 +2429,9 @@ mod tests {
         unsafe { sbox.map_region(&region).unwrap() };
         let len = hyperlight_common::vmem::PAGE_SIZE as u64;
         let mapped = sbox
-            .call::<Vec<u8>>("ReadMappedBuffer", (guest_base, len, true))
-            .unwrap();
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (guest_base, len, true))
+            .unwrap()
+            .concat();
 
         let small = sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
 
@@ -2440,8 +2441,9 @@ mod tests {
         assert_virtq_attached(&sbox);
         assert_eq!(sbox.call::<i32>("GetStatic", ()).unwrap(), 42);
         let read = sbox
-            .call::<Vec<u8>>("ReadMappedBuffer", (guest_base, len, false))
-            .unwrap();
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (guest_base, len, false))
+            .unwrap()
+            .concat();
         assert_eq!(read, mapped);
     }
 
@@ -2849,8 +2851,9 @@ mod tests {
             sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
             assert_eq!(
                 sandbox
-                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
-                    .unwrap(),
+                    .call::<Vec<Bytes>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap()
+                    .concat(),
                 [0xff; 8]
             );
 
@@ -2861,8 +2864,9 @@ mod tests {
             assert_eq!(sandbox.mem_mgr.scratch_mem.base_addr() != base, replaces);
             assert_eq!(
                 sandbox
-                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
-                    .unwrap(),
+                    .call::<Vec<Bytes>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap()
+                    .concat(),
                 [0; 8]
             );
         }
@@ -2920,8 +2924,9 @@ mod tests {
                 assert_eq!(sandbox.status(), SandboxStatus::Ready);
                 assert_eq!(
                     sandbox
-                        .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
-                        .unwrap(),
+                        .call::<Vec<Bytes>>("ReadMappedBuffer", (gpa, 8u64, true))
+                        .unwrap()
+                        .concat(),
                     [0; 8]
                 );
                 assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
@@ -3231,7 +3236,10 @@ mod tests {
         assert!(sandbox.snapshot.is_some());
 
         let expected = vec![0x5a; 2 * hyperlight_common::vmem::PAGE_SIZE + 137];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", &expected).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
     }
 
@@ -3452,7 +3460,10 @@ mod tests {
         assert_eq!(sandbox.vm.get_root_pt().unwrap(), source_root);
 
         let expected = vec![0x3c; 24 * 1024];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", &expected).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
 
         let retained: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -3478,7 +3489,10 @@ mod tests {
         sandbox.restore(snapshot).unwrap();
 
         let expected = vec![0x3c; 24 * 1024];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", &expected).unwrap();
+        let actual = sandbox
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
 
         let retained: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -3505,7 +3519,10 @@ mod tests {
             Sandbox::from_snapshot(snapshot, crate::HostFunctions::default(), None).unwrap();
 
         let expected = vec![0x3c; 24 * 1024];
-        let actual: Vec<u8> = clone.call("EchoGuestVecBytes", &expected).unwrap();
+        let actual = clone
+            .call::<Vec<Bytes>>("EchoGuestVecBytes", &expected)
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected);
 
         let retained: Vec<Bytes> = clone.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -3609,12 +3626,13 @@ mod tests {
         }
 
         let _guard = map_mem.lock.try_read().unwrap();
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base as u64, expected.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(actual, expected);
     }
@@ -3772,7 +3790,7 @@ mod tests {
         unsafe { sbox.map_region(&region).unwrap() };
         assert_eq!(sbox.vm.get_mapped_regions().count(), 1);
         let orig_read = sbox
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3780,7 +3798,8 @@ mod tests {
                     true,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         // 3. Take snapshot 2 with 1 region mapped
         let snapshot2 = sbox.snapshot().unwrap();
@@ -3805,7 +3824,7 @@ mod tests {
 
         // Verify the region is the same
         let new_read = sbox
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3813,7 +3832,8 @@ mod tests {
                     false,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(new_read, orig_read);
     }
 
@@ -3883,7 +3903,7 @@ mod tests {
 
         // do_map=true installs the guest PTE for the region.
         let orig_read = source
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3891,7 +3911,8 @@ mod tests {
                     true,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         let snapshot = source.snapshot().unwrap();
 
@@ -3906,7 +3927,7 @@ mod tests {
         // Snapshot PTEs resolve to GPAs in the snapshot blob, so the
         // data is readable without re-mapping.
         let new_read = target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -3914,7 +3935,8 @@ mod tests {
                     false,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(new_read, orig_read);
     }
 
@@ -4488,8 +4510,9 @@ mod tests {
         assert!(after[free_start..free_end].iter().all(|&byte| byte == 0));
 
         let page = sandbox
-            .call::<Vec<u8>>("ReadMappedBuffer", (page_gva, page_size as u64, false))
-            .unwrap();
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (page_gva, page_size as u64, false))
+            .unwrap()
+            .concat();
         assert_eq!(page, vec![0; page_size]);
     }
 
@@ -5053,7 +5076,7 @@ mod tests {
         // SAFETY: `map_mem` is page-aligned and outlives every use of `target`.
         unsafe { target.map_region(&region).unwrap() };
         target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     guest_base as u64,
@@ -5061,7 +5084,8 @@ mod tests {
                     true,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         let cached_snapshot = target.snapshot().unwrap();
         let bad_snapshot = source.snapshot().unwrap();
         let err = target.restore(bad_snapshot);
@@ -5193,7 +5217,7 @@ mod tests {
         let source_region = region_for_memory(&source_mem, source_base, MemoryRegionFlags::READ);
         unsafe { source.map_region(&source_region).unwrap() };
         let orig_read = source
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     source_base as u64,
@@ -5201,7 +5225,8 @@ mod tests {
                     true,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         source.call::<i32>("AddToStatic", 9i32).unwrap();
         let snapshot = source.snapshot().unwrap();
 
@@ -5220,7 +5245,7 @@ mod tests {
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 9);
 
         let new_read = target
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (
                     source_base as u64,
@@ -5228,7 +5253,8 @@ mod tests {
                     false,
                 ),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(new_read, orig_read);
     }
 
@@ -5386,9 +5412,10 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn assert_gva_read_matches(sbox: &mut Sandbox, gva: u64, len: usize) {
         // Guest reads via its own page tables
-        let expected: Vec<u8> = sbox
-            .call("ReadMappedBuffer", (gva, len as u64, true))
-            .unwrap();
+        let expected = sbox
+            .call::<Vec<Bytes>>("ReadMappedBuffer", (gva, len as u64, true))
+            .unwrap()
+            .concat();
         assert_eq!(expected.len(), len);
 
         // Host reads by walking the same page tables
@@ -5504,12 +5531,13 @@ mod tests {
         );
 
         // Read the content back from the guest
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(
             actual, expected_bytes,
@@ -5602,18 +5630,20 @@ mod tests {
         sbox2.map_file_cow(&path, guest_base).unwrap();
 
         // Both should read the correct content
-        let actual1: Vec<u8> = sbox1
-            .call(
+        let actual1 = sbox1
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
-        let actual2: Vec<u8> = sbox2
-            .call(
+            .unwrap()
+            .concat();
+        let actual2 = sbox2
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(
             actual1, expected_bytes,
@@ -5656,12 +5686,13 @@ mod tests {
                 let guest_base: u64 = 0x1_0000_0000;
                 sbox.map_file_cow(&path, guest_base).unwrap();
 
-                let actual: Vec<u8> = sbox
-                    .call(
+                let actual = sbox
+                    .call::<Vec<Bytes>>(
                         "ReadMappedBuffer",
                         (guest_base, expected_bytes.len() as u64, true),
                     )
-                    .unwrap();
+                    .unwrap()
+                    .concat();
 
                 assert_eq!(actual, *expected_bytes);
             }));
@@ -5716,12 +5747,13 @@ mod tests {
         sbox.map_file_cow(&path, guest_base).unwrap();
 
         // Verify we can read it
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected_bytes);
 
         // 3. snapshot₂ — file mapped (data folded into snapshot)
@@ -5743,12 +5775,13 @@ mod tests {
             is_mapped,
             "Region should be mapped after restoring to snapshot₂"
         );
-        let actual2: Vec<u8> = sbox
-            .call(
+        let actual2 = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, false),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(
             actual2, expected_bytes,
             "Data should be intact after snapshot₂ restore"
@@ -5773,12 +5806,13 @@ mod tests {
         sbox.map_file_cow(&path, guest_base).unwrap();
 
         // Read the content to verify mapping works
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(actual, expected_bytes);
 
         // Take snapshot — folds file data into snapshot memory
@@ -5788,12 +5822,13 @@ mod tests {
         sbox.restore(snapshot).unwrap();
 
         // Data should still be readable from snapshot memory
-        let actual2: Vec<u8> = sbox
-            .call(
+        let actual2 = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, false),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
         assert_eq!(
             actual2, expected_bytes,
             "Data should be readable after restore from snapshot"
@@ -5829,12 +5864,13 @@ mod tests {
         let mut sbox = u_sbox.evolve().unwrap();
 
         // Verify the guest can read the mapped content.
-        let actual: Vec<u8> = sbox
-            .call(
+        let actual = sbox
+            .call::<Vec<Bytes>>(
                 "ReadMappedBuffer",
                 (guest_base, expected_bytes.len() as u64, true),
             )
-            .unwrap();
+            .unwrap()
+            .concat();
 
         assert_eq!(
             actual, expected_bytes,
@@ -6602,19 +6638,22 @@ mod tests {
                 .unwrap();
 
             assert_eq!(
-                sbox.call::<Vec<u8>>("ProbeReadableMSRs", (0u32, 4096u32))
+                sbox.call::<Vec<Bytes>>("ProbeReadableMSRs", (0u32, 4096u32))
                     .unwrap()
+                    .concat()
                     .len(),
                 512
             );
             assert_eq!(
-                sbox.call::<Vec<u8>>("ProbeReadableMSRs", (KERNEL_GS_BASE, 1u32))
-                    .unwrap(),
+                sbox.call::<Vec<Bytes>>("ProbeReadableMSRs", (KERNEL_GS_BASE, 1u32))
+                    .unwrap()
+                    .concat(),
                 vec![1]
             );
             assert_eq!(
-                sbox.call::<Vec<u8>>("ProbeReadableMSRs", (KVM_CUSTOM_MSR, 1u32))
-                    .unwrap(),
+                sbox.call::<Vec<Bytes>>("ProbeReadableMSRs", (KVM_CUSTOM_MSR, 1u32))
+                    .unwrap()
+                    .concat(),
                 vec![0]
             );
             assert!(!sbox.status().is_poisoned());
@@ -7185,9 +7224,10 @@ mod tests {
                 let window_end = *window.end();
                 for chunk_start in window.step_by(PROBE_CHUNK_SIZE as usize) {
                     let chunk_len = PROBE_CHUNK_SIZE.min(window_end - chunk_start + 1);
-                    let bitmap: Vec<u8> = sbox
-                        .call("ProbeReadableMSRs", (chunk_start, chunk_len))
-                        .unwrap();
+                    let bitmap = sbox
+                        .call::<Vec<Bytes>>("ProbeReadableMSRs", (chunk_start, chunk_len))
+                        .unwrap()
+                        .concat();
                     assert_eq!(bitmap.len(), chunk_len.div_ceil(8) as usize);
                     readable_msrs.extend((0..chunk_len).filter_map(|offset| {
                         let byte = bitmap[offset as usize / 8];

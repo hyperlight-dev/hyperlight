@@ -163,7 +163,7 @@ impl CpuVendor {
 
 /// Top-level Hyperlight snapshot config JSON. Lives at
 /// `blobs/sha256/<config-digest>` with media type
-/// `application/vnd.hyperlight.snapshot.config.v8+json`.
+/// `application/vnd.hyperlight.snapshot.config.v9+json`.
 ///
 /// In OCI terms this is the "image config" blob that the manifest's
 /// `config` descriptor points to. It describes the accompanying
@@ -292,7 +292,6 @@ enum ValueTypeRepr {
     Double,
     String,
     Bool,
-    VecBytes,
     ByteChunks,
     StreamReader,
 }
@@ -308,7 +307,6 @@ impl From<&ValueType> for ValueTypeRepr {
             ValueType::Double => Self::Double,
             ValueType::String => Self::String,
             ValueType::Bool => Self::Bool,
-            ValueType::VecBytes => Self::VecBytes,
             ValueType::ByteChunks => Self::ByteChunks,
             ValueType::StreamReader => Self::StreamReader,
         }
@@ -326,7 +324,6 @@ impl From<ValueTypeRepr> for ValueType {
             ValueTypeRepr::Double => Self::Double,
             ValueTypeRepr::String => Self::String,
             ValueTypeRepr::Bool => Self::Bool,
-            ValueTypeRepr::VecBytes => Self::VecBytes,
             ValueTypeRepr::ByteChunks => Self::ByteChunks,
             ValueTypeRepr::StreamReader => Self::StreamReader,
         }
@@ -696,13 +693,61 @@ mod tests {
             ValueType::Double,
             ValueType::String,
             ValueType::Bool,
-            ValueType::VecBytes,
             ValueType::ByteChunks,
             ValueType::StreamReader,
         ];
         for ty in variants {
             let back: ValueType = ValueTypeRepr::from(&ty).into();
             assert_eq!(back, ty, "value type {:?} did not round-trip", ty);
+        }
+    }
+
+    #[test]
+    fn value_types_are_stored_as_name_arrays() {
+        let def = HostFunctionDefinition::new(
+            "f".to_string(),
+            vec![ValueType::UInt, ValueType::Bool],
+            vec![ValueType::ByteChunks],
+        );
+        let json = serde_json::to_value(HostFunction::from(&def)).unwrap();
+
+        assert_eq!(
+            json["parameter_types"],
+            serde_json::json!(["u_int", "bool"])
+        );
+        assert_eq!(json["return_types"], serde_json::json!(["byte_chunks"]));
+
+        for (ty, name) in [
+            (ValueType::Int, "int"),
+            (ValueType::UInt, "u_int"),
+            (ValueType::Long, "long"),
+            (ValueType::ULong, "u_long"),
+            (ValueType::Float, "float"),
+            (ValueType::Double, "double"),
+            (ValueType::String, "string"),
+            (ValueType::Bool, "bool"),
+            (ValueType::ByteChunks, "byte_chunks"),
+            (ValueType::StreamReader, "stream_reader"),
+        ] {
+            let json = serde_json::to_value(ValueTypeRepr::from(&ty)).unwrap();
+            assert_eq!(json, name);
+        }
+    }
+
+    #[test]
+    fn unknown_value_type_names_are_rejected() {
+        for name in ["vec_bytes", "bytes", "nope"] {
+            let json = serde_json::json!({
+                "function_name": "f",
+                "parameter_types": [name],
+                "return_types": [],
+            });
+            let err = serde_json::from_value::<HostFunction>(json)
+                .err()
+                .expect("an unknown value type name must fail to load")
+                .to_string();
+
+            assert!(err.contains("unknown variant"), "got: {err}");
         }
     }
 

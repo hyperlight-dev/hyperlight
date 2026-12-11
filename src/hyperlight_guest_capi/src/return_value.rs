@@ -72,7 +72,7 @@ pub unsafe extern "C" fn hl_result_from_Bytes(data: *const u8, len: usize) -> Bo
         // SAFETY: callers provide `len` readable bytes.
         unsafe { core::slice::from_raw_parts(data, len) }.to_vec()
     };
-    Box::new(FfiReturnValue::vec_bytes(value))
+    Box::new(FfiReturnValue::bytes(value))
 }
 
 #[unsafe(no_mangle)]
@@ -136,13 +136,6 @@ pub extern "C" fn hl_get_host_return_value_as_String() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hl_get_host_return_value_as_VecBytes() -> Box<FfiVec> {
-    let vec_value: Vec<u8> = take_last_host_return();
-
-    Box::new(unsafe { FfiVec::from_vec(vec_value) })
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn hl_get_host_return_value_as_ByteChunks() -> *mut FfiByteChunks {
     let chunks: Vec<Bytes> = take_last_host_return();
 
@@ -157,4 +150,33 @@ pub extern "C" fn hl_get_host_return_value_as_ByteChunks() -> *mut FfiByteChunks
 pub unsafe extern "C" fn hl_free_byte_chunks(value: *mut FfiByteChunks) {
     // SAFETY: required by the caller.
     unsafe { OwnedFfiByteChunks::free(value) };
+}
+
+/// Join `value` into one owned buffer. This copies the bytes once.
+///
+/// # Safety
+///
+/// When `count` is nonzero, `chunks` must point to an aligned array of `count` initialized
+/// descriptors. Each descriptor with a nonzero `len` must point to `len` readable bytes. A
+/// zero `count` or `len` needs no valid pointer. The descriptor array and each span must lie
+/// within one allocation of at most `isize::MAX` bytes. The descriptors and bytes must stay
+/// readable and unchanged until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hl_byte_chunks_concat(value: FfiByteChunks) -> Box<FfiVec> {
+    // SAFETY: required by the caller.
+    let joined = unsafe { value.concat() };
+    // SAFETY: `hl_free_vec` reclaims the allocation.
+    Box::new(unsafe { FfiVec::from_vec(joined) })
+}
+
+/// # Safety
+///
+/// `value` must be null or a pointer returned by [`hl_byte_chunks_concat`]
+/// that has not already been freed. Its `data` and `len` must be unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hl_free_vec(value: *mut FfiVec) {
+    if !value.is_null() {
+        // SAFETY: required by the caller.
+        drop(unsafe { Box::from_raw(value).into_vec() });
+    }
 }

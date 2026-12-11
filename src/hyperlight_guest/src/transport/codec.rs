@@ -33,8 +33,7 @@ pub(super) fn decode_request(
 /// Decode one G2H host-function response, accepting a returned reader
 /// through `mux`.
 ///
-/// Contiguous byte values are flattened into `Vec<u8>`. Chunked values retain
-/// their transport-backed [`Bytes`] owners.
+/// Byte values keep their transport-backed [`Bytes`] owners.
 pub(super) fn decode_response(
     segments: Segments,
     cid: u32,
@@ -67,10 +66,6 @@ pub(super) fn recv_stream(control_len: u32, segments: Segments, mux: &mut Mux) -
 struct StreamSource(Segments);
 
 impl ExternalValueSource for StreamSource {
-    fn take_bytes(&mut self, length: usize) -> anyhow::Result<Vec<u8>> {
-        self.0.take_bytes(length)
-    }
-
     fn take_chunks(&mut self, length: usize) -> anyhow::Result<Vec<Bytes>> {
         let mut chunks = self.0.take_chunks(length)?;
 
@@ -203,7 +198,7 @@ mod tests {
             .into_inner()
             .unwrap();
         let [Value::ByteChunks(chunks)] = decoded.as_slice() else {
-            panic!("expected ByteChunks response");
+            panic!("expected bytes response");
         };
 
         assert_eq!(chunks.len(), 1);
@@ -280,7 +275,7 @@ mod tests {
         let decoded = decode_request(control_len, segments, &mut mux(Side::Guest)).unwrap();
         assert_eq!(decoded.function_name, "echo");
         let Value::ByteChunks(chunks) = decoded.parameters.into_iter().next().unwrap() else {
-            panic!("expected ByteChunks parameter");
+            panic!("expected bytes parameter");
         };
 
         assert_eq!(chunks.len(), 1);

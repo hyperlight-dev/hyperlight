@@ -14,7 +14,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::function_call::{FunctionCallType, OutgoingCall};
-use super::function_types::{FunctionCallResult, Value, ValueRef, ValueType, Values, smallvec};
+use super::function_types::{
+    Bytes, FunctionCallResult, Value, ValueRef, ValueType, Values, smallvec,
+};
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
@@ -78,7 +80,7 @@ fn function_call() {
         3,                   // parameter count
         0, 1,                // Int(-1), zigzag varint
         6, 2, b'h', b'i',    // String("hi")
-        8, 3, 0,             // ExternalBytes { length: 3, chunked: false }
+        8, 3,                // ExternalBytes { length: 3 }
     ];
     assert_wire_bytes("FunctionCall", encoded, &expected);
     assert_eq!(external_values.total_len(), 3);
@@ -114,6 +116,18 @@ fn function_result() {
     // Ok, 2 values, Int(1), Bool(true).
     assert_wire_bytes("FunctionCallResult::Ok pair", encoded, &[0, 2, 0, 2, 7, 1]);
     assert_eq!(external_values.total_len(), 0);
+
+    let bytes = FunctionCallResult::new(Ok(smallvec![Value::ByteChunks(vec![
+        Bytes::from_static(b"ab"),
+        Bytes::from_static(b"c"),
+    ])]));
+    let mut external_values = ExternalValues::new();
+    let encoded = bytes
+        .encode(&mut buffer, &mut external_values, &[])
+        .unwrap();
+    // Ok, 1 value, ExternalBytes { length: 3 }.
+    assert_wire_bytes("FunctionCallResult::Ok bytes", encoded, &[0, 1, 8, 3]);
+    assert_eq!(external_values.total_len(), 3);
 }
 
 #[test]
@@ -127,13 +141,7 @@ fn value_tags() {
         (WireValue::Double(0.0), 5),
         (WireValue::String(""), 6),
         (WireValue::Bool(false), 7),
-        (
-            WireValue::ExternalBytes {
-                length: 0,
-                chunked: false,
-            },
-            8,
-        ),
+        (WireValue::ExternalBytes { length: 0 }, 8),
         (
             WireValue::StreamReader(Transfer {
                 sid: StreamId::new(Side::Host, 1).unwrap(),
@@ -159,7 +167,6 @@ fn return_type_tags() {
         ValueType::Double,
         ValueType::String,
         ValueType::Bool,
-        ValueType::VecBytes,
         ValueType::ByteChunks,
         ValueType::StreamReader,
     ];

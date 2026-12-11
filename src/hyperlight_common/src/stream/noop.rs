@@ -173,7 +173,7 @@ mod tests {
         let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
 
         // A guest call to `f` returning (UInt, StreamReader), with no parameters.
-        let control = [1, b'f', 0, 2, 1, 10, 0];
+        let control = [1, b'f', 0, 2, 1, 9, 0];
 
         let err = FunctionCall::decode(&control, &mut Segments::default(), &mut mux)
             .err()
