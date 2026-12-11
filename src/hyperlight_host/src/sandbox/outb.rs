@@ -266,12 +266,17 @@ fn outb_virtq_call(
     let name = call.function_name;
     let args = call.parameters;
 
+    // Async host functions spawn their tasks on this sandbox through the scope.
+    // TODO: remove the scope with `spawn_host_task`.
+    let tasks = mem_mgr.host_tasks.enter();
+
     let result = host_funcs
         .try_lock()
         .map_err(|err| HandleOutbError::LockFailed(file!(), line!(), err.to_string()))?
         .call_host_function(&name, args)
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
 
+    drop(tasks);
     let result = FunctionCallResult::new(result);
     let resp_capacity = resp.capacity();
 
