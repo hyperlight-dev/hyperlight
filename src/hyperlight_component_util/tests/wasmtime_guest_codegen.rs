@@ -7,12 +7,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hyperlight_component_util::etypes::{
     Defined, ExternDesc, Handleable, ImportExport, IntWidth, TypeBound, Tyvar, Value,
 };
-use hyperlight_component_util::{emit, guest, host, rtypes, util};
+use hyperlight_component_util::{emit, guest, hl, host, rtypes, util};
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
 
 static TEMP_WASM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fixture_path(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+}
+
+/// Runs `f` in the state of wasmtime guest glue whose stream bridge is `crate::bridge`, and
+/// returns the code that `f` emits, pretty-printed in the body of a function.
+fn emit_wasmtime_glue(mut f: impl FnMut(&mut emit::State) -> TokenStream) -> String {
+    let mut glue = TokenStream::new();
+
+    emit::run_state(true, true, |s| {
+        s.stream_bridge = Some(quote! { crate::bridge });
+        glue = f(s);
+    });
+
+    let glue: syn::File =
+        syn::parse2(quote! { fn glue() { #glue; } }).expect("generated Rust should parse");
+    prettyplease::unparse(&glue)
 }
 
 fn encode_wit_fixture_to_wasm(path: &Path) -> PathBuf {
@@ -405,15 +422,14 @@ fn rtypes_rejects_futures_of_futures() {
 }
 
 #[test]
-#[should_panic(expected = "streams are not supported in wasmtime guest bindings")]
-fn wasmtime_guest_codegen_rejects_streams() {
-    util::read_wit_type(
+fn wasmtime_guest_codegen_maps_streams_to_bridge_readers() {
+    let generated = util::read_wit_type(
         util::WitSource::Inline(
             r#"
                 package test:streams;
 
                 world streams {
-                    export forward: func(s: stream<u8>) -> stream<u8>;
+                    export forward: func(contents: stream<u8>) -> stream<u8>;
                 }
             "#
             .to_string(),
@@ -421,23 +437,35 @@ fn wasmtime_guest_codegen_rejects_streams() {
         Some("streams".to_string()),
         |kebab_name, ct| {
             emit::run_state(true, true, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
                 rtypes::emit_toplevel(s, &kebab_name, ct);
-                guest::emit_toplevel(s, &kebab_name, ct);
             })
         },
     );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("r#contents: crate::bridge::StreamReader<u8>,"));
+    assert_eq!(
+        generated.matches("crate::bridge::StreamReader<u8>").count(),
+        2
+    );
+    assert!(!generated.contains("::hyperlight_common::stream::StreamReader"));
 }
 
 #[test]
-#[should_panic(expected = "futures are not supported in wasmtime guest bindings")]
-fn wasmtime_guest_codegen_rejects_futures() {
-    util::read_wit_type(
+fn wasmtime_guest_codegen_maps_futures_to_bridge_readers() {
+    let generated = util::read_wit_type(
         util::WitSource::Inline(
             r#"
                 package test:futures;
 
                 world futures {
-                    export forward: func(f: future<u8>) -> future<u8>;
+                    export forward: func(
+                        value: future<u32>,
+                        text: future<string>,
+                        done: future,
+                    ) -> future<u32>;
                 }
             "#
             .to_string(),
@@ -445,8 +473,94 @@ fn wasmtime_guest_codegen_rejects_futures() {
         Some("futures".to_string()),
         |kebab_name, ct| {
             emit::run_state(true, true, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
                 rtypes::emit_toplevel(s, &kebab_name, ct);
-                guest::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("r#value: crate::bridge::FutureReader<u32>,"));
+    assert!(generated.contains("r#text: crate::bridge::FutureReader<alloc::string::String>,"));
+    assert!(generated.contains("r#done: crate::bridge::FutureReader<()>,"));
+    assert_eq!(
+        generated
+            .matches("crate::bridge::FutureReader<u32>")
+            .count(),
+        2
+    );
+    assert!(!generated.contains("::hyperlight_common::future::FutureReader"));
+}
+
+#[test]
+fn rtypes_maps_streams_and_futures_to_bridge_readers() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(contents: stream<u8>, done: future<u32>) -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, false, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("r#contents: crate::bridge::StreamReader<u8>,"));
+    assert!(generated.contains("r#done: crate::bridge::FutureReader<u32>,"));
+    assert!(!generated.contains("::hyperlight_common::stream::StreamReader"));
+    assert!(!generated.contains("::hyperlight_common::future::FutureReader"));
+}
+
+#[test]
+#[should_panic(expected = "wasmtime guest streams and futures need a bridge")]
+fn wasmtime_guest_codegen_requires_a_bridge_for_stream_types() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(contents: stream<u8>) -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+}
+
+#[test]
+#[should_panic(expected = "only stream<u8> is supported")]
+fn wasmtime_guest_codegen_rejects_non_byte_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(s: stream<string>) -> stream<string>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
+                rtypes::emit_toplevel(s, &kebab_name, ct);
             })
         },
     );
@@ -528,9 +642,8 @@ fn rtypes_rejects_async_methods() {
 }
 
 #[test]
-#[should_panic(expected = "async functions are not supported in wasmtime guest bindings")]
-fn wasmtime_guest_codegen_rejects_async_functions() {
-    util::read_wit_type(
+fn wasmtime_guest_codegen_accepts_async_functions() {
+    let generated = util::read_wit_type(
         util::WitSource::Inline(
             r#"
                 package test:calls;
@@ -542,11 +655,78 @@ fn wasmtime_guest_codegen_rejects_async_functions() {
             .to_string(),
         ),
         Some("calls".to_string()),
-        |kebab_name, ct| {
-            emit::run_state(true, true, |s| {
-                rtypes::emit_toplevel(s, &kebab_name, ct);
-                guest::emit_toplevel(s, &kebab_name, ct);
-            })
-        },
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
     );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("fn r#add_one("));
+    assert!(generated.contains(") -> impl core::future::Future<"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_marshaled_streams() {
+    let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_marshal_param(s, format_ident!("contents"), &stream));
+
+    assert!(glue.contains(
+        "let contents_reader = crate::bridge::stream_to_hl(&mut __hl_bridge_cx, contents);"
+    ));
+    assert!(glue.contains("__hl_readers.push(contents_reader);"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_unmarshaled_streams() {
+    let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_param(s, format_ident!("contents"), &stream));
+
+    assert!(
+        glue.contains("(crate::bridge::stream_from_hl(&mut __hl_bridge_cx, contents_reader), 4)")
+    );
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_marshaled_futures() {
+    let future = Value::Future(Box::new(Some(Value::U(IntWidth::I32))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_marshal_param(s, format_ident!("value"), &future));
+
+    assert!(
+        glue.contains(
+            "let value_future = crate::bridge::future_to_hl(&mut __hl_bridge_cx, value);"
+        )
+    );
+    assert!(glue.contains("::hyperlight_common::future::FutureReader::into_stream_with("));
+    assert!(glue.contains("value_future,"));
+    assert!(glue.contains("__hl_readers.push(value_stream);"));
+    assert!(!glue.contains("stream_to_hl"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_unmarshaled_futures() {
+    let future = Value::Future(Box::new(Some(Value::U(IntWidth::I32))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_param(s, format_ident!("value"), &future));
+
+    assert!(glue.contains("crate::bridge::future_from_hl("));
+    assert!(glue.contains("&mut __hl_bridge_cx,"));
+    assert!(glue.contains("::hyperlight_common::future::FutureReader::from_stream_with("));
+    assert!(glue.contains("value_reader,"));
+    assert!(!glue.contains("stream_from_hl"));
+}
+
+#[test]
+#[should_panic(expected = "wasmtime guest streams and futures need a bridge")]
+fn wasmtime_guest_codegen_requires_a_bridge_to_marshal_streams() {
+    let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+
+    emit::run_state(true, true, |s| {
+        hl::emit_hl_marshal_param(s, format_ident!("contents"), &stream);
+    });
 }

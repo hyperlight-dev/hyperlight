@@ -421,25 +421,35 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             }
         }
         Value::Stream(_) => {
-            let index = format_ident!("{}_index", id);
-            let reader = format_ident!("{}_reader", id);
+            let (take, reader) = emit_hl_take_reader(&id);
+
+            // A stream bridge converts the Hyperlight reader to one of its module.
+            let reader = match emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::stream_from_hl(&mut __hl_bridge_cx, #reader) },
+                None => quote! { #reader },
+            };
+
             quote! {
-                let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                let Some(#reader) = __hl_readers.get_mut(#index as usize).and_then(::core::option::Option::take) else {
-                    panic!("invalid stream index {}", #index);
-                };
+                #take
                 (#reader, 4)
             }
         }
         Value::Future(vt) => {
             let decode = emit_future_decode(s, vt.as_ref().as_ref());
-            let bytes = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
-            let stream = emit_hl_unmarshal_value(s, id.clone(), &bytes);
-            let reader = format_ident!("{}_reader", id);
-            let used = format_ident!("{}_used", id);
+            let (take, reader) = emit_hl_take_reader(&id);
+            let future = quote! {
+                ::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode)
+            };
+
+            // A stream bridge converts the Hyperlight future to one of its module.
+            let future = match emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::future_from_hl(&mut __hl_bridge_cx, #future) },
+                None => future,
+            };
+
             quote! {
-                let (#reader, #used) = { #stream };
-                (::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode), #used)
+                #take
+                (#future, 4)
             }
         }
         Value::Var(tv, _) => {
@@ -764,21 +774,41 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
             }
         }
         Value::Stream(_) => {
-            let index = format_ident!("{}_index", id);
-            quote! {
-                let #index = __hl_readers.len();
-                __hl_readers.push(#id);
-                alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
+            // A stream bridge converts the reader of its module to a Hyperlight one.
+            if let Some(bridge) = emit_stream_bridge(s) {
+                let reader = format_ident!("{}_reader", id);
+                let push = emit_hl_push_reader(&reader);
+
+                quote! {
+                    let #reader = #bridge::stream_to_hl(&mut __hl_bridge_cx, #id);
+                    #push
+                }
+            } else {
+                emit_hl_push_reader(&id)
             }
         }
         Value::Future(vt) => {
-            let streamid = format_ident!("{}_stream", id);
-            let into_stream_with = emit_future_into_stream_with(s, id, vt.as_ref().as_ref());
-            let bytes = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
-            let stream = emit_hl_marshal_value(s, streamid.clone(), &bytes);
+            let stream = format_ident!("{}_stream", id);
+
+            // A stream bridge converts the future of its module to a Hyperlight one.
+            let (convert, future) = if let Some(bridge) = emit_stream_bridge(s) {
+                let future = format_ident!("{}_future", id);
+                let convert = quote! {
+                    let #future = #bridge::future_to_hl(&mut __hl_bridge_cx, #id);
+                };
+
+                (convert, future)
+            } else {
+                (TokenStream::new(), id)
+            };
+
+            let into_stream_with = emit_future_into_stream_with(s, future, vt.as_ref().as_ref());
+            let push = emit_hl_push_reader(&stream);
+
             quote! {
-                let #streamid = { #into_stream_with };
-                #stream
+                #convert
+                let #stream = { #into_stream_with };
+                #push
             }
         }
         Value::Var(tv, _) => {
@@ -920,6 +950,51 @@ pub fn emit_hl_unmarshal_readers() -> TokenStream {
             .map(::core::option::Option::Some)
             .collect::<alloc::vec::Vec<_>>();
     }
+}
+
+/// Emit code that pushes the Hyperlight reader named by `reader` to `__hl_readers`. The
+/// resultant token stream will be an expression which typechecks as `Vec<u8>`, the u32 index of
+/// the reader in the list.
+fn emit_hl_push_reader(reader: &Ident) -> TokenStream {
+    let index = format_ident!("{}_index", reader);
+
+    quote! {
+        let #index = __hl_readers.len();
+        __hl_readers.push(#reader);
+        alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
+    }
+}
+
+/// Emit statements that take the Hyperlight reader whose u32 index starts the slice named by
+/// `id` out of `__hl_readers`, and the name of the local they bind it to.
+///
+/// A slot holds its reader until the first take, so an index that is out of range or already
+/// taken panics.
+fn emit_hl_take_reader(id: &Ident) -> (TokenStream, Ident) {
+    let index = format_ident!("{}_index", id);
+    let reader = format_ident!("{}_reader", id);
+
+    let take = quote! {
+        let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+        let Some(#reader) = __hl_readers.get_mut(#index as usize).and_then(::core::option::Option::take) else {
+            panic!("invalid stream index {}", #index);
+        };
+    };
+
+    (take, reader)
+}
+
+/// Emit the path of the module that represents streams and futures in the glue being emitted, or
+/// `None` if the glue uses Hyperlight readers. See [`State::stream_bridge`].
+///
+/// The wasmtime guest glue cannot hand Hyperlight readers to Wasmtime, so it panics there when
+/// no bridge is set.
+pub(crate) fn emit_stream_bridge(s: &State) -> Option<TokenStream> {
+    if s.is_wasmtime_guest && s.stream_bridge.is_none() {
+        panic!("wasmtime guest streams and futures need a bridge");
+    }
+
+    s.stream_bridge.clone()
 }
 
 /// Emit an expression that turns the future reader `id` with payload `vt` into the reader of

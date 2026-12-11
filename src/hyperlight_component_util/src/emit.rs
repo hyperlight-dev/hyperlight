@@ -423,6 +423,28 @@ pub struct State<'a, 'b, M = Mod> {
     /// glue being emitted. Future codecs that outlive the call lock
     /// it through a `Weak`.
     pub rts_arc: Option<TokenStream>,
+    /// The path of a module that represents streams and futures in
+    /// the glue being emitted, for glue that hands them to another
+    /// runtime, such as Wasmtime in hyperlight-wasm. When it is set,
+    /// the bindings map `stream<u8>` to the module's
+    /// `StreamReader<u8>` and `future<T>` to its `FutureReader<T>`,
+    /// and marshaling converts them to and from Hyperlight readers.
+    /// The glue binds the state that the conversions need, such as a
+    /// Wasmtime store, mutably to `__hl_bridge_cx`, and each function
+    /// takes `&mut __hl_bridge_cx` and a reader:
+    ///
+    /// - `stream_to_hl` turns a `StreamReader<u8>` of the module into
+    ///   a Hyperlight one.
+    /// - `stream_from_hl` turns a Hyperlight `StreamReader<u8>` into
+    ///   one of the module.
+    /// - `future_to_hl` turns a `FutureReader<T>` of the module into a
+    ///   Hyperlight one.
+    /// - `future_from_hl` turns a Hyperlight `FutureReader<T>` into one
+    ///   of the module.
+    ///
+    /// The wasmtime guest glue cannot use Hyperlight readers, so it
+    /// needs a bridge for streams and futures.
+    pub stream_bridge: Option<TokenStream>,
 }
 
 /// Create a State with all of its &mut references pointing to
@@ -478,6 +500,7 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             colliding_import_names: HashSet::new(),
             cur_instance: None,
             rts_arc: None,
+            stream_bridge: None,
         }
     }
     pub fn clone<'c>(&'c mut self) -> State<'c, 'b, M> {
@@ -502,6 +525,7 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             colliding_import_names: self.colliding_import_names.clone(),
             cur_instance: self.cur_instance.clone(),
             rts_arc: self.rts_arc.clone(),
+            stream_bridge: self.stream_bridge.clone(),
         }
     }
     /// Resolve a type variable as far as possible: either this ends
