@@ -2,9 +2,11 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::cell::RefCell;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::{mem, ptr};
 
 use hyperlight_common::access::SyncHandle;
@@ -26,15 +28,72 @@ pub trait Callable {
 ///
 /// [`Sandbox`](crate::Sandbox) implements it with the `streams` feature.
 pub trait BlockOn: Callable + Sized {
-    /// Run the future that `work` returns to completion. The [`SyncHandle`] lends `self` to
-    /// the future while it is polled.
+    /// Drive the future that `work` returns until it completes. The [`SyncHandle`] lends `self`
+    /// to that future while it is polled.
+    fn run_until<T, E, F>(
+        &mut self,
+        work: impl FnOnce(SyncHandle<Self>) -> F,
+    ) -> impl Future<Output = std::result::Result<T, E>>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: From<crate::HyperlightError>;
+
+    /// Like [`run_until`](Self::run_until), but runs on this thread and parks it while the
+    /// drive waits.
     fn block_on<T, E, F>(
         &mut self,
         work: impl FnOnce(SyncHandle<Self>) -> F,
     ) -> std::result::Result<T, E>
     where
         F: Future<Output = std::result::Result<T, E>>,
-        E: From<crate::HyperlightError>;
+        E: From<crate::HyperlightError>,
+    {
+        park(self.run_until(work))
+    }
+}
+
+/// Wakes the thread that [`park`] runs on.
+struct BlockOnWaker {
+    /// The thread that parks while the future waits.
+    thread: Thread,
+    /// Set by each wake, so a future that consumes the thread's park token cannot lose a wake.
+    notified: AtomicBool,
+}
+
+impl Wake for BlockOnWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notified.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Poll `future` to completion on this thread, and park the thread until a wake after each
+/// pending poll.
+pub(crate) fn park<F: Future>(future: F) -> F::Output {
+    let wake = Arc::new(BlockOnWaker {
+        thread: thread::current(),
+        notified: AtomicBool::new(false),
+    });
+
+    let waker = Waker::from(Arc::clone(&wake));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+
+    loop {
+        wake.notified.swap(false, Ordering::Acquire);
+
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+
+        while !wake.notified.swap(false, Ordering::Acquire) {
+            thread::park();
+        }
+    }
 }
 
 /// A task that [`HostTasks`] polls.
@@ -44,7 +103,7 @@ type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///
 /// A `host_bindgen!` async host function returns a future at once, and spawns a task that runs
 /// the function and writes its result to the future. The sandbox holds the tasks. Its
-/// `block_on` polls them after its work, and a restore drops them.
+/// `run_until` polls them after its work, and a restore drops them.
 #[derive(Clone, Default)]
 pub(crate) struct HostTasks {
     queue: Arc<Mutex<Queue>>,
@@ -197,9 +256,6 @@ pub fn lock_table<T>(table: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::Wake;
-    use std::thread;
 
     use super::*;
 
