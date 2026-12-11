@@ -27,9 +27,10 @@
 //! variable `$HYPERLIGHT_COMPONENT_MACRO_DEBUG=/path/to/file.rs`,
 //! which will result in the generated code being written to that
 //! file. If the path contains `#`, it is replaced with the world
-//! name. The file is written for inspection only: the macro still
-//! expands to the tokens it generated, so multiple invocations in
-//! one crate do not overwrite each other's expansions.
+//! name. The macro expands to an `include!` of that file, so a
+//! debugger can set breakpoints in the generated code; a hash of the
+//! tokens goes before the extension, so multiple invocations in one
+//! crate do not overwrite each other's expansions.
 //!
 //! The macros also can be configured to output a great deal of debug
 //! information about the internal elaboration and codegen
@@ -92,10 +93,9 @@ pub fn guest_bindgen(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
             // Emit the host/guest function registrations
             guest::emit_toplevel(s, &kebab_name, ct);
         });
-        // Use util::emit_decls() to choose between emitting the token
-        // stream directly and emitting an include!() pointing at a
-        // temporary file, depending on whether the user has requested
-        // a debug temporary file be created.
+        // util::emit_decls() emits the tokens directly, or writes a
+        // temporary file and emits an include!() of it when the user
+        // has requested a debug file.
         util::emit_decls(decls, &kebab_name).into()
     })
 }
