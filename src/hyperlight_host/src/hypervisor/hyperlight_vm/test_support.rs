@@ -293,6 +293,11 @@ impl VirtualMachine for FaultInjectingVirtualMachine {
 }
 
 impl HyperlightVm {
+    /// The number of hypervisor memory slots allocated and not freed.
+    pub(crate) fn used_slot_count(&self) -> usize {
+        self.next_slot as usize - self.freed_slots.len()
+    }
+
     pub(crate) fn inject_vm_faults(
         &mut self,
         operations: impl IntoIterator<Item = VmOperation>,
