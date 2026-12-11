@@ -31,6 +31,7 @@ static class WitTests
         Composites(component.Roundtrip);
         HostArguments(component.Roundtrip);
         Resources(component.TestHostResource, host);
+        GuestDropsOwnedResource(component.TestHostResource, resources);
         WorldFunctions(component);
         DisposeDuringCall();
         // A trap can leave the sandbox unusable, so it runs last.
@@ -208,6 +209,14 @@ static class WitTests
         var returned = t.TestReturns();
         Check.True(ReferenceEquals(returned, r), "returned to the host");
         Check.True(r.ToString() == "strabc c", "passed in and out");
+    }
+
+    private static void GuestDropsOwnedResource(TestHostResourceExports guest, TestResources resources)
+    {
+        var table = resources.Test_Wit_HostResource_Testresource;
+        var before = table.Count;
+        guest.TestDropsOwn(new Resource("drop", new UnicodeScalar('d')));
+        Check.True(table.Count == before, "guest drop removes the owned handle from the host table");
     }
 
     // The sandbox is freed when the call that disposed it returns.
