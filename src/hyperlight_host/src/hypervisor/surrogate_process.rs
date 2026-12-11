@@ -6,16 +6,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use tracing::{Span, instrument};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Memory::{
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFileNuma2, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
-    PAGE_READONLY, PAGE_READWRITE, UNMAP_VIEW_OF_FILE_FLAGS, UnmapViewOfFile2, VirtualProtectEx,
-};
-use windows::Win32::System::SystemServices::NUMA_NO_PREFERRED_NODE;
 
 use super::surrogate_process_manager::get_surrogate_process_manager;
 use super::wrappers::HandleWrapper;
 use crate::HyperlightError::WindowsAPIError;
+use crate::bindings::{
+    HANDLE, MapViewOfFileNuma2, NUMA_NO_PREFERRED_NODE, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, UnmapViewOfFile2, VirtualProtectEx,
+};
 use crate::mem::memory_region::SurrogateMapping;
 use crate::{Result, log_then_return};
 
@@ -109,15 +107,15 @@ impl SurrogateProcess {
                         handle.into(),
                         self.process_handle.into(),
                         0,
-                        None,
+                        std::ptr::null_mut(),
                         bytes_to_map,
                         0,
-                        page_protection.0,
+                        page_protection as u32,
                         NUMA_NO_PREFERRED_NODE,
                     )
                 };
 
-                if surrogate_base.Value.is_null() {
+                if surrogate_base.is_null() {
                     log_then_return!(
                         "MapViewOfFileNuma2 failed: {:?}",
                         std::io::Error::last_os_error()
@@ -128,20 +126,21 @@ impl SurrogateProcess {
                 // File-backed read-only mappings do not need guard pages
                 // because the host does not write to them.
                 if *mapping == SurrogateMapping::SandboxMemory {
-                    let mut unused_out_old_prot_flags = PAGE_PROTECTION_FLAGS(0);
+                    let mut unused_out_old_prot_flags = 0;
 
                     // the first page of the raw_size is the guard page
-                    let first_guard_page_start = surrogate_base.Value;
+                    let first_guard_page_start = surrogate_base;
                     if let Err(e) = unsafe {
                         VirtualProtectEx(
                             self.process_handle.into(),
                             first_guard_page_start,
                             page_size::get(),
-                            PAGE_NOACCESS,
+                            PAGE_NOACCESS as u32,
                             &mut unused_out_old_prot_flags,
                         )
+                        .ok()
                     } {
-                        self.unmap_helper(surrogate_base.Value);
+                        self.unmap_helper(surrogate_base);
                         log_then_return!(WindowsAPIError(e.clone()));
                     }
 
@@ -153,21 +152,22 @@ impl SurrogateProcess {
                             self.process_handle.into(),
                             last_guard_page_start,
                             page_size::get(),
-                            PAGE_NOACCESS,
+                            PAGE_NOACCESS as u32,
                             &mut unused_out_old_prot_flags,
                         )
+                        .ok()
                     } {
-                        self.unmap_helper(surrogate_base.Value);
+                        self.unmap_helper(surrogate_base);
                         log_then_return!(WindowsAPIError(e.clone()));
                     }
                 }
 
                 ve.insert(HandleMapping {
                     use_count: 1,
-                    surrogate_base: surrogate_base.Value,
+                    surrogate_base,
                     mapping_type: *mapping,
                 });
-                Ok(surrogate_base.Value)
+                Ok(surrogate_base)
             }
         }
     }
@@ -199,17 +199,9 @@ impl SurrogateProcess {
     }
 
     fn unmap_helper(&self, surrogate_base: *mut c_void) {
-        let memory_mapped_view_address = MEMORY_MAPPED_VIEW_ADDRESS {
-            Value: surrogate_base,
-        };
-        let flags = UNMAP_VIEW_OF_FILE_FLAGS(0);
-        if let Err(e) = unsafe {
-            UnmapViewOfFile2(
-                self.process_handle.into(),
-                memory_mapped_view_address,
-                flags,
-            )
-        } {
+        if let Err(e) =
+            unsafe { UnmapViewOfFile2(self.process_handle.into(), surrogate_base, 0).ok() }
+        {
             tracing::error!(
                 "Failed to free surrogate process resources (UnmapViewOfFile2 failed): {:?}",
                 e

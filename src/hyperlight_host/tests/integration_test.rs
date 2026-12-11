@@ -2011,10 +2011,9 @@ fn memory_region_types_are_publicly_accessible() {
     {
         use hyperlight_host::hypervisor::wrappers::HandleWrapper;
         use hyperlight_host::mem::memory_region::HostRegionBase;
-        use windows::Win32::Foundation::HANDLE;
 
         let host_base = HostRegionBase {
-            from_handle: HandleWrapper::from(HANDLE(std::ptr::null_mut())),
+            from_handle: HandleWrapper::from(std::ptr::null_mut::<std::ffi::c_void>()),
             handle_base: 0x1000,
             handle_size: 0x1000,
             offset: 0,

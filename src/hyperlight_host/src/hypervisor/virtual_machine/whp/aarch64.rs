@@ -4,8 +4,7 @@
 //! Windows Hypervisor Platform (WHP) backend for AArch64.
 //!
 //! This module provides the [`VirtualMachine`] trait implementation using the
-//! WHP APIs on Windows ARM64 systems. Because the `windows` crate does not yet
-//! expose ARM64 WHP structures, we define our own FFI bindings derived from
+//! WHP APIs on Windows ARM64 systems. ARM64-specific structures are defined from
 //! the Windows SDK header `WinHvPlatformDefs.h` (10.0.26100.0).
 
 use std::os::raw::c_void;
@@ -17,11 +16,11 @@ use hyperlight_common::layout::{
     WHP_GICD_BASE_GPA, WHP_GICR_BASE_GPA, WHP_GITS_TRANSLATOR_BASE_GPA,
 };
 use hyperlight_common::outb::VmAction;
-use windows::Win32::System::Hypervisor::*;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows_core::s;
 use windows_result::HRESULT;
 
 use super::release_file_mapping;
+use crate::bindings::*;
 use crate::hypervisor::regs::whp_reg::*;
 use crate::hypervisor::regs::{
     CommonDebugRegs, CommonFpu, CommonRegisters, CommonSpecialRegisters,
@@ -43,11 +42,9 @@ use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 // ARM64 WHP FFI bindings
 //
 // These are manually translated from WinHvPlatformDefs.h (Windows SDK 10.0.26100.0)
-// because the `windows` crate does not expose ARM64 WHP types.
 // ============================================================================
 
-const WHV_PARTITION_PROPERTY_CODE_ARM64_IC_PARAMETERS: WHV_PARTITION_PROPERTY_CODE =
-    WHV_PARTITION_PROPERTY_CODE(0x00001012);
+const WHV_PARTITION_PROPERTY_CODE_ARM64_IC_PARAMETERS: WHV_PARTITION_PROPERTY_CODE = 0x00001012;
 
 #[repr(C)]
 struct Arm64IcGicV3Parameters {
@@ -136,22 +133,15 @@ impl Drop for WhpPartitionPermit {
 /// ARM64 WHP exit reasons (from the SDK header under `_ARM64_`).
 #[allow(dead_code)]
 mod arm64_exit_reasons {
-    use windows::Win32::System::Hypervisor::WHV_RUN_VP_EXIT_REASON;
+    use crate::bindings::WHV_RUN_VP_EXIT_REASON;
 
-    pub const WHV_EXIT_REASON_NONE: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0x00000000u32 as i32);
-    pub const WHV_EXIT_REASON_UNMAPPED_GPA: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0x80000000u32 as i32);
-    pub const WHV_EXIT_REASON_GPA_INTERCEPT: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0x80000001u32 as i32);
-    pub const WHV_EXIT_REASON_UNRECOVERABLE: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0x80000021u32 as i32);
-    pub const WHV_EXIT_REASON_INVALID_VP_REGISTER: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0x80000020u32 as i32);
-    pub const WHV_EXIT_REASON_ARM64_RESET: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0x8001000cu32 as i32);
-    pub const WHV_EXIT_REASON_CANCELLED: WHV_RUN_VP_EXIT_REASON =
-        WHV_RUN_VP_EXIT_REASON(0xFFFFFFFFu32 as i32);
+    pub const WHV_EXIT_REASON_NONE: WHV_RUN_VP_EXIT_REASON = 0x00000000u32 as i32;
+    pub const WHV_EXIT_REASON_UNMAPPED_GPA: WHV_RUN_VP_EXIT_REASON = 0x80000000u32 as i32;
+    pub const WHV_EXIT_REASON_GPA_INTERCEPT: WHV_RUN_VP_EXIT_REASON = 0x80000001u32 as i32;
+    pub const WHV_EXIT_REASON_UNRECOVERABLE: WHV_RUN_VP_EXIT_REASON = 0x80000021u32 as i32;
+    pub const WHV_EXIT_REASON_INVALID_VP_REGISTER: WHV_RUN_VP_EXIT_REASON = 0x80000020u32 as i32;
+    pub const WHV_EXIT_REASON_ARM64_RESET: WHV_RUN_VP_EXIT_REASON = 0x8001000cu32 as i32;
+    pub const WHV_EXIT_REASON_CANCELLED: WHV_RUN_VP_EXIT_REASON = 0xFFFFFFFFu32 as i32;
 }
 
 /// ARM64 WHP exit context layout.
@@ -290,8 +280,9 @@ pub(crate) fn is_hypervisor_present() -> bool {
             WHvCapabilityCodeHypervisorPresent,
             &mut capability as *mut _ as *mut c_void,
             std::mem::size_of::<WHV_CAPABILITY>() as u32,
-            None,
+            std::ptr::null_mut(),
         )
+        .ok()
     } {
         Ok(_) => unsafe { capability.HypervisorPresent.as_bool() },
         Err(_) => {
@@ -308,8 +299,9 @@ pub(crate) fn is_hypervisor_present() -> bool {
             WHvCapabilityCodeFeatures,
             &mut capability as *mut _ as *mut c_void,
             std::mem::size_of::<WHV_CAPABILITY>() as u32,
-            None,
+            std::ptr::null_mut(),
         )
+        .ok()
     } {
         Ok(_) => unsafe { capability.Features.AsUINT64 & ARM64_SUPPORT_BIT != 0 },
         Err(error) => {
@@ -353,7 +345,10 @@ impl WhpVm {
         };
 
         let partition = unsafe {
-            let p = WHvCreatePartition().map_err(|e| CreateVmError::CreateVmFd(e.into()))?;
+            let mut p = std::ptr::null_mut();
+            WHvCreatePartition(&mut p)
+                .ok()
+                .map_err(|e| CreateVmError::CreateVmFd(e.into()))?;
             let mut vcpu_created = false;
             let setup_result = (|| {
                 WHvSetPartitionProperty(
@@ -362,6 +357,7 @@ impl WhpVm {
                     &NUM_CPU as *const _ as *const _,
                     std::mem::size_of_val(&NUM_CPU) as _,
                 )
+                .ok()
                 .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))?;
 
                 WHvSetPartitionProperty(
@@ -370,10 +366,14 @@ impl WhpVm {
                     &ARM64_IC_PARAMETERS as *const _ as *const _,
                     std::mem::size_of_val(&ARM64_IC_PARAMETERS) as _,
                 )
+                .ok()
                 .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))?;
 
-                WHvSetupPartition(p).map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+                WHvSetupPartition(p)
+                    .ok()
+                    .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
                 WHvCreateVirtualProcessor(p, 0, 0)
+                    .ok()
                     .map_err(|e| CreateVmError::CreateVcpuFd(e.into()))?;
                 vcpu_created = true;
 
@@ -382,14 +382,15 @@ impl WhpVm {
                     Reg64: WHP_GICR_BASE_GPA,
                 })];
                 WHvSetVirtualProcessorRegisters(p, 0, names.as_ptr(), 1, values.as_ptr().cast())
+                    .ok()
                     .map_err(|e| CreateVmError::InitializeVm(e.into()))
             })();
 
             if let Err(error) = setup_result {
-                if vcpu_created && let Err(cleanup_error) = WHvDeleteVirtualProcessor(p, 0) {
+                if vcpu_created && let Err(cleanup_error) = WHvDeleteVirtualProcessor(p, 0).ok() {
                     tracing::error!("Failed to delete virtual processor: {cleanup_error:?}");
                 }
-                if let Err(cleanup_error) = WHvDeletePartition(p) {
+                if let Err(cleanup_error) = WHvDeletePartition(p).ok() {
                     tracing::error!("Failed to delete partition: {cleanup_error:?}");
                 }
                 return Err(error);
@@ -433,6 +434,7 @@ impl WhpVm {
                 N as u32,
                 values.as_mut_ptr().cast(),
             )
+            .ok()
             .map_err(HypervisorError::from)?;
         }
         Ok(values)
@@ -451,6 +453,7 @@ impl WhpVm {
                 N as u32,
                 values.as_ptr().cast(),
             )
+            .ok()
             .map_err(HypervisorError::from)?;
         }
         Ok(())
@@ -540,6 +543,7 @@ impl VirtualMachine for WhpVm {
                 region.guest_region.start as u64,
                 region.guest_region.len() as u64,
             )
+            .ok()
             .map_err(|e| {
                 UnmapMemoryError::Hypervisor(super::super::HypervisorError::WindowsError(e))
             })?;
@@ -577,6 +581,7 @@ impl VirtualMachine for WhpVm {
                 &mut exit_context as *mut _ as *mut c_void,
                 std::mem::size_of::<Arm64ExitContext>() as u32,
             )
+            .ok()
             .map_err(|e| RunVcpuError::Unknown(e.into()))?;
         }
 
@@ -652,7 +657,7 @@ impl VirtualMachine for WhpVm {
             }
             other => Ok(VmExit::Unknown(format!(
                 "Unknown WHP ARM64 exit reason: {:#x}",
-                other.0 as u32
+                other as u32
             ))),
         }
     }
@@ -660,7 +665,7 @@ impl VirtualMachine for WhpVm {
     fn regs(&self) -> Result<CommonRegisters, RegisterError> {
         // Get all 31 GP regs + PC + SP + PSTATE in one batch
         const COUNT: usize = 31 + 3; // X0..X30, PC, SP, PSTATE
-        let mut names = [WHV_REGISTER_NAME(0); COUNT];
+        let mut names = [0; COUNT];
         for i in 0..31u32 {
             names[i as usize] = xreg(i);
         }
@@ -685,7 +690,7 @@ impl VirtualMachine for WhpVm {
 
     fn set_regs(&mut self, regs: &CommonRegisters) -> Result<(), RegisterError> {
         const COUNT: usize = 31 + 3;
-        let mut names = [WHV_REGISTER_NAME(0); COUNT];
+        let mut names = [0; COUNT];
         let mut values: [Align16<WHV_REGISTER_VALUE>; COUNT] = unsafe { core::mem::zeroed() };
 
         for i in 0..31u32 {
@@ -707,7 +712,7 @@ impl VirtualMachine for WhpVm {
 
     fn fpu(&self) -> Result<CommonFpu, RegisterError> {
         const COUNT: usize = 34;
-        let mut names = [WHV_REGISTER_NAME(0); COUNT];
+        let mut names = [0; COUNT];
         for i in 0..32u32 {
             names[i as usize] = qreg(i);
         }
@@ -729,7 +734,7 @@ impl VirtualMachine for WhpVm {
 
     fn set_fpu(&mut self, fpu: &CommonFpu) -> Result<(), RegisterError> {
         const COUNT: usize = 34;
-        let mut names = [WHV_REGISTER_NAME(0); COUNT];
+        let mut names = [0; COUNT];
         let mut values: [Align16<WHV_REGISTER_VALUE>; COUNT] = unsafe { core::mem::zeroed() };
         for i in 0..32u32 {
             let value = fpu.v[i as usize];
@@ -849,6 +854,7 @@ impl VirtualMachine for WhpVm {
                 1,
                 values.as_ptr().cast(),
             )
+            .ok()
             .map_err(|e| ResetVcpuError::Hypervisor(e.into()))?;
         }
         Ok(())
@@ -867,10 +873,10 @@ impl Drop for WhpVm {
         }
 
         unsafe {
-            if let Err(e) = WHvDeleteVirtualProcessor(self.partition, 0) {
+            if let Err(e) = WHvDeleteVirtualProcessor(self.partition, 0).ok() {
                 tracing::error!("Failed to delete virtual processor: {e:?}");
             }
-            if let Err(e) = WHvDeletePartition(self.partition) {
+            if let Err(e) = WHvDeletePartition(self.partition).ok() {
                 tracing::error!("Failed to delete partition: {e:?}");
             }
         }
@@ -882,17 +888,19 @@ impl Drop for WhpVm {
 // ============================================================================
 
 unsafe fn try_load_whv_reset_partition() -> Result<WhvResetPartitionFn, windows_result::Error> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows::core::s;
+    use crate::bindings::{GetModuleHandleA, GetProcAddress};
 
-    let module = unsafe { GetModuleHandleA(s!("winhvplatform.dll")) }?;
+    let module = unsafe { GetModuleHandleA(s!("winhvplatform.dll")) };
+    if module.is_null() {
+        return Err(windows_result::Error::from_thread());
+    }
     let proc = unsafe { GetProcAddress(module, s!("WHvResetPartition")) };
     proc.map(|function| unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, WhvResetPartitionFn>(function)
     })
     .ok_or_else(|| {
         windows_result::Error::new(
-            HRESULT::from_win32(127),
+            windows_result::WIN32_ERROR(127).to_hresult(), // ERROR_PROC_NOT_FOUND
             "Failed to find WHvResetPartition in winhvplatform.dll",
         )
     })
@@ -900,7 +908,7 @@ unsafe fn try_load_whv_reset_partition() -> Result<WhvResetPartitionFn, windows_
 
 type WhvMapGpaRange2Fn = unsafe extern "system" fn(
     WHV_PARTITION_HANDLE,
-    windows::Win32::Foundation::HANDLE,
+    crate::bindings::HANDLE,
     *const c_void,
     u64,
     u64,
@@ -908,17 +916,19 @@ type WhvMapGpaRange2Fn = unsafe extern "system" fn(
 ) -> HRESULT;
 
 unsafe fn try_load_whv_map_gpa_range2() -> Result<WhvMapGpaRange2Fn, windows_result::Error> {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    use windows::core::s;
+    use crate::bindings::{GetModuleHandleA, GetProcAddress};
 
-    let module = unsafe { GetModuleHandleA(s!("winhvplatform.dll")) }?;
+    let module = unsafe { GetModuleHandleA(s!("winhvplatform.dll")) };
+    if module.is_null() {
+        return Err(windows_result::Error::from_thread());
+    }
     let proc = unsafe { GetProcAddress(module, s!("WHvMapGpaRange2")) };
     proc.map(|function| unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, WhvMapGpaRange2Fn>(function)
     })
     .ok_or_else(|| {
         windows_result::Error::new(
-            HRESULT::from_win32(127),
+            windows_result::WIN32_ERROR(127).to_hresult(), // ERROR_PROC_NOT_FOUND
             "Failed to find WHvMapGpaRange2 in winhvplatform.dll",
         )
     })

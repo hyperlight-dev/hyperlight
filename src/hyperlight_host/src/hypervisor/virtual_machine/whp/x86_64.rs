@@ -9,13 +9,11 @@ use hyperlight_common::outb::VmAction;
 use tracing::Span;
 #[cfg(feature = "trace_guest")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use windows::Win32::Foundation::{FreeLibrary, HANDLE};
-use windows::Win32::System::Hypervisor::*;
-use windows::Win32::System::LibraryLoader::*;
-use windows::core::s;
-use windows_result::HRESULT;
+use windows_core::s;
+use windows_result::{HRESULT, WIN32_ERROR};
 
 use super::release_file_mapping;
+use crate::bindings::*;
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{DebugError, DebuggableVm};
 use crate::hypervisor::regs::{
@@ -46,15 +44,15 @@ use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 #[allow(dead_code)] // Will be used for runtime hypervisor detection
 pub(crate) fn is_hypervisor_present() -> bool {
     let mut capability: WHV_CAPABILITY = Default::default();
-    let written_size: Option<*mut u32> = None;
 
     match unsafe {
         WHvGetCapability(
             WHvCapabilityCodeHypervisorPresent,
             &mut capability as *mut _ as *mut c_void,
             std::mem::size_of::<WHV_CAPABILITY>() as u32,
-            written_size,
+            std::ptr::null_mut(),
         )
+        .ok()
     } {
         Ok(_) => unsafe { capability.HypervisorPresent.as_bool() },
         Err(_) => {
@@ -277,13 +275,17 @@ impl WhpVm {
             #[cfg(feature = "hw-interrupts")]
             Self::check_lapic_emulation_support()?;
 
-            let p = WHvCreatePartition().map_err(|e| CreateVmError::CreateVmFd(e.into()))?;
+            let mut p = std::ptr::null_mut();
+            WHvCreatePartition(&mut p)
+                .ok()
+                .map_err(|e| CreateVmError::CreateVmFd(e.into()))?;
             WHvSetPartitionProperty(
                 p,
                 WHvPartitionPropertyCodeProcessorCount,
                 &NUM_CPU as *const _ as *const _,
                 std::mem::size_of_val(&NUM_CPU) as _,
             )
+            .ok()
             .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))?;
 
             Self::disable_tsc_adjust(p)?;
@@ -291,8 +293,11 @@ impl WhpVm {
             #[cfg(feature = "hw-interrupts")]
             Self::enable_lapic_emulation(p)?;
 
-            WHvSetupPartition(p).map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+            WHvSetupPartition(p)
+                .ok()
+                .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
             WHvCreateVirtualProcessor(p, 0, 0)
+                .ok()
                 .map_err(|e| CreateVmError::CreateVcpuFd(e.into()))?;
 
             #[cfg(feature = "hw-interrupts")]
@@ -341,8 +346,9 @@ impl WhpVm {
                 WHvPartitionPropertyCodeProcessorFeaturesBanks,
                 &mut banks as *mut _ as *mut c_void,
                 size,
-                None,
+                std::ptr::null_mut(),
             )
+            .ok()
             .map_err(|e| CreateVmError::GetPartitionProperty(e.into()))?;
             banks.Anonymous.AsUINT64[1] &= !TSC_ADJUST_SUPPORT;
             WHvSetPartitionProperty(
@@ -351,6 +357,7 @@ impl WhpVm {
                 &banks as *const _ as *const c_void,
                 size,
             )
+            .ok()
             .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))
         }
     }
@@ -371,6 +378,7 @@ impl WhpVm {
                 names.len() as u32,
                 values.as_mut_ptr() as *mut WHV_REGISTER_VALUE,
             )
+            .ok()
         }
     }
 
@@ -390,6 +398,7 @@ impl WhpVm {
                 names.len() as u32,
                 values.as_ptr() as *const WHV_REGISTER_VALUE, // Casting Align16 away
             )
+            .ok()
         }
     }
 }
@@ -429,6 +438,7 @@ impl VirtualMachine for WhpVm {
                         region.guest_region.len() as u64,
                         flags,
                     )
+                    .ok()
                 };
                 if let Err(e) = res {
                     return Err(MapMemoryError::Hypervisor(HypervisorError::WindowsError(e)));
@@ -504,6 +514,7 @@ impl VirtualMachine for WhpVm {
                 region.guest_region.start as u64,
                 region.guest_region.len() as u64,
             )
+            .ok()
             .map_err(|e| UnmapMemoryError::Hypervisor(HypervisorError::WindowsError(e)))?;
         }
         if let Some(surrogate) = &mut self.surrogate_process {
@@ -553,6 +564,7 @@ impl VirtualMachine for WhpVm {
                     &mut exit_context as *mut _ as *mut c_void,
                     std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
                 )
+                .ok()
                 .map_err(|e| RunVcpuError::Unknown(e.into()))?;
             }
 
@@ -632,11 +644,10 @@ impl VirtualMachine for WhpVm {
                 WHvRunVpExitReasonMemoryAccess => {
                     let gpa = unsafe { exit_context.Anonymous.MemoryAccess.Gpa };
                     let access_info = unsafe {
-                        WHV_MEMORY_ACCESS_TYPE(
-                            (exit_context.Anonymous.MemoryAccess.AccessInfo.AsUINT32 & 0b11) as i32,
-                        )
+                        (exit_context.Anonymous.MemoryAccess.AccessInfo.AsUINT32 & 0b11)
+                            as WHV_MEMORY_ACCESS_TYPE
                     };
-                    let access_info = MemoryRegionFlags::try_from(access_info)
+                    let access_info = MemoryRegionFlags::try_from_whp_access_type(access_info)
                         .map_err(|_| RunVcpuError::ParseGpaAccessInfo)?;
                     return match access_info {
                         MemoryRegionFlags::READ => Ok(VmExit::MmioRead(gpa)),
@@ -667,11 +678,11 @@ impl VirtualMachine for WhpVm {
                         exception: exception.ExceptionType as u32,
                     });
                 }
-                WHV_RUN_VP_EXIT_REASON(_) => {
+                _ => {
                     let rip = exit_context.VpContext.Rip;
                     tracing::error!(
                         "WHP unknown exit reason {}: RIP={:#x}",
-                        exit_context.ExitReason.0,
+                        exit_context.ExitReason,
                         rip,
                     );
                     if let Ok(regs) = self.regs() {
@@ -693,7 +704,7 @@ impl VirtualMachine for WhpVm {
                     }
                     return Ok(VmExit::Unknown(format!(
                         "Unknown exit reason '{}' at RIP={:#x}",
-                        exit_context.ExitReason.0, rip
+                        exit_context.ExitReason, rip
                     )));
                 }
             }
@@ -902,11 +913,12 @@ impl VirtualMachine for WhpVm {
                 0,
                 &mut buffer_size_needed,
             )
+            .ok()
         };
 
         // Expect insufficient buffer error; any other error is unexpected
         if let Err(e) = result
-            && e.code() != windows::Win32::Foundation::WHV_E_INSUFFICIENT_BUFFER
+            && e.code() != WHV_E_INSUFFICIENT_BUFFER
         {
             return Err(RegisterError::GetXsave(e.into()));
         }
@@ -924,6 +936,7 @@ impl VirtualMachine for WhpVm {
                 buffer_size_needed,
                 &mut written_bytes,
             )
+            .ok()
         }
         .map_err(|e| RegisterError::GetXsave(e.into()))?;
 
@@ -953,11 +966,12 @@ impl VirtualMachine for WhpVm {
                 0,
                 &mut buffer_size_needed,
             )
+            .ok()
         };
 
         // Expect insufficient buffer error; any other error is unexpected
         if let Err(e) = result
-            && e.code() != windows::Win32::Foundation::WHV_E_INSUFFICIENT_BUFFER
+            && e.code() != WHV_E_INSUFFICIENT_BUFFER
         {
             return Err(RegisterError::GetXsaveSize(e.into()));
         }
@@ -980,6 +994,7 @@ impl VirtualMachine for WhpVm {
                 buffer_size_needed,
                 &mut written_bytes,
             )
+            .ok()
             .map_err(|e| RegisterError::GetXsave(e.into()))?;
         };
 
@@ -1011,6 +1026,7 @@ impl VirtualMachine for WhpVm {
                 current_state.as_ptr() as *const std::ffi::c_void,
                 buffer_size_needed,
             )
+            .ok()
             .map_err(|e| RegisterError::SetXsave(e.into()))?;
         }
 
@@ -1098,11 +1114,12 @@ impl VirtualMachine for WhpVm {
                 0,
                 &mut buffer_size_needed,
             )
+            .ok()
         };
 
         // Expect insufficient buffer error; any other error is unexpected
         if let Err(e) = result
-            && e.code() != windows::Win32::Foundation::WHV_E_INSUFFICIENT_BUFFER
+            && e.code() != WHV_E_INSUFFICIENT_BUFFER
         {
             return Err(RegisterError::GetXsaveSize(e.into()));
         }
@@ -1122,6 +1139,7 @@ impl VirtualMachine for WhpVm {
                 xsave.as_ptr() as *const std::ffi::c_void,
                 buffer_size_needed,
             )
+            .ok()
             .map_err(|e| RegisterError::SetXsave(e.into()))?;
         }
 
@@ -1153,6 +1171,7 @@ impl DebuggableVm for WhpVm {
                 &mut result,
                 &mut gpa,
             )
+            .ok()
             .map_err(|_| DebugError::TranslateGva(gva))?;
         }
 
@@ -1162,8 +1181,7 @@ impl DebuggableVm for WhpVm {
     fn set_debug(&mut self, enable: bool) -> std::result::Result<(), DebugError> {
         let extended_vm_exits = if enable { 1 << 2 } else { 0 };
         let exception_exit_bitmap = if enable {
-            (1 << WHvX64ExceptionTypeDebugTrapOrFault.0)
-                | (1 << WHvX64ExceptionTypeBreakpointTrap.0)
+            (1 << WHvX64ExceptionTypeDebugTrapOrFault) | (1 << WHvX64ExceptionTypeBreakpointTrap)
         } else {
             0
         };
@@ -1193,6 +1211,7 @@ impl DebuggableVm for WhpVm {
                     &property as *const _ as *const c_void,
                     std::mem::size_of::<WHV_PARTITION_PROPERTY>() as u32,
                 )
+                .ok()
                 .map_err(|e| DebugError::Intercept {
                     enable,
                     inner: e.into(),
@@ -1281,7 +1300,7 @@ impl WhpVm {
                 WHvCapabilityCodeFeatures,
                 &mut capability as *mut _ as *mut c_void,
                 std::mem::size_of::<WHV_CAPABILITY>() as u32,
-                None,
+                std::ptr::null_mut(),
             )
             .is_ok()
                 && (capability.Features.AsUINT64 & LAPIC_EMULATION_BIT != 0)
@@ -1290,7 +1309,7 @@ impl WhpVm {
         if !has_lapic {
             return Err(CreateVmError::InitializeVm(
                 windows_result::Error::new(
-                    HRESULT::from_win32(0x32), // ERROR_NOT_SUPPORTED
+                    WIN32_ERROR(0x32).to_hresult(), // ERROR_NOT_SUPPORTED
                     "WHP LocalApicEmulation capability is required for hw-interrupts",
                 )
                 .into(),
@@ -1309,6 +1328,7 @@ impl WhpVm {
                 &apic_mode as *const _ as *const _,
                 std::mem::size_of_val(&apic_mode) as _,
             )
+            .ok()
             .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))?;
         }
         Ok(())
@@ -1329,8 +1349,9 @@ impl WhpVm {
                 0,
                 state.as_mut_ptr() as *mut c_void,
                 Self::LAPIC_STATE_MAX_SIZE,
-                Some(&mut written),
-            )?;
+                &mut written,
+            )
+            .ok()?;
         }
         state.truncate(written as usize);
 
@@ -1339,7 +1360,7 @@ impl WhpVm {
         const MIN_LAPIC_STATE_SIZE: usize = 0x374;
         if state.len() < MIN_LAPIC_STATE_SIZE {
             return Err(windows_result::Error::new(
-                HRESULT::from_win32(0x32), // ERROR_NOT_SUPPORTED
+                WIN32_ERROR(0x32).to_hresult(), // ERROR_NOT_SUPPORTED
                 "WHP LAPIC state buffer is too small for init_lapic_registers",
             ));
         }
@@ -1352,7 +1373,8 @@ impl WhpVm {
                 0,
                 state.as_ptr() as *const c_void,
                 state.len() as u32,
-            )?;
+            )
+            .ok()?;
         }
 
         Ok(())
@@ -1369,8 +1391,9 @@ impl WhpVm {
                 0,
                 state.as_mut_ptr() as *mut c_void,
                 Self::LAPIC_STATE_MAX_SIZE,
-                Some(&mut written),
-            )?;
+                &mut written,
+            )
+            .ok()?;
         }
         state.truncate(written as usize);
         Ok(state)
@@ -1385,6 +1408,7 @@ impl WhpVm {
                 state.as_ptr() as *const c_void,
                 state.len() as u32,
             )
+            .ok()
         }
     }
 
@@ -1402,10 +1426,11 @@ impl WhpVm {
 
     fn handle_hw_io_out(&mut self, port: u16, data: &[u8]) -> bool {
         if port == VmAction::PvTimerConfig as u16 {
-            let partition_raw = self.partition.0;
+            // Raw pointers are not Send, so pass the handle to the timer thread as an integer.
+            let partition_raw = self.partition as usize;
             let vector = hw_interrupts::TIMER_VECTOR;
             hw_interrupts::handle_pv_timer_config(&mut self.timer, data, move || {
-                let partition = WHV_PARTITION_HANDLE(partition_raw);
+                let partition = partition_raw as WHV_PARTITION_HANDLE;
                 let interrupt = WHV_INTERRUPT_CONTROL {
                     _bitfield: 0, // Type=Fixed, DestMode=Physical, Trigger=Edge
                     Destination: 0,
@@ -1417,6 +1442,7 @@ impl WhpVm {
                         &interrupt,
                         std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
                     )
+                    .ok()
                 };
             });
             return true;
@@ -1444,7 +1470,7 @@ impl Drop for WhpVm {
         // or will be made in the future, so it's safe to delete the partition.
         // (HyperlightVm::drop() runs before its fields are dropped, so
         // set_dropped() completes before this Drop impl runs.)
-        if let Err(e) = unsafe { WHvDeletePartition(self.partition) } {
+        if let Err(e) = unsafe { WHvDeletePartition(self.partition).ok() } {
             tracing::error!("Failed to delete partition: {}", e);
         }
     }
@@ -1470,17 +1496,21 @@ unsafe fn try_load_whv_map_gpa_range2() -> windows_result::Result<WHvMapGpaRange
     let library = unsafe {
         LoadLibraryExA(
             s!("winhvplatform.dll"),
-            None,
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS as u32,
         )
-    }?;
+    };
+
+    if library.is_null() {
+        return Err(windows_result::Error::from_thread());
+    }
 
     let address = unsafe { GetProcAddress(library, s!("WHvMapGpaRange2")) };
 
     if address.is_none() {
-        unsafe { FreeLibrary(library)? };
+        unsafe { FreeLibrary(library).ok()? };
         return Err(windows_result::Error::new(
-            HRESULT::from_win32(127), // ERROR_PROC_NOT_FOUND
+            WIN32_ERROR(127).to_hresult(), // ERROR_PROC_NOT_FOUND
             "Failed to find WHvMapGpaRange2 in winhvplatform.dll",
         ));
     }
@@ -1554,8 +1584,9 @@ mod hw_interrupt_tests {
                 WHvCapabilityCodeFeatures,
                 &mut capability as *mut _ as *mut std::os::raw::c_void,
                 std::mem::size_of::<WHV_CAPABILITY>() as u32,
-                None,
+                std::ptr::null_mut(),
             )
+            .ok()
         };
         assert!(
             result.is_ok(),

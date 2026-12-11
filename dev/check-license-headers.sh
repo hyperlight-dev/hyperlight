@@ -27,7 +27,7 @@ while IFS= read -r -d $'\0' file; do
     fi
 
     # Skip auto-generated files
-    if grep -q "@generated" "$file" || grep -q "Automatically generated" "$file"; then
+    if [ "$file" = "src/hyperlight_host/src/bindings.rs" ] || grep -q "@generated" "$file" || grep -q "Automatically generated" "$file"; then
         continue
     fi
 

@@ -75,18 +75,14 @@ impl Drop for PreparedFileMapping {
                     mapping_handle,
                     view_base,
                 } => unsafe {
-                    use windows::Win32::Foundation::CloseHandle;
-                    use windows::Win32::System::Memory::{
-                        MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile,
-                    };
-                    if let Err(e) = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view_base })
-                    {
+                    use crate::bindings::{CloseHandle, UnmapViewOfFile};
+                    if let Err(e) = UnmapViewOfFile(view_base).ok() {
                         tracing::error!(
                             "PreparedFileMapping::drop: UnmapViewOfFile failed: {:?}",
                             e
                         );
                     }
-                    if let Err(e) = CloseHandle(mapping_handle.into()) {
+                    if let Err(e) = CloseHandle(mapping_handle.into()).ok() {
                         tracing::error!("PreparedFileMapping::drop: CloseHandle failed: {:?}", e);
                     }
                 },
@@ -212,14 +208,13 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
     {
         use std::os::windows::io::AsRawHandle;
 
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Security::{
+        use windows_core::PCWSTR;
+
+        use crate::bindings::{
+            CreateFileMappingW, FILE_MAP_READ, HANDLE, MapViewOfFile, PAGE_READONLY,
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+            SECURITY_DESCRIPTOR_REVISION1,
         };
-        use windows::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
-        };
-        use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION1;
 
         let file = std::fs::File::options().read(true).open(file_path)?;
         let file_size = file.metadata()?.len();
@@ -233,7 +228,7 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
         })?;
         let size = size.div_ceil(page_size) * page_size;
 
-        let file_handle = HANDLE(file.as_raw_handle());
+        let file_handle: HANDLE = file.as_raw_handle();
 
         // Build a security descriptor with a NULL DACL (unrestricted
         // access) so the surrogate process can map the section via
@@ -243,22 +238,30 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
         // https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Security/struct.SECURITY_DESCRIPTOR.html
         // https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/System/SystemServices/constant.SECURITY_DESCRIPTOR_REVISION1.html
         let mut sd = SECURITY_DESCRIPTOR::default();
-        let psd = PSECURITY_DESCRIPTOR(std::ptr::addr_of_mut!(sd).cast());
+        let psd: PSECURITY_DESCRIPTOR = std::ptr::addr_of_mut!(sd).cast();
         unsafe {
-            windows::Win32::Security::InitializeSecurityDescriptor(
+            crate::bindings::InitializeSecurityDescriptor(
                 psd,
-                SECURITY_DESCRIPTOR_REVISION1,
+                SECURITY_DESCRIPTOR_REVISION1 as u32,
             )
+            .ok()
             .map_err(|e| {
                 HyperlightError::Error(format!("InitializeSecurityDescriptor failed: {e}"))
             })?;
-            windows::Win32::Security::SetSecurityDescriptorDacl(psd, true, None, false).map_err(
-                |e| HyperlightError::Error(format!("SetSecurityDescriptorDacl failed: {e}")),
-            )?;
+            crate::bindings::SetSecurityDescriptorDacl(
+                psd,
+                true.into(),
+                std::ptr::null_mut(),
+                false.into(),
+            )
+            .ok()
+            .map_err(|e| {
+                HyperlightError::Error(format!("SetSecurityDescriptorDacl failed: {e}"))
+            })?;
         }
-        let sa = SECURITY_ATTRIBUTES {
+        let mut sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: psd.0,
+            lpSecurityDescriptor: psd,
             bInheritHandle: false.into(),
         };
 
@@ -266,17 +269,30 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
         // Pass 0,0 for size to use the file's actual size — Windows will
         // NOT extend a read-only file, so requesting page-aligned size
         // would fail for files smaller than one page.
-        let mapping_handle =
-            unsafe { CreateFileMappingW(file_handle, Some(&sa), PAGE_READONLY, 0, 0, None) }
-                .map_err(|e| HyperlightError::Error(format!("CreateFileMappingW failed: {e}")))?;
+        let mapping_handle = unsafe {
+            CreateFileMappingW(
+                file_handle,
+                &mut sa,
+                PAGE_READONLY as u32,
+                0,
+                0,
+                PCWSTR::null(),
+            )
+        };
+        if mapping_handle.is_null() {
+            let e = windows_result::Error::from_thread();
+            return Err(HyperlightError::Error(format!(
+                "CreateFileMappingW failed: {e}"
+            )));
+        }
 
         // Map a read-only view into the host process.
         // Passing 0 for dwNumberOfBytesToMap maps the entire file; the OS
         // rounds up to the next page boundary and zero-fills the remainder.
-        let view = unsafe { MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, 0) };
-        if view.Value.is_null() {
+        let view = unsafe { MapViewOfFile(mapping_handle, FILE_MAP_READ as u32, 0, 0, 0) };
+        if view.is_null() {
             unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(mapping_handle);
+                let _ = crate::bindings::CloseHandle(mapping_handle);
             }
             log_then_return!(
                 "MapViewOfFile failed: {:?}",
@@ -289,7 +305,7 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
             size,
             host_resources: Some(HostFileResources::Windows {
                 mapping_handle: HandleWrapper::from(mapping_handle),
-                view_base: view.Value,
+                view_base: view,
             }),
         })
     }

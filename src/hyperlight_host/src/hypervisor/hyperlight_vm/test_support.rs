@@ -279,7 +279,7 @@ impl VirtualMachine for FaultInjectingVirtualMachine {
     }
 
     #[cfg(target_os = "windows")]
-    fn partition_handle(&self) -> windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE {
+    fn partition_handle(&self) -> crate::bindings::WHV_PARTITION_HANDLE {
         self.inner().partition_handle()
     }
 

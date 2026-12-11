@@ -9,11 +9,11 @@ use kvm_bindings::{kvm_dtable, kvm_segment, kvm_sregs};
 #[cfg(mshv3)]
 use mshv_bindings::{SegmentRegister, SpecialRegisters, TableRegister};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "windows")]
-use windows::Win32::System::Hypervisor::*;
 
 #[cfg(target_os = "windows")]
 use super::FromWhpRegisterError;
+#[cfg(target_os = "windows")]
+use crate::bindings::*;
 
 // CR0 bits used by both 32-bit and 64-bit guest
 const CR0_PE: u64 = 1;
@@ -310,7 +310,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonSpec
         let mut seen_registers = HashSet::new();
 
         for &(name, ref value) in regs {
-            let name_id = name.0;
+            let name_id = name;
 
             // Check for duplicates
             if !seen_registers.insert(name_id) {
@@ -348,8 +348,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonSpec
         registers.interrupt_bitmap = Default::default();
 
         // Set of all expected register names
-        let expected_registers: HashSet<i32> =
-            WHP_SREGS_NAMES.map(|name| name.0).into_iter().collect();
+        let expected_registers: HashSet<i32> = WHP_SREGS_NAMES.into_iter().collect();
 
         // Technically it should not be possible to have any missing registers at this point
         // since we are guaranteed to have WHP_SREGS_NAMES_LEN (17) non-duplicate registers that have passed the match-arm above, but leaving this here for safety anyway
@@ -702,7 +701,7 @@ mod tests {
         let err = CommonSpecialRegisters::try_from(whp_sregs.as_ref()).unwrap_err();
         assert_eq!(
             err,
-            FromWhpRegisterError::DuplicateRegister(WHvX64RegisterDs.0)
+            FromWhpRegisterError::DuplicateRegister(WHvX64RegisterDs)
         );
 
         // Test passing non-sregs register (e.g. RIP)
@@ -713,7 +712,7 @@ mod tests {
         let err = CommonSpecialRegisters::try_from(whp_sregs.as_ref()).unwrap_err();
         assert_eq!(
             err,
-            FromWhpRegisterError::InvalidRegister(WHvX64RegisterRip.0)
+            FromWhpRegisterError::InvalidRegister(WHvX64RegisterRip)
         );
     }
 }

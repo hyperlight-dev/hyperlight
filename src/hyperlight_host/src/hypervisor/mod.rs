@@ -498,27 +498,37 @@ impl<T: SynchronousInterruptState> InterruptHandleInternal for SynchronousInterr
 }
 
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE;
+use crate::bindings::WHV_PARTITION_HANDLE;
 #[cfg(target_os = "windows")]
-pub(super) type WindowsInterruptHandle = SynchronousInterruptHandle<WHV_PARTITION_HANDLE>;
+pub(super) type WindowsInterruptHandle = SynchronousInterruptHandle<WhpPartitionHandle>;
 #[cfg(target_os = "windows")]
 impl WindowsInterruptHandle {
     fn new(hdl: WHV_PARTITION_HANDLE) -> Self {
         SynchronousInterruptHandle {
             state: InterruptHandleStateMachine::new(),
-            dropped_state: std::sync::RwLock::new((false, hdl)),
+            dropped_state: std::sync::RwLock::new((false, WhpPartitionHandle(hdl))),
         }
     }
 }
+/// A WHP partition handle that can be shared with threads cancelling the vCPU.
 #[cfg(target_os = "windows")]
-impl SynchronousInterruptState for WHV_PARTITION_HANDLE {
+#[derive(Debug)]
+pub(super) struct WhpPartitionHandle(WHV_PARTITION_HANDLE);
+// SAFETY: WHvCancelRunVirtualProcessor may be called from any thread, and the
+// RwLock in SynchronousInterruptHandle orders it before WHvDeletePartition.
+#[cfg(target_os = "windows")]
+unsafe impl Send for WhpPartitionHandle {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for WhpPartitionHandle {}
+#[cfg(target_os = "windows")]
+impl SynchronousInterruptState for WhpPartitionHandle {
     fn actually_cancel(&self) -> bool {
-        use windows::Win32::System::Hypervisor::WHvCancelRunVirtualProcessor;
-        unsafe { WHvCancelRunVirtualProcessor(*self, 0, 0).is_ok() }
+        use crate::bindings::WHvCancelRunVirtualProcessor;
+        unsafe { WHvCancelRunVirtualProcessor(self.0, 0, 0).is_ok() }
     }
 
     fn set_partition(&mut self, partition: WHV_PARTITION_HANDLE) {
-        *self = partition;
+        self.0 = partition;
     }
 }
 
