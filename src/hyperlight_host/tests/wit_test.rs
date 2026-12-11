@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use hyperlight_common::component::{Negative, Positive};
@@ -16,8 +17,91 @@ mod bindings {
     hyperlight_component_macro::host_bindgen!(wit: "../tests/rust_guests/witguest/guest.wit");
 }
 
+mod char_array_bindings {
+    hyperlight_component_macro::host_bindgen!(
+        inline: r#"
+            package test:char-array;
+
+            world test {
+                import roundtrip: func(x: list<char, 2>) -> list<char, 2>;
+                import roundtrip-arr: func(arr: list<char, 2>) -> list<char, 2>;
+                import roundtrip-elem: func(elem: list<char, 2>) -> list<char, 2>;
+                import roundtrip-empty: func(x: list<string, 0>) -> list<string, 0>;
+                import resources;
+            }
+
+            interface resources {
+                resource tracked {
+                    constructor();
+                }
+
+                consume: func(x: list<tuple<own<tracked>, char>, 2>);
+            }
+        "#
+    );
+}
+
 use bindings::test::wit::roundtrip::{Testcomposite, Testrecord, Testvariant};
 use bindings::*;
+
+#[derive(Default)]
+struct CharArrayHost {
+    drops: Arc<[AtomicUsize; 2]>,
+    next_resource: usize,
+}
+
+struct CharArrayResource {
+    drops: Arc<[AtomicUsize; 2]>,
+    id: usize,
+}
+
+impl Drop for CharArrayResource {
+    fn drop(&mut self) {
+        self.drops[self.id].fetch_add(1, Relaxed);
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl char_array_bindings::test::char_array::TestImports<Negative> for CharArrayHost {
+    type Resources = Self;
+
+    fn resources(&mut self) -> &mut Self {
+        self
+    }
+
+    fn roundtrip(&mut self, x: [char; 2]) -> [char; 2] {
+        x
+    }
+
+    fn roundtrip_arr(&mut self, arr: [char; 2]) -> [char; 2] {
+        arr
+    }
+
+    fn roundtrip_elem(&mut self, elem: [char; 2]) -> [char; 2] {
+        elem
+    }
+
+    fn roundtrip_empty(&mut self, x: [String; 0]) -> [String; 0] {
+        x
+    }
+}
+
+impl char_array_bindings::test::char_array::resources::Tracked<Negative> for CharArrayHost {
+    type T = CharArrayResource;
+
+    fn new(&mut self) -> Self::T {
+        let id = self.next_resource;
+        self.next_resource += 1;
+        CharArrayResource {
+            drops: self.drops.clone(),
+            id,
+        }
+    }
+}
+
+impl char_array_bindings::test::char_array::Resources<Negative> for CharArrayHost {
+    fn consume(&mut self, _x: [(CharArrayResource, char); 2]) {}
+}
 
 impl PartialEq for Testrecord {
     fn eq(&self, other: &Self) -> bool {
@@ -355,6 +439,9 @@ fn sb_from_guest(path: PathBuf) -> TestSandbox<Host, Sandbox> {
 }
 
 mod wit_test {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
     use hyperlight_host::HyperlightError;
     use proptest::prelude::*;
@@ -520,16 +607,132 @@ mod wit_test {
     }
 
     #[test]
-    #[should_panic(expected = "invalid char")]
     fn host_rejects_an_invalid_char_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        crate::char_array_bindings::register_host_functions(
+            &mut target.sb,
+            crate::CharArrayHost::default(),
+        )
+        .unwrap();
 
         // `FuzzHostFunc` forwards raw bytes that the bindings cannot produce.
-        let surrogate = 0xD800u32.to_le_bytes().to_vec();
-        let _ = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            ("test:wit/roundtrip#roundtrip-char".to_string(), surrogate),
+        for (function, prefix) in [
+            ("test:wit/roundtrip#roundtrip-char", vec![]),
+            ("test:wit/roundtrip#roundtrip-result", vec![0]),
+            (
+                "test:wit/roundtrip#roundtrip-variant",
+                2u32.to_le_bytes().to_vec(),
+            ),
+            ("roundtrip", u32::from('a').to_le_bytes().to_vec()),
+            ("roundtrip-arr", u32::from('a').to_le_bytes().to_vec()),
+            ("roundtrip-elem", u32::from('a').to_le_bytes().to_vec()),
+        ] {
+            for invalid in [0xD800u32, 0xDFFF, 0x110000, u32::MAX] {
+                let mut bytes = prefix.clone();
+                bytes.extend(invalid.to_le_bytes());
+                let result = target
+                    .sb
+                    .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes));
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                        if message == "invalid char"
+                ));
+
+                // Reuse the prefix with a valid char to check sandbox recovery.
+                let mut valid = prefix.clone();
+                valid.extend(u32::from('a').to_le_bytes());
+                assert_eq!(
+                    target
+                        .sb
+                        .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), valid.clone()),)
+                        .unwrap(),
+                    valid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_roundtrips_an_empty_fixed_array() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        crate::char_array_bindings::register_host_functions(
+            &mut target.sb,
+            crate::CharArrayHost::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            target
+                .sb
+                .call::<Vec<u8>>(
+                    "FuzzHostFunc",
+                    ("roundtrip-empty".to_string(), Vec::<u8>::new()),
+                )
+                .unwrap(),
+            Vec::<u8>::new()
         );
+    }
+
+    #[test]
+    fn host_drops_owned_fixed_array_elements_on_success_and_error() {
+        for invalid_index in [None, Some(0), Some(1)] {
+            let drops = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+            let drop_counts = || drops.each_ref().map(|count| count.load(Relaxed));
+            let mut target = sb_from_guest(simple_guest_as_pathbuf());
+            crate::char_array_bindings::register_host_functions(
+                &mut target.sb,
+                crate::CharArrayHost {
+                    drops: drops.clone(),
+                    next_resource: 0,
+                },
+            )
+            .unwrap();
+
+            let mut bytes = Vec::new();
+            for index in 0..2 {
+                let handle = target
+                    .sb
+                    .call::<Vec<u8>>(
+                        "FuzzHostFunc",
+                        "test:char-array/resources#[constructor]tracked".to_string(),
+                    )
+                    .unwrap();
+                bytes.extend(handle);
+                let scalar = if invalid_index == Some(index) {
+                    0xD800
+                } else {
+                    u32::from('a')
+                };
+                bytes.extend(scalar.to_le_bytes());
+            }
+            assert_eq!(drop_counts(), [0, 0]);
+
+            let result = target.sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                ("test:char-array/resources#consume".to_string(), bytes),
+            );
+            if invalid_index.is_some() {
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                        if message == "invalid char"
+                ));
+            } else {
+                assert!(result.unwrap().is_empty());
+            }
+            assert_eq!(
+                drop_counts(),
+                if invalid_index == Some(0) {
+                    [1, 0]
+                } else {
+                    [1, 1]
+                }
+            );
+
+            drop(target);
+            assert_eq!(drop_counts(), [1, 1]);
+        }
     }
 
     prop_compose! {

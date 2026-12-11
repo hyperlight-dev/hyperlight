@@ -195,6 +195,11 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 (#tid::from_le_bytes(#id[0..#blen].try_into().unwrap()), #blen)
             }
         }
+        Value::Char if !s.is_guest => quote! {
+            (char::from_u32(u32::from_le_bytes(
+                #id[0..4].try_into().unwrap()))
+                .ok_or_else(|| ::hyperlight_host::new_error!("invalid char"))?, 4)
+        },
         Value::Char => quote! {
             (char::from_u32(u32::from_le_bytes(
                 #id[0..4].try_into().unwrap())).expect("invalid char"), 4)
@@ -221,18 +226,35 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 (#retid, cursor)
             }
         }
-        Value::FixList(vt, _) => {
+        Value::FixList(vt, n) => {
             let inid = format_ident!("{}_elem", id);
+            let arr = format_ident!("{}_array", id);
+            let slot = format_ident!("{}_slot", id);
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
+            let element = quote! {
+                let #inid = &#id[cursor..];
+                let (x, b) = { #vtun };
+                cursor += b;
+                x
+            };
+            let array = if s.is_guest {
+                quote! {
+                    let #arr = ::core::array::from_fn(|_i| { #element });
+                }
+            } else {
+                let n = *n as usize;
+                quote! {
+                    let mut #arr = [const { ::core::option::Option::None }; #n];
+                    for #slot in &mut #arr {
+                        *#slot = ::core::option::Option::Some({ #element });
+                    }
+                    let #arr = #arr.map(::core::option::Option::unwrap);
+                }
+            };
             quote! {
                 let mut cursor = 0;
-                let arr = ::core::array::from_fn(|_i| {
-                    let #inid = &#id[cursor..];
-                    let (x, b) = { #vtun };
-                    cursor += b;
-                    x
-                });
-                (arr, cursor)
+                #array
+                (#arr, cursor)
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),

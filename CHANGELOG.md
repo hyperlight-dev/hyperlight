@@ -57,7 +57,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 
 ### Fixed
-* Fix undefined behavior when a guest passes an invalid `char` to a host function from the component bindings. The host function panics instead, as on other malformed input.
+* Component bindings return an error when a guest passes an invalid `char` to a host function.
 
 ## [v0.20.0] - 2026-12-09
 
