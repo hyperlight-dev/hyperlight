@@ -28,7 +28,6 @@ rand = { version = "0.10" }
 cfg-if = { version = "1.0.4" }
 libc = { version = "0.2.186" }
 framehop = { version = "0.17.1", optional = true }
-fallible-iterator = { version = "0.3.0", optional = true }
 blake3 = "1.8.5"
 bytemuck = { version = "1.24", features = ["derive"] }
 page_size = "0.6.0"
@@ -132,7 +131,7 @@ function_call_metrics = []
 # Dumps the VM state to a file on unexpected errors or crashes. The path of the file will be printed on stdout and logged.
 crashdump = ["dep:jiff", "dep:elfcore"]
 trace_guest = ["dep:opentelemetry", "dep:tracing-opentelemetry", "dep:hyperlight-guest-tracing", "hyperlight-common/trace_guest"]
-mem_profile = [ "trace_guest", "dep:framehop", "dep:fallible-iterator", "hyperlight-common/mem_profile" ]
+mem_profile = [ "trace_guest", "dep:framehop", "hyperlight-common/mem_profile" ]
 kvm = ["dep:kvm-bindings", "dep:kvm-ioctls"]
 mshv3 = ["dep:mshv-bindings", "dep:mshv-ioctls"]
 hvf = []
