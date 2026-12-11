@@ -228,6 +228,8 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         }
         Value::FixList(vt, n) => {
             let inid = format_ident!("{}_elem", id);
+            let arr = format_ident!("{}_array", id);
+            let slot = format_ident!("{}_slot", id);
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             let element = quote! {
                 let #inid = &#id[cursor..];
@@ -237,22 +239,22 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             };
             let array = if s.is_guest {
                 quote! {
-                    let arr = ::core::array::from_fn(|_i| { #element });
+                    let #arr = ::core::array::from_fn(|_i| { #element });
                 }
             } else {
                 let n = *n as usize;
                 quote! {
-                    let mut arr = [const { ::core::option::Option::None }; #n];
-                    for elem in &mut arr {
-                        *elem = ::core::option::Option::Some({ #element });
+                    let mut #arr = [const { ::core::option::Option::None }; #n];
+                    for #slot in &mut #arr {
+                        *#slot = ::core::option::Option::Some({ #element });
                     }
-                    let arr = arr.map(::core::option::Option::unwrap);
+                    let #arr = #arr.map(::core::option::Option::unwrap);
                 }
             };
             quote! {
                 let mut cursor = 0;
                 #array
-                (arr, cursor)
+                (#arr, cursor)
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),

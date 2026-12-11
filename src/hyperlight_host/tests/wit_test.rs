@@ -639,6 +639,7 @@ mod wit_test {
                         if message == "invalid char"
                 ));
 
+                // Reuse the prefix with a valid char to check sandbox recovery.
                 let mut valid = prefix.clone();
                 valid.extend(u32::from('a').to_le_bytes());
                 assert_eq!(
