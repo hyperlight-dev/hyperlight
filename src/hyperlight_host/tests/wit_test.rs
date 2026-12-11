@@ -16,8 +16,26 @@ mod bindings {
     hyperlight_component_macro::host_bindgen!(wit: "../tests/rust_guests/witguest/guest.wit");
 }
 
+mod char_array_bindings {
+    hyperlight_component_macro::host_bindgen!(
+        inline: r#"
+            package test:char-array;
+
+            world test {
+                import roundtrip: func(x: list<char, 2>) -> list<char, 2>;
+            }
+        "#
+    );
+}
+
 use bindings::test::wit::roundtrip::{Testcomposite, Testrecord, Testvariant};
 use bindings::*;
+
+impl char_array_bindings::test::char_array::TestImports<Negative> for Host {
+    fn roundtrip(&mut self, x: [char; 2]) -> [char; 2] {
+        x
+    }
+}
 
 impl PartialEq for Testrecord {
     fn eq(&self, other: &Self) -> bool {
@@ -520,16 +538,44 @@ mod wit_test {
     }
 
     #[test]
-    #[should_panic(expected = "invalid char")]
     fn host_rejects_an_invalid_char_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        crate::char_array_bindings::register_host_functions(&mut target.sb, crate::Host {})
+            .unwrap();
 
         // `FuzzHostFunc` forwards raw bytes that the bindings cannot produce.
-        let surrogate = 0xD800u32.to_le_bytes().to_vec();
-        let _ = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            ("test:wit/roundtrip#roundtrip-char".to_string(), surrogate),
-        );
+        for (function, prefix) in [
+            ("test:wit/roundtrip#roundtrip-char", vec![]),
+            ("test:wit/roundtrip#roundtrip-result", vec![0]),
+            (
+                "test:wit/roundtrip#roundtrip-variant",
+                2u32.to_le_bytes().to_vec(),
+            ),
+            ("roundtrip", u32::from('a').to_le_bytes().to_vec()),
+        ] {
+            for invalid in [0xD800u32, 0xDFFF, 0x110000, u32::MAX] {
+                let mut bytes = prefix.clone();
+                bytes.extend(invalid.to_le_bytes());
+                let result = target
+                    .sb
+                    .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes));
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                        if message == "invalid char"
+                ));
+
+                let mut valid = prefix.clone();
+                valid.extend(u32::from('a').to_le_bytes());
+                assert_eq!(
+                    target
+                        .sb
+                        .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), valid.clone()),)
+                        .unwrap(),
+                    valid
+                );
+            }
+        }
     }
 
     prop_compose! {
