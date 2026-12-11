@@ -2,18 +2,18 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::collections::BTreeSet;
+#[cfg(async_driver)]
+use std::future::poll_fn;
 use std::path::Path;
 #[cfg(crashdump)]
 use std::path::PathBuf;
 #[cfg(async_driver)]
 use std::pin::pin;
-#[cfg(async_driver)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "async-calls")]
+use std::task::Context;
 #[cfg(async_driver)]
-use std::task::{Context, Poll, Wake, Waker};
-#[cfg(async_driver)]
-use std::thread::{self, Thread};
+use std::task::Poll;
 
 #[cfg(async_driver)]
 use hyperlight_common::access::SyncHandle;
@@ -28,6 +28,8 @@ use tracing_core::LevelFilter;
 #[cfg(async_driver)]
 use super::BlockOn;
 use super::Callable;
+#[cfg(async_driver)]
+use super::callable::park;
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
 #[cfg(feature = "async-calls")]
@@ -183,27 +185,6 @@ where
         DispatchError::Detached => crate::new_error!("virtqueue consumer is not attached"),
         DispatchError::Transport(_) => HyperlightError::TransportError(err.to_string()),
         err => HyperlightError::HyperlightVmError(E::from(err).into()),
-    }
-}
-
-/// Wakes the thread that runs a [`Sandbox::block_on`] drive.
-#[cfg(async_driver)]
-struct BlockOnWaker {
-    /// The thread that parks while the drive waits.
-    thread: Thread,
-    /// Set by each wake, so a future that consumes the thread's park token cannot lose a wake.
-    notified: AtomicBool,
-}
-
-#[cfg(async_driver)]
-impl Wake for BlockOnWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.notified.store(true, Ordering::Release);
-        self.thread.unpark();
     }
 }
 
@@ -1142,7 +1123,7 @@ impl Sandbox {
         })
     }
 
-    /// Get a handle for calling guest functions inside [`Self::block_on`].
+    /// Get a handle for calling guest functions inside [`Self::run_until`] or [`Self::block_on`].
     /// Fails when the sandbox is not ready.
     ///
     /// ```no_run
@@ -1162,19 +1143,87 @@ impl Sandbox {
         Ok(self.session.guest_calls.handle())
     }
 
-    /// Run `work` on this thread, driving calls, streams and ready guest tasks while it waits.
+    /// Drive `work` until it completes, running calls, streams, async host functions and ready
+    /// guest tasks while it waits.
     ///
-    /// The drive polls async host functions, including those of `host_bindgen!` bindings. It enters
-    /// the guest for queued calls, host function results, pending stream records or ready tasks.
-    /// Otherwise it parks the thread until woken. It returns once `work` completes. Other pending
-    /// work waits for a later drive.
+    /// A turn blocks the polling thread while the guest runs. A timer cannot end it, but a kill
+    /// can. A guest call or a [`block_on`](Self::block_on) inside `work` blocks the thread too.
     ///
-    /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
-    /// streams and buffers, and need not be `Send`.
+    /// A guest or transport failure ends the drive and converts into `E`. A kill poisons the
+    /// sandbox only when it interrupts the guest. A drive nested in this one keeps the kill.
     ///
-    /// [`InterruptHandle::kill()`] ends the drive with
-    /// [`HyperlightError::ExecutionCanceledByHost`]. It poisons the sandbox only when it
-    /// interrupts the guest. A drive nested in this one keeps the kill.
+    /// Once `work` completes or the future drops, other pending work waits for a later drive.
+    /// Dropping the future leaves the sandbox ready. The future is `Send` when `work` is.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use hyperlight_host::Sandbox;
+    /// # use hyperlight_host::stream::StreamReader;
+    /// # async fn example(
+    /// #     sandbox: &mut Sandbox,
+    /// #     mut reader: StreamReader<u8>,
+    /// # ) -> anyhow::Result<()> {
+    /// let mut buffer = [0; 4096];
+    /// let len = sandbox
+    ///     .run_until(async { Ok::<_, anyhow::Error>(reader.read(&mut buffer).await?) })
+    ///     .await?;
+    /// # let _ = len;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(async_driver)]
+    pub async fn run_until<T, E, F>(&mut self, work: F) -> std::result::Result<T, E>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: From<HyperlightError>,
+    {
+        self.drive(move |_| work).await?
+    }
+
+    /// Like [`run_until`](Self::run_until), but `work` gets a [`SyncHandle`] that lends this
+    /// sandbox while `work` is polled.
+    ///
+    /// `work` can call guest functions through the handle between awaits, for example to get a
+    /// stream from the guest and then read it. After a kill, such a call fails with
+    /// [`HyperlightError::ExecutionCanceledByHost`] before it enters the guest, so the sandbox
+    /// stays ready.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use hyperlight_host::Sandbox;
+    /// # use hyperlight_host::stream::StreamReader;
+    /// # async fn example(sandbox: &mut Sandbox) -> anyhow::Result<()> {
+    /// let pattern = sandbox
+    ///     .run_until_with_self_access(|handle| async move {
+    ///         let mut reader: StreamReader<u8> =
+    ///             handle.get(|sandbox| sandbox.call("StreamPattern", 4096_u32))?;
+    ///         let mut buffer = vec![0; 4096];
+    ///         reader.read_exact(&mut buffer).await?;
+    ///         Ok::<_, anyhow::Error>(buffer)
+    ///     })
+    ///     .await?;
+    /// # let _ = pattern;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(async_driver)]
+    pub async fn run_until_with_self_access<T, E, F>(
+        &mut self,
+        work: impl FnOnce(SyncHandle<Self>) -> F,
+    ) -> std::result::Result<T, E>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: From<HyperlightError>,
+    {
+        self.drive(work).await?
+    }
+
+    /// Poll [`run_until`](Self::run_until) to completion on this thread. Park the thread until
+    /// `work`, a call, a host function, a stream or a kill wakes it.
+    ///
+    /// `work` may borrow streams and buffers, and need not be `Send`.
     ///
     /// # Examples
     ///
@@ -1196,7 +1245,7 @@ impl Sandbox {
         F: Future<Output = std::result::Result<T, E>>,
         E: From<HyperlightError>,
     {
-        self.drive(move |_| work)?
+        park(self.run_until(work))
     }
 
     /// Like [`block_on`](Self::block_on), but `work` gets a [`SyncHandle`] that lends this
@@ -1233,60 +1282,59 @@ impl Sandbox {
         F: Future<Output = std::result::Result<T, E>>,
         E: From<HyperlightError>,
     {
-        self.drive(work)?
+        park(self.run_until_with_self_access(work))
     }
 
-    /// Poll `work` to completion, running progress turns while it waits.
+    /// Poll `work` to completion. Each poll runs at most one progress turn.
     #[cfg(async_driver)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
-    fn drive<F: Future>(&mut self, work: impl FnOnce(SyncHandle<Self>) -> F) -> Result<F::Output> {
+    async fn drive<F: Future>(
+        &mut self,
+        work: impl FnOnce(SyncHandle<Self>) -> F,
+    ) -> Result<F::Output> {
         self.check_ready()?;
 
-        let wake = Arc::new(BlockOnWaker {
-            thread: thread::current(),
-            notified: AtomicBool::new(false),
-        });
-
-        let waker = Waker::from(Arc::clone(&wake));
-        let mut cx = Context::from_waker(&waker);
         let sh = SyncHandle::new();
         let mut work = pin!(work(sh.clone()));
 
-        let cancel = CancelScope::start(self.vm.interrupt_handle(), &waker);
+        let cancel = CancelScope::start(self.vm.interrupt_handle());
 
-        loop {
-            wake.notified.swap(false, Ordering::Acquire);
+        poll_fn(|cx| {
+            // Register before the kill check, so a later kill wakes this task.
+            cancel.register(cx.waker());
 
-            if let Poll::Ready(output) = sh.with(self, || work.as_mut().poll(&mut cx)) {
-                return Ok(output);
+            if let Poll::Ready(output) = sh.with(self, || work.as_mut().poll(cx)) {
+                return Poll::Ready(Ok(output));
             }
 
             // The tasks run after the work, which may call the guest and start more.
-            self.session.host_tasks.poll(&mut cx);
+            self.session.host_tasks.poll(cx);
             #[cfg(feature = "async-calls")]
-            self.poll_host_calls(&mut cx);
+            self.poll_host_calls(cx);
 
             // The guest is not running, so the sandbox stays ready.
             if cancel.is_requested() {
-                return Err(HyperlightError::ExecutionCanceledByHost());
+                return Poll::Ready(Err(HyperlightError::ExecutionCanceledByHost()));
             }
 
             #[cfg(feature = "async-calls")]
-            self.queue_guest_calls(&mut cx);
+            self.queue_guest_calls(cx);
 
-            let host_rdy = self.session.mux.poll_pending(&mut cx).is_ready()
-                || !self.session.outbox.is_empty();
+            let host_rdy =
+                self.session.mux.poll_pending(cx).is_ready() || !self.session.outbox.is_empty();
             let guest_rdy = self.session.guest_status.contains(StatusFlags::READY);
 
             // A cancelled turn leaves its batch on H2G for the next turn.
             if self.session.progress_pending || host_rdy || guest_rdy {
                 self.run_progress_turn()?;
-            } else {
-                while !wake.notified.swap(false, Ordering::Acquire) {
-                    thread::park();
-                }
+
+                // One turn per poll, so the executor runs other tasks between turns.
+                cx.waker().wake_by_ref();
             }
-        }
+
+            Poll::Pending
+        })
+        .await
     }
 
     /// Move the result of each finished async host call to the outbox.
@@ -1840,15 +1888,15 @@ impl Callable for Sandbox {
 
 #[cfg(async_driver)]
 impl BlockOn for Sandbox {
-    fn block_on<T, E, F>(
+    fn run_until<T, E, F>(
         &mut self,
         work: impl FnOnce(SyncHandle<Self>) -> F,
-    ) -> std::result::Result<T, E>
+    ) -> impl Future<Output = std::result::Result<T, E>>
     where
         F: Future<Output = std::result::Result<T, E>>,
         E: From<HyperlightError>,
     {
-        self.block_on_with_self_access(work)
+        self.run_until_with_self_access(work)
     }
 }
 
@@ -1925,6 +1973,8 @@ mod tests {
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
+    #[cfg(feature = "async-calls")]
+    use std::task::Wake;
     #[cfg(async_driver)]
     use std::task::{Context, Poll, Waker};
     use std::{assert_matches, thread};
@@ -1949,8 +1999,6 @@ mod tests {
     };
     use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
 
-    #[cfg(feature = "async-calls")]
-    use super::BlockOnWaker;
     use super::normalize_page_table_roots;
     use crate::func::host_functions::Registerable;
     #[cfg(not(gdb))]
@@ -3452,15 +3500,16 @@ mod tests {
         assert_matches!(second.poll(&mut cx), Poll::Ready(Ok(2)));
     }
 
-    /// A drive waker for this thread. Its wakes set `notified`.
+    /// Records whether a drive was woken.
     #[cfg(feature = "async-calls")]
-    fn drive_waker() -> (Arc<BlockOnWaker>, Waker) {
-        let wake = Arc::new(BlockOnWaker {
-            thread: thread::current(),
-            notified: AtomicBool::new(false),
-        });
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
 
-        (Arc::clone(&wake), Waker::from(wake))
+    #[cfg(feature = "async-calls")]
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
     }
 
     /// Calls beyond the H2G queue stay queued for a later pass.
@@ -3481,12 +3530,13 @@ mod tests {
         assert!(second.as_mut().poll(&mut noop).is_pending());
         assert!(third.as_mut().poll(&mut noop).is_pending());
 
-        let (wake, waker) = drive_waker();
+        let woken = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&woken));
         let mut cx = Context::from_waker(&waker);
         sandbox.queue_guest_calls(&mut cx);
 
         assert_eq!(sandbox.session.outbox.len(), 2);
-        assert!(wake.notified.load(Ordering::Acquire));
+        assert!(woken.0.load(Ordering::Acquire));
 
         sandbox.run_progress_turn().unwrap();
         sandbox.queue_guest_calls(&mut cx);
@@ -3518,11 +3568,12 @@ mod tests {
             assert!(third.as_mut().poll(&mut noop).is_pending());
         }
 
-        let (wake, waker) = drive_waker();
+        let woken = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&woken));
         sandbox.queue_guest_calls(&mut Context::from_waker(&waker));
 
         assert!(sandbox.session.outbox.is_empty());
-        assert!(wake.notified.load(Ordering::Acquire));
+        assert!(woken.0.load(Ordering::Acquire));
 
         let next = sandbox.session.guest_calls.poll_next(&mut noop);
         assert!(matches!(next, Poll::Ready(Some(_))));
