@@ -22,6 +22,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* Breaking: x86-64 MSHV and WHP guests now share a CPU feature allowlist.
+  WHP no longer exposes SHA, CLWB and other optional features.
+  Target the [supported CPU features](docs/guest-cpu.md).
+* Breaking: MSHV now requires a driver with CPU/XSAVE feature-mask support.
+* Run x86-64 WHP guests in a separate speculation domain.
 * **Breaking:** `SandboxBuilder` queue methods and constants use
   `host_to_guest` and `guest_to_host` direction names.
 * `SandboxBuilder` exposes sandbox configuration defaults.
@@ -44,7 +49,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Guest function calls with `VecBytes` or `ByteChunks` arguments can use every posted H2G buffer. The host no longer keeps one spare for a later call to release retained values, since the guest reposts its buffers after every turn.
 * **Breaking:** `VirtqConsumer::poll_batch` no longer takes `keep_avail`. Call `poll_batch(count, max_recv_len)`. To leave `n` chains available, check `avail_count() >= count + n` first.
 * Guest stream reads use H2G slots directly for DATA records larger than 128 bytes.
-* **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
+* Breaking: Snapshots now use ABI 15 and config v8. Rebuild guests for the new
+  function-call encoding. Regenerate existing snapshots on all backends.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.

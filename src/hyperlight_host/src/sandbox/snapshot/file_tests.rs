@@ -567,7 +567,7 @@ fn layered_writer_preserves_blobs_and_transport_geometry() {
         manifest["artifactType"],
         "application/vnd.hyperlight.snapshot.config.v8+json"
     );
-    assert_eq!(config["abi_version"], 14);
+    assert_eq!(config["abi_version"], 15);
     let blobs = snapshot.snapshot_memory().blobs().collect::<Vec<_>>();
     assert_eq!(layers.len(), blobs.len());
 
