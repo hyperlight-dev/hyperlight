@@ -122,6 +122,7 @@ interface test-host-resource {
   test-accepts-borrow: func(x: borrow<testresource>);
   test-accepts-own: func(x: own<testresource>);
   test-returns: func() -> own<testresource>;
+  test-drops-own: func(x: own<testresource>);
 }
 
 interface failable {

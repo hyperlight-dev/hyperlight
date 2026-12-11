@@ -20,6 +20,28 @@ pub fn emit_fn_hl_name<M>(s: &State<'_, '_, M>, kebab: &str) -> String {
     }
 }
 
+/// Construct the wire name of the host function that drops a handle
+/// the guest owns to the resource that `v` introduces.
+pub fn emit_resource_drop_hl_name(v: &etypes::BoundedTyvar) -> Option<String> {
+    let etypes::TypeBound::SubResource = v.bound else {
+        return None;
+    };
+
+    if !v.origin.is_imported() {
+        return None;
+    }
+
+    // The path starts with the resource's name, followed by the
+    // instance that exports it, if any.
+    let path = v.origin.path.as_ref()?;
+    let name = format!("[resource-drop]{}", path.first()?.name());
+
+    match path.get(1) {
+        Some(instance) => Some(format!("{}#{name}", instance.name())),
+        None => Some(name),
+    }
+}
+
 /// Emit code to unmarshal a value into a toplevel type (i.e. types
 /// that cannot be represented inline in a valtype).
 /// - `id`: an ident of a slice that the code will unmarshal from; also
@@ -364,8 +386,8 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                         (::wasmtime::component::Resource::<#rid>::new_borrow(i), 4)
                     }
                 } else {
-                    // TODO: When we add the Drop impl (#810), we need
-                    // to make sure it does not get called here
+                    // The guest does not own a borrowed handle, so
+                    // `ManuallyDrop` keeps it from being dropped.
                     //
                     // If we tried to actually return a reference
                     // here, rustc would get mad about the temporary
@@ -379,7 +401,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                     quote! {
                         let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
 
-                        (#rid { rep: i }, 4)
+                        (::core::mem::ManuallyDrop::new(#rid { rep: i }), 4)
                     }
                 }
             } else {
@@ -661,13 +683,15 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (3) {:?} {:?}", ht, vi);
             if s.is_guest {
-                let call = if s.is_wasmtime_guest {
-                    quote! { () }
+                let rep = if s.is_wasmtime_guest {
+                    quote! { #id.rep() }
                 } else {
-                    quote! {}
+                    // The host owns the value from here on, so the
+                    // handle must not be dropped.
+                    quote! { ::core::mem::ManuallyDrop::new(#id).rep }
                 };
                 quote! {
-                    alloc::vec::Vec::from(u32::to_le_bytes(#id.rep #call))
+                    alloc::vec::Vec::from(u32::to_le_bytes(#rep))
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
@@ -740,7 +764,7 @@ pub fn emit_hl_unmarshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStr
         }
     }
     if s.is_guest && !s.is_wasmtime_guest && is_borrow(pt) {
-        quote! { &({ #toks }.0) }
+        quote! { &*({ #toks }.0) }
     } else {
         quote! { { #toks }.0 }
     }

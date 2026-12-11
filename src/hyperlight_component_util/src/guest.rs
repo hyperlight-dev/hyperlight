@@ -12,7 +12,7 @@ use crate::emit::{
 use crate::etypes::{Component, Defined, ExternDecl, ExternDesc, Handleable, Instance, Tyvar};
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_result,
+    emit_hl_unmarshal_result, emit_resource_drop_hl_name,
 };
 use crate::{resource, rtypes};
 
@@ -255,6 +255,8 @@ fn emit_export_instance<'a, 'b, 'c>(
 
 /// Emit (via mutating `s`):
 /// - a resource table for each resource exported by this component
+/// - a handle type for each resource. Dropping a handle to a host
+///   resource calls the host to drop the resource.
 /// - impl T for Host for each relevant trait T
 ///
 /// Emit (via returning):
@@ -290,10 +292,27 @@ fn emit_component<'a, 'b, 'c>(
     );
     s.root_mod
         .items
-        .extend(s.bound_vars.iter().enumerate().map(|(i, _)| {
+        .extend(s.bound_vars.iter().enumerate().map(|(i, v)| {
             let id = format_ident!("HostResource{}", i);
+            let drop = emit_resource_drop_hl_name(v).map(|hln| {
+                quote! {
+                    impl ::core::ops::Drop for #id {
+                        fn drop(&mut self) {
+                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<u8>>(
+                                #hln,
+                                (::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),),
+                            );
+
+                            if let ::core::result::Result::Err(e) = ret {
+                                panic!("{} failed: {:?}", #hln, e);
+                            }
+                        }
+                    }
+                }
+            });
             quote! {
                 pub struct #id { rep: u32 }
+                #drop
             }
         }));
 

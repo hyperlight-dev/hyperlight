@@ -735,6 +735,30 @@ mod wit_test {
         }
     }
 
+    #[test]
+    fn host_rejects_dropping_an_invalid_resource_handle() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        // The guest owns no handles, so any handle is invalid.
+        let handle = u32::MAX.to_le_bytes().to_vec();
+        let err = target
+            .sb
+            .call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/host-resource#[resource-drop]testresource".to_string(),
+                    handle,
+                ),
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            &err,
+            HyperlightError::GuestError(ErrorCode::HostFunctionError, msg)
+                if msg == "invalid resource handle"
+        ));
+    }
+
     prop_compose! {
         fn arb_testrecord()(contents in ".*", length in any::<u64>()) -> roundtrip::Testrecord {
             roundtrip::Testrecord { contents, length }
@@ -941,6 +965,21 @@ mod wit_test {
             inst.test_returns().unwrap();
         }
         assert!(crate::HAS_BEEN_DROPPED.load(Relaxed));
+        drop(guard);
+    }
+
+    #[test]
+    fn test_host_resource_dropped_by_the_guest() {
+        let guard = crate::SERIALIZE_TEST_RESOURCE_TESTS.lock();
+        crate::HAS_BEEN_DROPPED.store(false, Relaxed);
+
+        let mut sb = sb();
+        let r = crate::TestResource::new("strabc".to_string(), 'c');
+        sb.test_host_resource().test_drops_own(r).unwrap();
+
+        // The value drops while the sandbox that holds its table lives.
+        assert!(crate::HAS_BEEN_DROPPED.load(Relaxed));
+        drop(sb);
         drop(guard);
     }
 }

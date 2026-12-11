@@ -6,7 +6,7 @@
 
 use hyperlight_component_util::emit::split_wit_name;
 use hyperlight_component_util::etypes::{Component, ExternDecl, ExternDesc, Func, Param};
-use hyperlight_component_util::hl::emit_fn_hl_name;
+use hyperlight_component_util::hl::{emit_fn_hl_name, emit_resource_drop_hl_name};
 
 use crate::codec::{read, ty, write};
 use crate::names::{Src, camel, member, pascal, string_literal};
@@ -548,11 +548,31 @@ fn emit_component<'b>(
         }
     }
     if resources {
+        emit_resource_drops(s, &mut src);
         src.line("return __resources;");
     }
     src.close();
     src.close();
     src
+}
+
+/// Registers the `[resource-drop]` host function of each resource. The
+/// guest calls it with a handle it owns when it drops the handle, and the
+/// host takes the value out of its table.
+fn emit_resource_drops(s: &S, src: &mut Src) {
+    for r in &s.root_mod.resources {
+        let name = emit_resource_drop_hl_name(&s.bound_vars[r.var])
+            .expect("only resources the host defines have tables");
+        src.line(format!(
+            "registry.Register({}, 1, __args =>",
+            string_literal(&name)
+        ));
+        src.open();
+        src.line(format!("var __r0 = new {RT}.WireReader(__args[0]);"));
+        src.line(format!("__resources.{}.Take(__r0.U32());", r.table));
+        src.line("return global::System.Array.Empty<byte>();");
+        src.close_with("});");
+    }
 }
 
 /// The class holding a handle table for each resource.

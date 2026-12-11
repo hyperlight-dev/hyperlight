@@ -9,10 +9,10 @@ use crate::emit::{
     kebab_to_exports_name, kebab_to_fn, kebab_to_getter, kebab_to_imports_name, kebab_to_namespace,
     kebab_to_type, kebab_to_var, split_wit_name,
 };
-use crate::etypes::{Component, ExternDecl, ExternDesc, Instance, Tyvar};
+use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_result,
+    emit_hl_unmarshal_result, emit_resource_drop_hl_name,
 };
 use crate::{resource, rtypes};
 
@@ -331,8 +331,45 @@ fn kebab_to_wrapper_name(trait_name: &str) -> Ident {
     format_ident!("{}Sandbox", kebab_to_type(trait_name))
 }
 
+/// Emit (via returning) code to register a host function that drops
+/// the resource behind a handle the guest owns, or `None` if `v` is
+/// not a host resource. `i` is the index of `v`, which names its
+/// resource table.
+///
+/// The host function takes the value out of an owned table entry,
+/// unlocks the table, then drops the value. It fails on any other
+/// handle, so the guest cannot clear an entry the host lent it.
+fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
+    let hln = emit_resource_drop_hl_name(v)?;
+    let rid = format_ident!("resource{}", i);
+
+    Some(quote! {
+        let captured_rts = rts.clone();
+        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<u8>| {
+            let mut rts = captured_rts.lock()
+                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+
+            // A handle is a 4-byte little-endian `u32` on the wire.
+            let value = handle
+                .first_chunk::<4>()
+                .and_then(|i| rts.#rid.get_mut(u32::from_le_bytes(*i) as usize))
+                .filter(|e| matches!(e, ::hyperlight_common::resource::ResourceEntry::Owned(_)))
+                .and_then(::hyperlight_common::resource::ResourceEntry::take);
+
+            // Unlock first, so the value's destructor cannot poison the table.
+            ::std::mem::drop(rts);
+
+            value
+                .map(|_| ::std::vec::Vec::<u8>::new())
+                .ok_or_else(|| ::hyperlight_host::new_error!("invalid resource handle"))
+        })?;
+    })
+}
+
 /// Emit (via mutating `s`):
 /// - a resource table for each resource exported by this component
+/// - a function that registers each import, and a function for each
+///   host resource that drops a handle the guest owns, as host functions
 /// - a wrapper type encapsulating a sandbox and a wrapper table that
 ///   implements the relevant export trait
 /// - an implementation of the component trait itself for Hyperlight's
@@ -357,6 +394,13 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         None,
         false,
     );
+
+    let drops = s
+        .bound_vars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| emit_resource_drop(i, v))
+        .collect::<Vec<_>>();
 
     s.var_offset = ct.instance.evars.len();
     s.cur_trait = Some(import_trait.clone());
@@ -402,6 +446,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             let rts = ::std::sync::Arc::new(::std::sync::Mutex::new(#rtsid::new()));
             let #import_id = ::std::sync::Arc::new(::std::sync::Mutex::new(i));
             #(#imports)*
+            #(#drops)*
             Ok(rts)
         }
         impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send, S: ::hyperlight_host::sandbox::Callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
