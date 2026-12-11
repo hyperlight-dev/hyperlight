@@ -28,4 +28,30 @@ pub use hyperlight_common::flatbuffer_wrappers::function_types::Values;
 pub use hyperlight_common::flatbuffer_wrappers::host_function_definition::HostFunctionDefinition;
 /// Re-export for `HostFunctionDetails`
 pub use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
+/// Borrowed call arguments.
+///
+/// ```no_run
+/// # fn call(sandbox: &mut hyperlight_host::Sandbox) -> hyperlight_host::Result<()> {
+/// let data = vec![1u8, 2, 3];
+/// let args = ("tag", &data[..], 7u64);
+/// sandbox.call::<()>("Put", args)?;
+/// sandbox.call::<()>("Put", args)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Owned strings and byte vectors are not arguments.
+///
+/// ```compile_fail
+/// # fn call(sandbox: &mut hyperlight_host::Sandbox) {
+/// let _ = sandbox.call::<String>("Echo", String::from("hello"));
+/// # }
+/// ```
+///
+/// ```compile_fail
+/// # fn call(sandbox: &mut hyperlight_host::Sandbox) {
+/// let _ = sandbox.call::<Vec<u8>>("Echo", vec![1u8, 2, 3]);
+/// # }
+/// ```
+pub use hyperlight_common::func::Arguments;
 pub use hyperlight_common::func::{ResultType, SupportedType, ValueTuple};

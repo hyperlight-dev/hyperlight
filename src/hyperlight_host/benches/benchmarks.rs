@@ -132,20 +132,20 @@ fn sandbox_lifecycle_benchmark(c: &mut Criterion) {
 
 fn bench_guest_call(b: &mut criterion::Bencher, size: SandboxSize) {
     let mut sbox = create_multiuse_sandbox_with_size(size);
-    warm_up(|| sbox.call::<String>("Echo", "hello\n".to_string()).unwrap());
-    b.iter(|| sbox.call::<String>("Echo", "hello\n".to_string()).unwrap());
+    warm_up(|| sbox.call::<String>("Echo", "hello\n").unwrap());
+    b.iter(|| sbox.call::<String>("Echo", "hello\n").unwrap());
 }
 
 fn bench_guest_call_with_restore(b: &mut criterion::Bencher, size: SandboxSize) {
     let mut sbox = create_multiuse_sandbox_with_size(size);
     let snapshot = sbox.snapshot().unwrap();
     warm_up(|| {
-        sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+        sbox.call::<String>("Echo", "hello\n").unwrap();
         sbox.restore(snapshot.clone()).unwrap();
     });
 
     b.iter(|| {
-        sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+        sbox.call::<String>("Echo", "hello\n").unwrap();
         sbox.restore(snapshot.clone()).unwrap();
     });
 }
@@ -178,7 +178,7 @@ fn bench_guest_call_different_thread(b: &mut criterion::Bencher, size: SandboxSi
             // Ensure vcpu is "bound" on this main thread
             {
                 let mut sbox = sbox.lock().unwrap();
-                sbox.call::<String>("Echo", "warmup\n".to_string()).unwrap();
+                sbox.call::<String>("Echo", "warmup\n").unwrap();
             }
 
             let barrier = Arc::new(Barrier::new(2));
@@ -191,7 +191,7 @@ fn bench_guest_call_different_thread(b: &mut criterion::Bencher, size: SandboxSi
                 let mut sbox = sbox_clone.lock().unwrap();
                 let start = Instant::now();
                 // Measure the first call after thread switch
-                sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+                sbox.call::<String>("Echo", "hello\n").unwrap();
                 start.elapsed()
             });
 
@@ -358,14 +358,14 @@ fn bench_snapshot_create(b: &mut criterion::Bencher, size: SandboxSize) {
     b.iter_custom(|iters| {
         let mut sbox = create_multiuse_sandbox_with_size(size);
         warm_up(|| {
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
             sbox.snapshot().unwrap()
         });
         let mut total_duration = Duration::ZERO;
 
         for _ in 0..iters {
             // Make a call to modify memory
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
 
             // Measure only the snapshot creation time
             let start = Instant::now();
@@ -385,14 +385,14 @@ fn bench_snapshot_restore(b: &mut criterion::Bencher, size: SandboxSize) {
         // Create initial snapshot
         let snapshot = sbox.snapshot().unwrap();
         warm_up(|| {
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
             sbox.restore(snapshot.clone()).unwrap();
         });
         let mut total_duration = Duration::ZERO;
 
         for _ in 0..iters {
             // Make a call to modify memory
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
 
             // Measure only the restore time
             let start = Instant::now();
@@ -409,14 +409,14 @@ fn bench_snapshot_call_and_create(b: &mut criterion::Bencher, size: SandboxSize)
     b.iter_custom(|iters| {
         let mut sbox = create_multiuse_sandbox_with_size(size);
         warm_up(|| {
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
             sbox.snapshot().unwrap()
         });
         let mut total_duration = Duration::ZERO;
 
         for _ in 0..iters {
             let start = Instant::now();
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
             let snapshot = sbox.snapshot().unwrap();
             total_duration += start.elapsed();
 
@@ -432,18 +432,18 @@ fn bench_snapshot_restore_alternate(b: &mut criterion::Bencher, size: SandboxSiz
     b.iter_custom(|iters| {
         let mut sbox = create_multiuse_sandbox_with_size(size);
         let first = sbox.snapshot().unwrap();
-        sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+        sbox.call::<String>("Echo", "hello\n").unwrap();
         let snapshots = [first, sbox.snapshot().unwrap()];
         for snapshot in &snapshots {
             warm_up(|| {
-                sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+                sbox.call::<String>("Echo", "hello\n").unwrap();
                 sbox.restore(snapshot.clone()).unwrap();
             });
         }
         let mut total_duration = Duration::ZERO;
 
         for i in 0..iters {
-            sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+            sbox.call::<String>("Echo", "hello\n").unwrap();
 
             let start = Instant::now();
             sbox.restore(snapshots[(i % 2) as usize].clone()).unwrap();
@@ -544,7 +544,7 @@ fn retained_buffers_benchmark(c: &mut Criterion) {
                 let mut elapsed = Duration::ZERO;
 
                 for _ in 0..iterations {
-                    sandbox.call::<String>("Echo", "hello".to_string()).unwrap();
+                    sandbox.call::<String>("Echo", "hello").unwrap();
 
                     let start = Instant::now();
                     sandbox.restore(snapshot.clone()).unwrap();
@@ -556,10 +556,10 @@ fn retained_buffers_benchmark(c: &mut Criterion) {
         });
 
         group.bench_function(BenchmarkId::new("restore_and_first_request", name), |b| {
-            sandbox.call::<String>("Echo", "hello".to_string()).unwrap();
+            sandbox.call::<String>("Echo", "hello").unwrap();
             b.iter(|| {
                 sandbox.restore(snapshot.clone()).unwrap();
-                sandbox.call::<String>("Echo", "hello".to_string()).unwrap()
+                sandbox.call::<String>("Echo", "hello").unwrap()
             });
         });
     };
@@ -570,7 +570,7 @@ fn retained_buffers_benchmark(c: &mut Criterion) {
     let payload = vec![Bytes::from(vec![0xa5; 2 * PAGE_SIZE])];
 
     for func in ["RetainGuestByteChunks", "RetainHostByteChunks"] {
-        let retained: i32 = sandbox.call(func, payload.clone()).unwrap();
+        let retained: i32 = sandbox.call(func, &payload).unwrap();
         assert_eq!(retained as usize, 2 * PAGE_SIZE);
     }
 
@@ -608,18 +608,15 @@ fn guest_call_benchmark_large_param(c: &mut Criterion) {
         let mut sandbox = sandbox.evolve().unwrap();
         warm_up(|| {
             sandbox
-                .call::<()>("LargeParameters", (large_vec.clone(), large_string.clone()))
+                .call::<()>("LargeParameters", (&large_vec, &large_string))
                 .unwrap()
         });
 
-        b.iter_with_setup(
-            || (large_vec.clone(), large_string.clone()),
-            |(vec_clone, string_clone)| {
-                sandbox
-                    .call::<()>("LargeParameters", (vec_clone, string_clone))
-                    .unwrap()
-            },
-        );
+        b.iter(|| {
+            sandbox
+                .call::<()>("LargeParameters", (&large_vec, &large_string))
+                .unwrap()
+        });
     });
 
     group.finish();
@@ -771,20 +768,18 @@ fn sample_workloads_benchmark(c: &mut Criterion) {
             .unwrap()
             .evolve()
             .unwrap();
+        let input = vec![1u8; 24 * 1024];
         warm_up(|| {
             sandbox
-                .call::<Vec<u8>>("24K_in_8K_out", (vec![1; 24 * 1024],))
+                .call::<Vec<u8>>("24K_in_8K_out", &input[..])
                 .unwrap()
         });
 
-        b.iter_with_setup(
-            || vec![1; 24 * 1024],
-            |input| {
-                let ret: Vec<u8> = sandbox.call("24K_in_8K_out", (input,)).unwrap();
-                assert_eq!(ret.len(), 8 * 1024, "Expected output length to be 8K");
-                std::hint::black_box(ret);
-            },
-        );
+        b.iter(|| {
+            let ret: Vec<u8> = sandbox.call("24K_in_8K_out", &input[..]).unwrap();
+            assert_eq!(ret.len(), 8 * 1024, "Expected output length to be 8K");
+            std::hint::black_box(ret);
+        });
     }
 
     group.bench_function("24K_in_8K_out_c", |b| {
@@ -933,7 +928,7 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
                 || (),
                 |_| {
                     let mut sbox = create_multiuse_sandbox_with_size(size);
-                    sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+                    sbox.call::<String>("Echo", "hello\n").unwrap();
                     sbox
                 },
                 criterion::BatchSize::PerIteration,
@@ -953,7 +948,7 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
                     let mut sbox = SandboxBuilder::from_snapshot(std::sync::Arc::new(loaded))
                         .build()
                         .unwrap();
-                    sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+                    sbox.call::<String>("Echo", "hello\n").unwrap();
                     sbox
                 },
                 criterion::BatchSize::PerIteration,
@@ -975,7 +970,7 @@ fn snapshot_file_benchmark(c: &mut Criterion) {
                         let mut sbox = SandboxBuilder::from_snapshot(std::sync::Arc::new(loaded))
                             .build()
                             .unwrap();
-                        sbox.call::<String>("Echo", "hello\n".to_string()).unwrap();
+                        sbox.call::<String>("Echo", "hello\n").unwrap();
                         sbox
                     },
                     criterion::BatchSize::PerIteration,
@@ -1157,12 +1152,9 @@ fn h2g_streams_benchmark(c: &mut Criterion) {
         let data = vec![0x5a; count as usize * len as usize];
         let total = data.len() as i32;
 
-        warm_up(|| sandbox.call::<i32>("VecBytesLen", data.clone()).unwrap());
+        warm_up(|| sandbox.call::<i32>("VecBytesLen", &data).unwrap());
 
-        b.iter_with_setup(
-            || data.clone(),
-            |data| assert_eq!(sandbox.call::<i32>("VecBytesLen", data).unwrap(), total),
-        );
+        b.iter(|| assert_eq!(sandbox.call::<i32>("VecBytesLen", &data).unwrap(), total));
     }
 
     /// Calls `ByteChunksLen` in each iteration.
@@ -1171,16 +1163,14 @@ fn h2g_streams_benchmark(c: &mut Criterion) {
         let chunks = vec![Bytes::from(vec![0x5a; len as usize]); count as usize];
         let total = count as i32 * len as i32;
 
-        warm_up(|| {
-            sandbox
-                .call::<i32>("ByteChunksLen", chunks.clone())
-                .unwrap()
-        });
+        warm_up(|| sandbox.call::<i32>("ByteChunksLen", &chunks).unwrap());
 
-        b.iter_with_setup(
-            || chunks.clone(),
-            |chunks| assert_eq!(sandbox.call::<i32>("ByteChunksLen", chunks).unwrap(), total),
-        );
+        b.iter(|| {
+            assert_eq!(
+                sandbox.call::<i32>("ByteChunksLen", &chunks).unwrap(),
+                total
+            )
+        });
     }
 
     /// Calls `function` with a stream, then writes `count` clones of `chunk` to it and closes it.

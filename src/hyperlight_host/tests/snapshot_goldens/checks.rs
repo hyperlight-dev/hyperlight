@@ -194,7 +194,7 @@ fn guest_types_round_trip(golden: &GoldenTest) -> Result<(), String> {
 
     for v in [String::new(), "hello".to_string(), "héllo 🌍".to_string()] {
         let got: String = sbox
-            .call("Echo", v.clone())
+            .call("Echo", &v)
             .map_err(|e| format!("Echo({v:?}): {e}"))?;
         if got != v {
             return Err(format!("Echo({v:?}) returned {got:?}"));
@@ -206,7 +206,7 @@ fn guest_types_round_trip(golden: &GoldenTest) -> Result<(), String> {
         (0..256u32).map(|i| (i & 0xff) as u8).collect::<Vec<u8>>(),
     ] {
         let got: Vec<u8> = sbox
-            .call("GetSizePrefixedBuffer", v.clone())
+            .call("GetSizePrefixedBuffer", &v)
             .map_err(|e| format!("GetSizePrefixedBuffer(len={}): {e}", v.len()))?;
         if got != v {
             return Err(format!(
@@ -220,17 +220,7 @@ fn guest_types_round_trip(golden: &GoldenTest) -> Result<(), String> {
         .call(
             "PrintElevenArgs",
             (
-                "a".to_string(),
-                1i32,
-                2i64,
-                "b".to_string(),
-                "c".to_string(),
-                true,
-                false,
-                3u32,
-                4u64,
-                5i32,
-                6.5f32,
+                "a", 1i32, 2i64, "b", "c", true, false, 3u32, 4u64, 5i32, 6.5f32,
             ),
         )
         .map_err(|e| format!("PrintElevenArgs: {e}"))?;
@@ -246,10 +236,14 @@ fn guest_types_round_trip(golden: &GoldenTest) -> Result<(), String> {
 fn host_round_trips(golden: &GoldenTest) -> Result<(), String> {
     let mut sbox = golden.load_sandbox()?;
     macro_rules! rt {
-        ($name:expr, $ty:ty, $value:expr) => {{
+        ($name:expr, $ty:ty, $value:expr) => {
+            rt!($name, $ty, $value, |v| *v)
+        };
+        ($name:expr, $ty:ty, $value:expr, |$v:ident| $arg:expr) => {{
             let v: $ty = $value;
+            let $v = &v;
             let got: $ty = sbox
-                .call($name, v.clone())
+                .call($name, $arg)
                 .map_err(|e| format!("{}({:?}): {e}", $name, v))?;
             if got != v {
                 return Err(format!("{}({:?}) returned {:?}", $name, v, got));
@@ -263,8 +257,18 @@ fn host_round_trips(golden: &GoldenTest) -> Result<(), String> {
     rt!("RoundTripHostF32", f32, -1.25);
     rt!("RoundTripHostF64", f64, 1234.5);
     rt!("RoundTripHostBool", bool, false);
-    rt!("RoundTripHostString", String, "round-trip".to_string());
-    rt!("RoundTripHostVecBytes", Vec<u8>, vec![0u8, 1, 2, 3, 0xff]);
+    rt!(
+        "RoundTripHostString",
+        String,
+        "round-trip".to_string(),
+        |v| v
+    );
+    rt!(
+        "RoundTripHostVecBytes",
+        Vec<u8>,
+        vec![0u8, 1, 2, 3, 0xff],
+        |v| v
+    );
     let _: () = sbox
         .call("RoundTripHostNoOp", ())
         .map_err(|e| format!("RoundTripHostNoOp: {e}"))?;

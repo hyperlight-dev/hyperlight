@@ -41,21 +41,19 @@ fn main() -> hyperlight_host::Result<()> {
     #[cfg(target_arch = "aarch64")]
     multi_use_sandbox_dbg.call::<()>("NoOp", ()).unwrap();
 
-    let message =
-        "Hello, World! I am executing inside of a VM with debugger attached :)\n".to_string();
+    let message = "Hello, World! I am executing inside of a VM with debugger attached :)\n";
     multi_use_sandbox_dbg
         .call::<i32>(
             "PrintOutput", // function must be defined in the guest binary
-            message.clone(),
+            message,
         )
         .unwrap();
 
-    let message =
-        "Hello, World! I am executing inside of a VM without debugger attached :)\n".to_string();
+    let message = "Hello, World! I am executing inside of a VM without debugger attached :)\n";
     multi_use_sandbox
         .call::<i32>(
             "PrintOutput", // function must be defined in the guest binary
-            message.clone(),
+            message,
         )
         .unwrap();
 
@@ -566,10 +564,7 @@ mod tests {
             let mut sbox = SandboxBuilder::from_snapshot(snap_thread)
                 .guest_debug_info(DebugInfo { port: PORT })
                 .build()?;
-            sbox.call::<i32>(
-                "PrintOutput",
-                "Hello from a from_snapshot sandbox\n".to_string(),
-            )?;
+            sbox.call::<i32>("PrintOutput", "Hello from a from_snapshot sandbox\n")?;
             Ok(())
         });
 

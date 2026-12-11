@@ -102,7 +102,7 @@ fn retained_h2g_bootstrap_survives_oci_round_trip() {
     sandbox
         .call::<i32>(
             "RetainGuestByteChunks",
-            vec![Bytes::from(vec![0x5a; 6 * 1024])],
+            &[Bytes::from(vec![0x5a; 6 * 1024])][..],
         )
         .unwrap();
 
@@ -118,7 +118,7 @@ fn retained_h2g_bootstrap_survives_oci_round_trip() {
     let mut restored = SandboxBuilder::from_snapshot(loaded).build().unwrap();
 
     let length: i32 = restored
-        .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 24 * 1024])])
+        .call("ByteChunksLen", &[Bytes::from(vec![0x3c; 24 * 1024])][..])
         .unwrap();
 
     assert_eq!(length, 24 * 1024);
@@ -481,7 +481,7 @@ fn round_trip_save_load_call() {
     let mut sbox2 =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
 
-    let result: String = sbox2.call("Echo", "hello\n".to_string()).unwrap();
+    let result: String = sbox2.call("Echo", "hello\n").unwrap();
     assert_eq!(result, "hello\n");
 }
 
@@ -670,12 +670,7 @@ fn layered_snapshot_recapture_round_trip() {
     assert_eq!(loaded.snapshot_memory().layers().len(), data_layers);
     let mut sandbox =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    assert_eq!(
-        sandbox
-            .call::<String>("Echo", "layers".to_string())
-            .unwrap(),
-        "layers"
-    );
+    assert_eq!(sandbox.call::<String>("Echo", "layers").unwrap(), "layers");
     let initial = sandbox.call::<i32>("GetStatic", ()).unwrap();
     assert_eq!(
         sandbox.call::<i32>("AddToStatic", 42).unwrap(),
@@ -1416,10 +1411,10 @@ fn snapshot_and_pt_size_round_trip() {
 #[test]
 fn snapshot_generation_round_trip() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "a".to_string()).unwrap();
+    sbox.call::<String>("Echo", "a").unwrap();
     let snap1 = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "b".to_string()).unwrap();
-    sbox.call::<String>("Echo", "c".to_string()).unwrap();
+    sbox.call::<String>("Echo", "b").unwrap();
+    sbox.call::<String>("Echo", "c").unwrap();
     let snap3 = sbox.snapshot().unwrap();
     let gen1 = snap1.snapshot_generation();
     let gen3 = snap3.snapshot_generation();
@@ -2524,9 +2519,9 @@ fn save_appends_into_existing_layout_with_new_tag() {
 #[test]
 fn save_replaces_descriptor_for_same_tag() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "first".to_string()).unwrap();
+    sbox.call::<String>("Echo", "first").unwrap();
     let snap_first = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "second".to_string()).unwrap();
+    sbox.call::<String>("Echo", "second").unwrap();
     let snap_second = sbox.snapshot().unwrap();
     let gen_second = snap_second.snapshot_generation();
 
@@ -2705,11 +2700,11 @@ fn save_shares_blobs_across_tags_with_identical_content() {
 fn save_replace_in_middle_preserves_other_tags() {
     let mut sbox = create_test_sandbox();
     let snap_a = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "x".to_string()).unwrap();
+    sbox.call::<String>("Echo", "x").unwrap();
     let snap_b = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "y".to_string()).unwrap();
+    sbox.call::<String>("Echo", "y").unwrap();
     let snap_c = sbox.snapshot().unwrap();
-    sbox.call::<String>("Echo", "z".to_string()).unwrap();
+    sbox.call::<String>("Echo", "z").unwrap();
     let snap_b2 = sbox.snapshot().unwrap();
     let gen_b2 = snap_b2.snapshot_generation();
 
@@ -2987,7 +2982,7 @@ fn layered_oci_load_restores_data_page_tables_and_transport() {
     assert_eq!(loaded.snapshot_memory().layers().len(), data_layers + 1);
     let mut sandbox =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sandbox.call("Echo", "layered".to_string()).unwrap();
+    let result: String = sandbox.call("Echo", "layered").unwrap();
     assert_eq!(result, "layered");
 }
 
@@ -3574,7 +3569,7 @@ fn load_round_trips() {
     let loaded = Snapshot::load(&path, OciTag::new("latest").unwrap()).unwrap();
     let mut sbox2 =
         Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
-    let result: String = sbox2.call("Echo", "hi\n".to_string()).unwrap();
+    let result: String = sbox2.call("Echo", "hi\n").unwrap();
     assert_eq!(result, "hi\n");
 }
 
@@ -4253,10 +4248,7 @@ fn persisted_non_default_layout_loads_and_runs() {
     let mut restored = Sandbox::from_snapshot(loaded, HostFunctions::default(), None).unwrap();
     assert_eq!(restored.call::<i32>("GetStatic", ()).unwrap(), 42);
     let large = "x".repeat(0x5000);
-    assert_eq!(
-        restored.call::<String>("Echo", large.clone()).unwrap(),
-        large
-    );
+    assert_eq!(restored.call::<String>("Echo", &large).unwrap(), large);
     assert_eq!(
         restored.call::<i32>("CallMalloc", 0x10_000i32).unwrap(),
         0x10_000
@@ -4278,10 +4270,7 @@ fn round_trip_preserves_transport_layout() {
 
     // Span several buffers in both directions.
     let payload = "x".repeat(20 * 1024);
-    assert_eq!(
-        sbox.call::<String>("Echo", payload.clone()).unwrap(),
-        payload
-    );
+    assert_eq!(sbox.call::<String>("Echo", &payload).unwrap(), payload);
 
     let snapshot = sbox.snapshot().unwrap();
     let expected = snapshot.layout().get_transport_arena();
@@ -4304,10 +4293,7 @@ fn round_trip_preserves_transport_layout() {
     let mut restored = SandboxBuilder::from_snapshot(Arc::new(loaded))
         .build()
         .unwrap();
-    assert_eq!(
-        restored.call::<String>("Echo", payload.clone()).unwrap(),
-        payload
-    );
+    assert_eq!(restored.call::<String>("Echo", &payload).unwrap(), payload);
 }
 
 #[test]
@@ -4500,7 +4486,7 @@ fn oci_loaded_snapshot_supports_full_lifecycle() {
 #[test]
 fn save_returns_manifest_digest_that_loads() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "x".to_string()).unwrap();
+    sbox.call::<String>("Echo", "x").unwrap();
     let snap = sbox.snapshot().unwrap();
     let expected_gen = snap.snapshot_generation();
 
@@ -4557,10 +4543,10 @@ fn save_returns_digest_matching_index_manifest_descriptor() {
 #[test]
 fn checked_load_by_digest_selects_correct_manifest_among_tags() {
     let mut sbox = create_test_sandbox();
-    sbox.call::<String>("Echo", "a".to_string()).unwrap();
+    sbox.call::<String>("Echo", "a").unwrap();
     let snap_a = sbox.snapshot().unwrap();
     let gen_a = snap_a.snapshot_generation();
-    sbox.call::<String>("Echo", "b".to_string()).unwrap();
+    sbox.call::<String>("Echo", "b").unwrap();
     let snap_b = sbox.snapshot().unwrap();
     let gen_b = snap_b.snapshot_generation();
 

@@ -443,7 +443,7 @@ mod wit_test {
     use std::sync::atomic::AtomicUsize;
 
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-    use hyperlight_host::func::ValueTuple;
+    use hyperlight_host::func::{Arguments, ValueTuple};
     use hyperlight_host::sandbox::Callable;
     use hyperlight_host::{HostFunctions, HyperlightError};
     use proptest::prelude::*;
@@ -634,7 +634,7 @@ mod wit_test {
                 bytes.extend(invalid.to_le_bytes());
                 let result = target
                     .sb
-                    .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes));
+                    .call::<Vec<u8>>("FuzzHostFunc", (function, &bytes));
                 assert!(matches!(
                     result,
                     Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -647,7 +647,7 @@ mod wit_test {
                 assert_eq!(
                     target
                         .sb
-                        .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), valid.clone()),)
+                        .call::<Vec<u8>>("FuzzHostFunc", (function, &valid))
                         .unwrap(),
                     valid
                 );
@@ -667,10 +667,7 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>(
-                    "FuzzHostFunc",
-                    ("roundtrip-empty".to_string(), Vec::<u8>::new()),
-                )
+                .call::<Vec<u8>>("FuzzHostFunc", ("roundtrip-empty", &[0u8; 0]),)
                 .unwrap(),
             Vec::<u8>::new()
         );
@@ -697,7 +694,7 @@ mod wit_test {
                     .sb
                     .call::<Vec<u8>>(
                         "FuzzHostFunc",
-                        "test:char-array/resources#[constructor]tracked".to_string(),
+                        "test:char-array/resources#[constructor]tracked",
                     )
                     .unwrap();
                 bytes.extend(handle);
@@ -712,7 +709,7 @@ mod wit_test {
 
             let result = target.sb.call::<Vec<u8>>(
                 "FuzzHostFunc",
-                ("test:char-array/resources#consume".to_string(), bytes),
+                ("test:char-array/resources#consume", &bytes),
             );
             if invalid_index.is_some() {
                 assert!(matches!(
@@ -748,8 +745,8 @@ mod wit_test {
             .call::<Vec<u8>>(
                 "FuzzHostFunc",
                 (
-                    "test:wit/host-resource#[resource-drop]testresource".to_string(),
-                    handle,
+                    "test:wit/host-resource#[resource-drop]testresource",
+                    &handle,
                 ),
             )
             .unwrap_err();
@@ -767,7 +764,7 @@ mod wit_test {
 
         let result = target.sb.call::<Vec<u8>>(
             "FuzzHostFunc",
-            ("test:wit/roundtrip#roundtrip-u32".to_string(), vec![1u8, 2]),
+            ("test:wit/roundtrip#roundtrip-u32", &[1u8, 2]),
         );
         assert!(matches!(
             result,
@@ -782,10 +779,7 @@ mod wit_test {
 
         let result = target.sb.call::<Vec<u8>>(
             "FuzzHostFunc",
-            (
-                "test:wit/roundtrip#roundtrip-string".to_string(),
-                vec![5, 0, 0, 0, b'a'],
-            ),
+            ("test:wit/roundtrip#roundtrip-string", &[5, 0, 0, 0, b'a']),
         );
         assert!(matches!(
             result,
@@ -800,10 +794,7 @@ mod wit_test {
 
         let result = target.sb.call::<Vec<u8>>(
             "FuzzHostFunc",
-            (
-                "test:wit/roundtrip#roundtrip-string".to_string(),
-                vec![1u8, 0, 0, 0, 0xff],
-            ),
+            ("test:wit/roundtrip#roundtrip-string", &[1u8, 0, 0, 0, 0xff]),
         );
         assert!(matches!(
             result,
@@ -818,10 +809,7 @@ mod wit_test {
 
         let result = target.sb.call::<Vec<u8>>(
             "FuzzHostFunc",
-            (
-                "test:wit/roundtrip#roundtrip-enum".to_string(),
-                3u32.to_le_bytes().to_vec(),
-            ),
+            ("test:wit/roundtrip#roundtrip-enum", &3u32.to_le_bytes()),
         );
         assert!(matches!(
             result,
@@ -835,10 +823,9 @@ mod wit_test {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
         let function = "test:wit/roundtrip#roundtrip-variant";
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (function.to_string(), 4u32.to_le_bytes().to_vec()),
-        );
+        let result = target
+            .sb
+            .call::<Vec<u8>>("FuzzHostFunc", (function, &4u32.to_le_bytes()));
 
         assert!(matches!(
             result,
@@ -850,7 +837,7 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .call::<Vec<u8>>("FuzzHostFunc", (function, &variant_a))
                 .unwrap(),
             variant_a
         );
@@ -863,7 +850,7 @@ mod wit_test {
 
         let result = target
             .sb
-            .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), vec![0u8; 3]));
+            .call::<Vec<u8>>("FuzzHostFunc", (function, &[0u8; 3]));
 
         assert!(matches!(
             result,
@@ -875,7 +862,7 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .call::<Vec<u8>>("FuzzHostFunc", (function, &variant_a))
                 .unwrap(),
             variant_a
         );
@@ -887,10 +874,7 @@ mod wit_test {
 
         let result = target.sb.call::<Vec<u8>>(
             "FuzzHostFunc",
-            (
-                "test:wit/host-resource#return-own".to_string(),
-                99u32.to_le_bytes().to_vec(),
-            ),
+            ("test:wit/host-resource#return-own", &99u32.to_le_bytes()),
         );
         assert!(matches!(
             result,
@@ -906,9 +890,9 @@ mod wit_test {
         let result = target.sb.call::<Vec<u8>>(
             "FuzzHostFunc",
             (
-                "test:wit/host-resource#[method]testresource.append-char".to_string(),
-                99u32.to_le_bytes().to_vec(),
-                u32::from('a').to_le_bytes().to_vec(),
+                "test:wit/host-resource#[method]testresource.append-char",
+                &99u32.to_le_bytes(),
+                &u32::from('a').to_le_bytes(),
             ),
         );
         assert!(matches!(
@@ -920,10 +904,13 @@ mod wit_test {
 
     mod borrowed_resource {
         use hyperlight_common::component::Negative;
+        use hyperlight_common::func::ValueRef;
         use hyperlight_common::resource::BorrowedResourceGuard;
         use hyperlight_host::{Sandbox, SandboxBuilder};
 
-        use super::{Callable, ErrorCode, HyperlightError, ValueTuple, simple_guest_as_pathbuf};
+        use super::{
+            Arguments, Callable, ErrorCode, HyperlightError, ValueTuple, simple_guest_as_pathbuf,
+        };
 
         mod bindings {
             hyperlight_component_macro::host_bindgen!(
@@ -984,16 +971,16 @@ mod wit_test {
             fn call<Output: ValueTuple>(
                 &mut self,
                 _func_name: &str,
-                args: impl ValueTuple,
+                args: impl Arguments,
             ) -> hyperlight_host::Result<Output> {
-                let (handle,) = <(Vec<u8>,)>::from_value(args.into_value())?;
+                let handle = args.with_args(|args, _| match args {
+                    [ValueRef::Bytes(handle)] => handle.to_vec(),
+                    _ => panic!("expected one byte argument"),
+                });
 
                 let result = self.0.call::<Vec<u8>>(
                     "FuzzHostFunc",
-                    (
-                        "test:borrowed-resource/resources#consume".to_string(),
-                        handle.clone(),
-                    ),
+                    ("test:borrowed-resource/resources#consume", &handle),
                 );
                 assert!(matches!(
                     result,
@@ -1003,7 +990,7 @@ mod wit_test {
 
                 self.0.call(
                     "FuzzHostFunc",
-                    ("test:borrowed-resource/resources#read".to_string(), handle),
+                    ("test:borrowed-resource/resources#read", &handle),
                 )
             }
         }
@@ -1031,7 +1018,7 @@ mod wit_test {
         fn call<Output: ValueTuple>(
             &mut self,
             _func_name: &str,
-            _args: impl ValueTuple,
+            _args: impl Arguments,
         ) -> hyperlight_host::Result<Output> {
             Ok(Output::from_value(self.0.clone().into_value())?)
         }

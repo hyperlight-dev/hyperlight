@@ -41,6 +41,13 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .iter()
                         .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
                         .collect::<Vec<_>>();
+                    // `()` has no fields to borrow.
+                    let args = if marshal.is_empty() {
+                        quote! { marshalled }
+                    } else {
+                        let fields = (0..marshal.len()).map(syn::Index::from);
+                        quote! { (#(marshalled.#fields.as_slice(),)*) }
+                    };
                     let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
                     quote! {
                         fn #n(&mut self, #(#param_decls),*) -> #result_decl {
@@ -54,7 +61,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                             };
                             let #ret = ::hyperlight_host::sandbox::Callable::call::<::std::vec::Vec::<u8>>(&mut self.sb,
                                 #hln,
-                                marshalled,
+                                #args,
                             )?;
                             #[allow(clippy::unused_unit)]
                             let mut rts = self.rt

@@ -826,6 +826,26 @@ fn count_stream_read(mut input: StreamReader<u8>) -> FutureReader<String> {
     })
 }
 
+/// Return a future of the text that `input` carries, then `tag`'s value, then `data`.
+#[guest_function("JoinStreamFuture")]
+fn join_stream_future(
+    mut input: StreamReader<u8>,
+    tag: FutureReader<String>,
+    data: Vec<u8>,
+) -> FutureReader<String> {
+    future::produce(async move {
+        let mut joined = Vec::new();
+
+        while let Some(chunk) = input.read_chunk().await? {
+            joined.extend_from_slice(&chunk);
+        }
+
+        joined.extend_from_slice(tag.await?.as_bytes());
+        joined.extend_from_slice(&data);
+        Ok::<_, StreamError>(String::from_utf8_lossy(&joined).into_owned())
+    })
+}
+
 #[host_function("HostKeepStream")]
 fn host_keep_stream(reader: StreamReader<u8>) -> Result<()>;
 

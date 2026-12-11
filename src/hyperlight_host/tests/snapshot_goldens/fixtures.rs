@@ -85,9 +85,9 @@ fn run_canonical_calls(sbox: &mut Sandbox) {
         .expect("RTH f64");
     sbox.call::<bool>("RoundTripHostBool", true)
         .expect("RTH bool");
-    sbox.call::<String>("RoundTripHostString", "hi".to_string())
+    sbox.call::<String>("RoundTripHostString", "hi")
         .expect("RTH string");
-    sbox.call::<Vec<u8>>("RoundTripHostVecBytes", vec![1u8, 2, 3])
+    sbox.call::<Vec<u8>>("RoundTripHostVecBytes", &[1u8, 2, 3])
         .expect("RTH vec");
     sbox.call::<()>("RoundTripHostNoOp", ()).expect("RTH noop");
 }
