@@ -15,9 +15,9 @@ use mshv_bindings::{
 use mshv_bindings::{hv_arm64_memory_intercept_message, mshv_user_mem_region};
 #[cfg(all(mshv3, target_arch = "x86_64"))]
 use mshv_bindings::{hv_x64_memory_intercept_message, mshv_user_mem_region};
-#[cfg(target_os = "windows")]
-use windows::Win32::System::Hypervisor::{self, WHV_MEMORY_ACCESS_TYPE};
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use crate::bindings::{self as Hypervisor, WHV_MEMORY_ACCESS_TYPE};
 #[cfg(target_os = "windows")]
 use crate::hypervisor::wrappers::HandleWrapper;
 
@@ -64,11 +64,9 @@ impl std::fmt::Display for MemoryRegionFlags {
     }
 }
 
-#[cfg(target_os = "windows")]
-impl TryFrom<WHV_MEMORY_ACCESS_TYPE> for MemoryRegionFlags {
-    type Error = crate::HyperlightError;
-
-    fn try_from(flags: WHV_MEMORY_ACCESS_TYPE) -> crate::Result<Self> {
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl MemoryRegionFlags {
+    pub(crate) fn try_from_whp_access_type(flags: WHV_MEMORY_ACCESS_TYPE) -> crate::Result<Self> {
         match flags {
             Hypervisor::WHvMemoryAccessRead => Ok(MemoryRegionFlags::READ),
             Hypervisor::WHvMemoryAccessWrite => Ok(MemoryRegionFlags::WRITE),

@@ -119,7 +119,7 @@ impl From<&FloatingPointUnit> for CommonFpu {
 }
 
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Hypervisor::*;
+use crate::bindings::*;
 
 #[cfg(target_os = "windows")]
 impl From<&CommonFpu> for [(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>); WHP_FPU_NAMES_LEN] {
@@ -139,10 +139,7 @@ impl From<&CommonFpu> for [(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>); WHP
                     u32::from_le_bytes([reg[12], reg[13], reg[14], reg[15]]),
                 ],
             };
-            regs[idx] = (
-                WHV_REGISTER_NAME(WHvX64RegisterFpMmx0.0 + i as i32),
-                Align16(value),
-            );
+            regs[idx] = (WHvX64RegisterFpMmx0 + i as i32, Align16(value));
             idx += 1;
         }
 
@@ -174,10 +171,7 @@ impl From<&CommonFpu> for [(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>); WHP
                     u32::from_le_bytes([reg[12], reg[13], reg[14], reg[15]]),
                 ],
             };
-            regs[idx] = (
-                WHV_REGISTER_NAME(WHvX64RegisterXmm0.0 + i as i32),
-                Align16(value),
-            );
+            regs[idx] = (WHvX64RegisterXmm0 + i as i32, Align16(value));
             idx += 1;
         }
 
@@ -245,7 +239,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonFpu 
         let mut seen_registers = HashSet::new();
 
         for (name, value) in regs {
-            let name_id = name.0;
+            let name_id = *name;
 
             // Check for duplicates
             if !seen_registers.insert(name_id) {
@@ -253,8 +247,8 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonFpu 
             }
 
             match name_id {
-                id if (WHvX64RegisterFpMmx0.0..WHvX64RegisterFpMmx0.0 + 8).contains(&id) => {
-                    let idx = (id - WHvX64RegisterFpMmx0.0) as usize;
+                id if (WHvX64RegisterFpMmx0..WHvX64RegisterFpMmx0 + 8).contains(&id) => {
+                    let idx = (id - WHvX64RegisterFpMmx0) as usize;
                     let dwords = unsafe { value.0.Reg128.Dword };
                     fpu.fpr[idx] = [
                         dwords[0].to_le_bytes(),
@@ -267,7 +261,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonFpu 
                     .map_err(|_| FromWhpRegisterError::InvalidEncoding)?;
                 }
 
-                id if id == WHvX64RegisterFpControlStatus.0 => {
+                id if id == WHvX64RegisterFpControlStatus => {
                     let control = unsafe { value.0.FpControlStatus.Anonymous };
                     fpu.fcw = control.FpControl;
                     fpu.fsw = control.FpStatus;
@@ -276,8 +270,8 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonFpu 
                     fpu.last_ip = unsafe { control.Anonymous.LastFpRip };
                 }
 
-                id if (WHvX64RegisterXmm0.0..WHvX64RegisterXmm0.0 + 16).contains(&id) => {
-                    let idx = (id - WHvX64RegisterXmm0.0) as usize;
+                id if (WHvX64RegisterXmm0..WHvX64RegisterXmm0 + 16).contains(&id) => {
+                    let idx = (id - WHvX64RegisterXmm0) as usize;
                     let dwords = unsafe { value.0.Reg128.Dword };
                     fpu.xmm[idx] = [
                         dwords[0].to_le_bytes(),
@@ -290,7 +284,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonFpu 
                     .map_err(|_| FromWhpRegisterError::InvalidEncoding)?;
                 }
 
-                id if id == WHvX64RegisterXmmControlStatus.0 => {
+                id if id == WHvX64RegisterXmmControlStatus => {
                     let control = unsafe { value.0.XmmControlStatus.Anonymous };
                     fpu.mxcsr = control.XmmStatusControl;
                     fpu.last_dp = unsafe { control.Anonymous.LastFpRdp };
@@ -303,7 +297,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonFpu 
         }
 
         // Set of all expected register names
-        let expected_registers: HashSet<i32> = WHP_FPU_NAMES.iter().map(|reg| reg.0).collect();
+        let expected_registers: HashSet<i32> = WHP_FPU_NAMES.iter().copied().collect();
 
         // Technically it should not be possible to have any missing registers at this point
         // since we are guaranteed to have WHP_FPU_NAMES_LEN non-duplicate registers that have passed the match-arm above, but leaving this here for safety anyway
@@ -372,7 +366,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn round_trip_windows_fpu() {
-        use windows::Win32::System::Hypervisor::*;
+        use crate::bindings::*;
 
         let original = sample_common_fpu();
         let windows: [(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>); WHP_FPU_NAMES_LEN] =
@@ -388,7 +382,7 @@ mod tests {
         let err = CommonFpu::try_from(windows.as_ref()).unwrap_err();
         assert_eq!(
             err,
-            FromWhpRegisterError::DuplicateRegister(WHvX64RegisterFpMmx1.0)
+            FromWhpRegisterError::DuplicateRegister(WHvX64RegisterFpMmx1)
         );
 
         // test for passing non-fpu register (e.g. RAX)
@@ -399,7 +393,7 @@ mod tests {
         let err = CommonFpu::try_from(windows.as_ref()).unwrap_err();
         assert_eq!(
             err,
-            FromWhpRegisterError::InvalidRegister(WHvX64RegisterRax.0)
+            FromWhpRegisterError::InvalidRegister(WHvX64RegisterRax)
         );
     }
 }

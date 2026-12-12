@@ -74,7 +74,7 @@ impl From<&CommonDebugRegs> for DebugRegisters {
 }
 
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Hypervisor::*;
+use crate::bindings::*;
 
 #[cfg(target_os = "windows")]
 impl From<&CommonDebugRegs>
@@ -146,7 +146,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonDebu
         let mut seen_registers = HashSet::new();
 
         for &(name, value) in regs {
-            let name_id = name.0;
+            let name_id = name;
 
             // Check for duplicates
             if !seen_registers.insert(name_id) {
@@ -170,10 +170,7 @@ impl TryFrom<&[(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>)]> for CommonDebu
         }
 
         // Set of all expected register names
-        let expected_registers: HashSet<i32> = WHP_DEBUG_REGS_NAMES
-            .map(|name| name.0)
-            .into_iter()
-            .collect();
+        let expected_registers: HashSet<i32> = WHP_DEBUG_REGS_NAMES.into_iter().collect();
 
         // Technically it should not be possible to have any missing registers at this point
         // since we are guaranteed to have WHP_DEBUG_REGS_NAMES_LEN (6) non-duplicate registers that have passed the match-arm above, but leaving this here for safety anyway
@@ -240,7 +237,7 @@ mod tests {
         let err = CommonDebugRegs::try_from(whp_regs.as_ref()).unwrap_err();
         assert_eq!(
             err,
-            FromWhpRegisterError::DuplicateRegister(WHvX64RegisterDr1.0)
+            FromWhpRegisterError::DuplicateRegister(WHvX64RegisterDr1)
         );
 
         // test for passing non-standard register (e.g. CR8)
@@ -251,7 +248,7 @@ mod tests {
         let err = CommonDebugRegs::try_from(whp_regs.as_ref()).unwrap_err();
         assert_eq!(
             err,
-            FromWhpRegisterError::InvalidRegister(WHvX64RegisterCr8.0)
+            FromWhpRegisterError::InvalidRegister(WHvX64RegisterCr8)
         );
     }
 }

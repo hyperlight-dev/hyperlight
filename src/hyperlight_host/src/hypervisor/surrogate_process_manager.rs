@@ -12,21 +12,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use rust_embed::RustEmbed;
 use tracing::{Span, error, info, instrument, warn};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectA, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-};
-use windows::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
-};
-use windows::core::{HSTRING, PCSTR};
+use windows_core::{HSTRING, PCSTR, PCWSTR, PWSTR};
 
 use super::surrogate_process::SurrogateProcess;
 use super::wrappers::HandleWrapper;
 use crate::HyperlightError::WindowsAPIError;
+use crate::bindings::{
+    AssignProcessToJobObject, CREATE_SUSPENDED, CreateJobObjectA, CreateProcessW, HANDLE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, PROCESS_INFORMATION,
+    SECURITY_ATTRIBUTES, STARTUPINFOW, SetInformationJobObject, TerminateJobObject,
+};
 use crate::{Result, log_then_return, new_error};
 
 // Use the rust-embed crate to embed the hyperlights_surrogate.exe
@@ -312,14 +308,12 @@ impl Drop for SurrogateProcessManager {
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
     fn drop(&mut self) {
         let handle: HANDLE = self.job_handle.into();
-        if unsafe {
+        if !unsafe {
             // Terminating the job object will terminate all the surrogate
             // processes.
 
-            TerminateJobObject(handle, 0)
-        }
-        .is_err()
-        {
+            TerminateJobObject(handle, 0).as_bool()
+        } {
             error!("surrogate job objects were not all terminated");
         }
     }
@@ -368,13 +362,16 @@ pub(crate) fn surrogates_disabled() -> bool {
 // Creates a job object that will terminate all the surrogate processes when the struct instance is dropped.
 #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
 fn create_job_object() -> Result<HandleWrapper> {
-    let security_attributes: SECURITY_ATTRIBUTES = Default::default();
+    let mut security_attributes: SECURITY_ATTRIBUTES = Default::default();
 
-    let job_object = unsafe { CreateJobObjectA(Some(&security_attributes), PCSTR::null())? };
+    let job_object = unsafe { CreateJobObjectA(&mut security_attributes, PCSTR::null()) };
+    if job_object.is_null() {
+        return Err(WindowsAPIError(windows_result::Error::from_thread()));
+    }
 
     let mut job_object_information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as u32,
             ..Default::default()
         },
         ..Default::default()
@@ -388,6 +385,7 @@ fn create_job_object() -> Result<HandleWrapper> {
             job_object_information_ptr,
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
+        .ok()
     } {
         log_then_return!(WindowsAPIError(e.clone()));
     }
@@ -470,7 +468,7 @@ fn create_surrogate_process(
     job_handle: HandleWrapper,
 ) -> Result<HandleWrapper> {
     let mut process_information = PROCESS_INFORMATION::default();
-    let startup_info = STARTUPINFOW {
+    let mut startup_info = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
@@ -479,17 +477,18 @@ fn create_surrogate_process(
     // SAFETY: all pointer arguments refer to locals that outlive the call.
     if let Err(e) = unsafe {
         CreateProcessW(
-            &application,
-            None,
-            None,
-            None,
-            false,
-            CREATE_SUSPENDED,
-            None,
-            None,
-            &startup_info,
+            PCWSTR(application.as_ptr()),
+            PWSTR::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            false.into(),
+            CREATE_SUSPENDED as u32,
+            std::ptr::null_mut(),
+            PCWSTR::null(),
+            &mut startup_info,
             &mut process_information,
         )
+        .ok()
     } {
         log_then_return!(WindowsAPIError(e.clone()));
     }
@@ -498,7 +497,7 @@ fn create_surrogate_process(
     let process_handle: HANDLE = process_information.hProcess;
     // SAFETY: both handles refer to live objects created by this manager.
     unsafe {
-        if let Err(e) = AssignProcessToJobObject(job_handle, process_handle) {
+        if let Err(e) = AssignProcessToJobObject(job_handle, process_handle).ok() {
             log_then_return!(WindowsAPIError(e.clone()));
         }
     }
@@ -512,14 +511,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rand::{RngExt, rng};
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32, Process32First, Process32Next, TH32CS_SNAPPROCESS,
-    };
-    use windows::Win32::System::JobObjects::IsProcessInJob;
-    use windows_result::BOOL;
 
     use super::*;
+    use crate::bindings::{
+        CreateToolhelp32Snapshot, HANDLE, INVALID_HANDLE_VALUE, IsProcessInJob, PROCESSENTRY32,
+        Process32First, Process32Next, ReadProcessMemory, TH32CS_SNAPPROCESS,
+    };
     use crate::mem::shared_mem::{ExclusiveSharedMemory, SharedMemory};
 
     #[test]
@@ -601,14 +598,12 @@ mod tests {
                         res
                     };
 
-                    let mut result: BOOL = Default::default();
+                    let mut result = 0;
                     let process_handle: HANDLE = surrogate_process.process_handle.into();
                     let job_handle: HANDLE = job_handle.into();
                     unsafe {
-                        assert!(
-                            IsProcessInJob(process_handle, Some(job_handle), &mut result).is_ok()
-                        );
-                        assert!(result.as_bool());
+                        assert!(IsProcessInJob(process_handle, job_handle, &mut result).as_bool());
+                        assert!(result != 0);
                     }
 
                     // in real use the process will not get returned immediately
@@ -635,14 +630,14 @@ mod tests {
         const MAX_RETRIES: u32 = 30;
         let mut attempt = 0;
         loop {
-            let snapshot_handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-            assert!(snapshot_handle.is_ok());
-            let snapshot_handle = snapshot_handle.unwrap();
+            let snapshot_handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0) };
+            assert_ne!(snapshot_handle, INVALID_HANDLE_VALUE);
             let mut process_entry = PROCESSENTRY32 {
                 dwSize: size_of::<PROCESSENTRY32>() as u32,
                 ..Default::default()
             };
-            let mut result = unsafe { Process32First(snapshot_handle, &mut process_entry).is_ok() };
+            let mut result =
+                unsafe { Process32First(snapshot_handle, &mut process_entry).as_bool() };
             let mut count = 0;
             while result {
                 if let Ok(process_name) =
@@ -654,7 +649,7 @@ mod tests {
                 }
 
                 unsafe {
-                    result = Process32Next(snapshot_handle, &mut process_entry).is_ok();
+                    result = Process32Next(snapshot_handle, &mut process_entry).as_bool();
                 }
             }
 
@@ -688,39 +683,39 @@ mod tests {
             .unwrap();
 
         let buffer = vec![0u8; SIZE];
-        let bytes_read: Option<*mut usize> = None;
+        let bytes_read: *mut usize = std::ptr::null_mut();
         let process_handle: HANDLE = process.process_handle.into();
 
         unsafe {
             // read the first guard page, should fail
-            let success = windows::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            let success = ReadProcessMemory(
                 process_handle,
                 surrogate_address,
                 buffer.as_ptr() as *mut c_void,
                 SIZE,
                 bytes_read,
             );
-            assert!(success.is_err());
+            assert!(!success.as_bool());
 
             // read the memory, should be OK
-            let success = windows::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            let success = ReadProcessMemory(
                 process_handle,
                 surrogate_address.wrapping_add(SIZE),
                 buffer.as_ptr() as *mut c_void,
                 SIZE,
                 bytes_read,
             );
-            assert!(success.is_ok());
+            assert!(success.as_bool());
 
             // read the second guard page, should fail
-            let success = windows::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            let success = ReadProcessMemory(
                 process_handle,
                 surrogate_address.wrapping_add(2 * SIZE),
                 buffer.as_ptr() as *mut c_void,
                 SIZE,
                 bytes_read,
             );
-            assert!(success.is_err());
+            assert!(!success.as_bool());
         }
     }
 
@@ -746,12 +741,12 @@ mod tests {
             .unwrap();
 
         let buffer = vec![0u8; SIZE];
-        let bytes_read: Option<*mut usize> = None;
+        let bytes_read: *mut usize = std::ptr::null_mut();
         let process_handle: HANDLE = process.process_handle.into();
 
         unsafe {
             // read the first page — should succeed (no guard page for ReadOnlyFile)
-            let success = windows::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            let success = ReadProcessMemory(
                 process_handle,
                 surrogate_address,
                 buffer.as_ptr() as *mut c_void,
@@ -759,12 +754,12 @@ mod tests {
                 bytes_read,
             );
             assert!(
-                success.is_ok(),
+                success.as_bool(),
                 "First page should be readable with ReadOnlyFile (no guard page)"
             );
 
             // read the middle page — should also succeed
-            let success = windows::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            let success = ReadProcessMemory(
                 process_handle,
                 surrogate_address.wrapping_add(SIZE),
                 buffer.as_ptr() as *mut c_void,
@@ -772,12 +767,12 @@ mod tests {
                 bytes_read,
             );
             assert!(
-                success.is_ok(),
+                success.as_bool(),
                 "Middle page should be readable with ReadOnlyFile"
             );
 
             // read the last page — should succeed (no guard page for ReadOnlyFile)
-            let success = windows::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+            let success = ReadProcessMemory(
                 process_handle,
                 surrogate_address.wrapping_add(2 * SIZE),
                 buffer.as_ptr() as *mut c_void,
@@ -785,7 +780,7 @@ mod tests {
                 bytes_read,
             );
             assert!(
-                success.is_ok(),
+                success.as_bool(),
                 "Last page should be readable with ReadOnlyFile (no guard page)"
             );
         }

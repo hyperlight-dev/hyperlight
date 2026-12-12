@@ -57,24 +57,10 @@ tempfile = "3.27.0"
 parking_lot = "0.12.5"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Threading",
-    "Win32_System_JobObjects",
-    "Win32_Security",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Hypervisor",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Threading",
-    "Win32_System_JobObjects",
-    "Win32_System_SystemServices",
-] }
-windows-sys = { version = "0.61", features = ["Win32"] }
-windows-result = "0.4"
+windows-core = "0.101"
+windows-result = "0.101"
 rust-embed = { version = "8.11.0", features = ["debug-embed", "include-exclude", "interpolate-folder-path"] }
-windows-version = "0.100"
+windows-version = "0.101"
 lazy_static = "1.4.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -111,9 +97,7 @@ hyperlight-component-macro = { workspace = true }
 libtest-mimic = "0.8.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.62", features = [
-    "Win32_System_Diagnostics_ToolHelp",
-] }
+windows-bindgen = "0.103"
 
 [target.'cfg(unix)'.dev-dependencies]
 proc-maps = "0.5.0"

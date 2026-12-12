@@ -13,22 +13,20 @@ use bytemuck::Pod;
 use thiserror::Error;
 use tracing::{Span, instrument};
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-#[cfg(target_os = "windows")]
-use windows::Win32::System::Memory::PAGE_READWRITE;
-#[cfg(target_os = "windows")]
-use windows::Win32::System::Memory::{
-    CreateFileMappingA, FILE_MAP_ALL_ACCESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY,
-    UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
-    VirtualProtect,
-};
-#[cfg(target_os = "windows")]
-use windows::core::PCSTR;
+use windows_core::PCSTR;
 
 use super::memory_region::{
     HostGuestMemoryRegion, MemoryRegion, MemoryRegionFlags, MemoryRegionKind, MemoryRegionType,
+};
+#[cfg(target_os = "windows")]
+use crate::bindings::PAGE_READWRITE;
+#[cfg(target_os = "windows")]
+use crate::bindings::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(target_os = "windows")]
+use crate::bindings::{
+    CreateFileMappingA, FILE_MAP_ALL_ACCESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MapViewOfFile, MapViewOfFile3,
+    PAGE_NOACCESS, PAGE_READONLY, UnmapViewOfFile, VirtualAlloc2, VirtualFree, VirtualProtect,
 };
 use crate::log_then_return;
 
@@ -357,7 +355,6 @@ struct MappedView {
 #[cfg(target_os = "windows")]
 impl Drop for MappedView {
     fn drop(&mut self) {
-        let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: self.addr };
         // Plain `UnmapViewOfFile` fully releases the address range.
         // `UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER)` would convert
         // it back into a placeholder for remapping, which is not
@@ -366,7 +363,7 @@ impl Drop for MappedView {
         // SAFETY: `self.addr` is the base address returned by the
         // `MapViewOfFile` call that produced this `MappedView`, and
         // the view has not been unmapped (we own it).
-        if let Err(e) = unsafe { UnmapViewOfFile(view) } {
+        if let Err(e) = unsafe { UnmapViewOfFile(self.addr).ok() } {
             tracing::error!(
                 "MappedView::drop(addr={:?}, len={}) UnmapViewOfFile failed: {:?}",
                 self.addr,
@@ -388,7 +385,7 @@ impl Drop for FileMapping {
         // SAFETY: `self.0` is a valid HANDLE returned by
         // `CreateFileMappingA` that has not been closed (we own it).
         unsafe {
-            if let Err(e) = CloseHandle(self.0) {
+            if let Err(e) = CloseHandle(self.0).ok() {
                 tracing::error!(
                     "FileMapping::drop(handle={:?}) CloseHandle failed: {:?}",
                     self.0,
@@ -420,12 +417,13 @@ impl Placeholder {
         // reservation cannot be misused from safe code.
         let addr = unsafe {
             VirtualAlloc2(
-                None,
-                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 size,
-                VIRTUAL_ALLOCATION_TYPE(MEM_RESERVE.0 | MEM_RESERVE_PLACEHOLDER.0),
-                PAGE_NOACCESS.0,
-                None,
+                (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER) as u32,
+                PAGE_NOACCESS as u32,
+                std::ptr::null_mut(),
+                0,
             )
         };
         if addr.is_null() {
@@ -448,8 +446,9 @@ impl Placeholder {
             VirtualFree(
                 self.addr,
                 front_size,
-                VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0),
+                (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) as u32,
             )
+            .ok()
         } {
             // `self` drops here, releasing the unsplit reservation.
             log_then_return!(SharedMemoryError::WindowsAPIError(e.clone()));
@@ -493,16 +492,17 @@ impl Placeholder {
         let mapped = unsafe {
             MapViewOfFile3(
                 file_mapping,
-                None,
-                Some(self.addr),
+                std::ptr::null_mut(),
+                self.addr,
                 0,
                 self.size,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READONLY.0,
-                None,
+                MEM_REPLACE_PLACEHOLDER as u32,
+                PAGE_READONLY as u32,
+                std::ptr::null_mut(),
+                0,
             )
         };
-        if mapped.Value.is_null() {
+        if mapped.is_null() {
             // `self` drops here, releasing the placeholder.
             log_then_return!(SharedMemoryError::MemoryAllocationFailed(
                 Error::last_os_error().raw_os_error()
@@ -521,7 +521,7 @@ impl Drop for Placeholder {
         // SAFETY: `self.addr` is the base of a placeholder
         // reservation we own. `MEM_RELEASE` with size 0 releases the
         // entire reservation.
-        if let Err(e) = unsafe { VirtualFree(self.addr, 0, VIRTUAL_FREE_TYPE(MEM_RELEASE.0)) } {
+        if let Err(e) = unsafe { VirtualFree(self.addr, 0, MEM_RELEASE as u32).ok() } {
             tracing::error!(
                 "Placeholder::drop(addr={:?}, size={}) VirtualFree failed: {:?}",
                 self.addr,
@@ -653,12 +653,11 @@ fn sync_instr_cache(memory: &impl SharedMemory, size: usize) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-        use windows::Win32::System::Threading::GetCurrentProcess;
+        use crate::bindings::{FlushInstructionCache, GetCurrentProcess};
 
         // SAFETY: The checked range belongs to the current process and its mapping is live.
         unsafe {
-            FlushInstructionCache(GetCurrentProcess(), Some(memory.base_ptr().cast()), size)?;
+            FlushInstructionCache(GetCurrentProcess(), memory.base_ptr().cast(), size).ok()?;
         }
     }
 
@@ -863,42 +862,40 @@ impl ExclusiveSharedMemory {
         // Allocate the memory use CreateFileMapping instead of VirtualAlloc
         // This allows us to map the memory into the surrogate process using MapViewOfFile2
 
-        let flags = PAGE_READWRITE;
+        let flags = PAGE_READWRITE as u32;
 
         let handle = unsafe {
             CreateFileMappingA(
                 INVALID_HANDLE_VALUE,
-                None,
+                std::ptr::null_mut(),
                 flags,
                 dwmaximumsizehigh,
                 dwmaximumsizelow,
                 PCSTR::null(),
-            )?
+            )
         };
 
-        if handle.is_invalid() {
-            log_then_return!(SharedMemoryError::MemoryAllocationFailed(
-                Error::last_os_error().raw_os_error()
-            ));
+        if handle.is_null() {
+            return Err(windows_result::Error::from_thread().into());
         }
         let file_mapping = FileMapping(handle);
 
-        let file_map = FILE_MAP_ALL_ACCESS;
+        let file_map = FILE_MAP_ALL_ACCESS as u32;
         let addr = unsafe { MapViewOfFile(file_mapping.0, file_map, 0, 0, 0) };
 
-        if addr.Value.is_null() {
+        if addr.is_null() {
             log_then_return!(SharedMemoryError::MemoryAllocationFailed(
                 Error::last_os_error().raw_os_error()
             ));
         }
         let view = MappedView {
-            addr: addr.Value,
+            addr,
             len: total_size,
         };
 
         // Set the first and last pages to be guard pages
 
-        let mut unused_out_old_prot_flags = PAGE_PROTECTION_FLAGS(0);
+        let mut unused_out_old_prot_flags = 0;
 
         // If the following calls to VirtualProtect are changed make sure to update the calls to VirtualProtectEx in surrogate_process_manager.rs
 
@@ -907,9 +904,10 @@ impl ExclusiveSharedMemory {
             VirtualProtect(
                 first_guard_page_start,
                 page_size::get(),
-                PAGE_NOACCESS,
+                PAGE_NOACCESS as u32,
                 &mut unused_out_old_prot_flags,
             )
+            .ok()
         } {
             log_then_return!(SharedMemoryError::WindowsAPIError(e.clone()));
         }
@@ -919,9 +917,10 @@ impl ExclusiveSharedMemory {
             VirtualProtect(
                 last_guard_page_start,
                 page_size::get(),
-                PAGE_NOACCESS,
+                PAGE_NOACCESS as u32,
                 &mut unused_out_old_prot_flags,
             )
+            .ok()
         } {
             log_then_return!(SharedMemoryError::WindowsAPIError(e.clone()));
         }
@@ -1817,7 +1816,7 @@ impl ReadonlySharedMemory {
                     1,
                 ))?;
 
-        let file_handle = HANDLE(file.as_raw_handle());
+        let file_handle: HANDLE = file.as_raw_handle();
 
         // 1. Reserve the full `[guard][blob][guard]` address range
         //    as one `VirtualAlloc2` placeholder.
@@ -1832,12 +1831,18 @@ impl ReadonlySharedMemory {
         // SAFETY: `file_handle` is a valid file HANDLE borrowed from
         // `file` for the duration of this call. `CreateFileMappingA`
         // returns a new handle that we wrap in `FileMapping` below.
-        let raw_handle =
-            unsafe { CreateFileMappingA(file_handle, None, PAGE_READONLY, 0, 0, PCSTR::null()) }?;
-        if raw_handle.is_invalid() {
-            log_then_return!(SharedMemoryError::MemoryAllocationFailed(
-                Error::last_os_error().raw_os_error()
-            ));
+        let raw_handle = unsafe {
+            CreateFileMappingA(
+                file_handle,
+                std::ptr::null_mut(),
+                PAGE_READONLY as u32,
+                0,
+                0,
+                PCSTR::null(),
+            )
+        };
+        if raw_handle.is_null() {
+            return Err(windows_result::Error::from_thread().into());
         }
         let file_mapping = FileMapping(raw_handle);
 
@@ -2691,7 +2696,7 @@ mod tests {
             }
             #[cfg(windows)]
             {
-                use windows::Win32::Foundation::STATUS_ACCESS_VIOLATION;
+                use crate::bindings::STATUS_ACCESS_VIOLATION;
                 // See https://github.com/hyperlight-dev/hyperlight/issues/1507
                 status.code() == Some(STATUS_ACCESS_VIOLATION.0) || status.code() == Some(0xDEAD)
             }
