@@ -831,6 +831,57 @@ mod wit_test {
     }
 
     #[test]
+    fn host_rejects_an_unknown_variant_case_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        let function = "test:wit/roundtrip#roundtrip-variant";
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (function.to_string(), 4u32.to_le_bytes().to_vec()),
+        );
+
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "invalid value for variant"
+        ));
+
+        let variant_a = 0u32.to_le_bytes().to_vec();
+        assert_eq!(
+            target
+                .sb
+                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .unwrap(),
+            variant_a
+        );
+    }
+
+    #[test]
+    fn host_rejects_a_truncated_variant_tag_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        let function = "test:wit/roundtrip#roundtrip-variant";
+
+        let result = target
+            .sb
+            .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), vec![0u8; 3]));
+
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "truncated value"
+        ));
+
+        let variant_a = 0u32.to_le_bytes().to_vec();
+        assert_eq!(
+            target
+                .sb
+                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .unwrap(),
+            variant_a
+        );
+    }
+
+    #[test]
     fn host_rejects_an_invalid_owned_handle_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
@@ -865,6 +916,111 @@ mod wit_test {
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
                 if message == "invalid resource handle"
         ));
+    }
+
+    mod borrowed_resource {
+        use hyperlight_common::component::Negative;
+        use hyperlight_common::resource::BorrowedResourceGuard;
+        use hyperlight_host::{Sandbox, SandboxBuilder};
+
+        use super::{Callable, ErrorCode, HyperlightError, ValueTuple, simple_guest_as_pathbuf};
+
+        mod bindings {
+            hyperlight_component_macro::host_bindgen!(
+                inline: r#"
+                    package test:borrowed-resource;
+
+                    world test {
+                        import resources;
+                        export guest;
+                    }
+
+                    interface resources {
+                        resource item;
+                        consume: func(x: own<item>);
+                        read: func(x: borrow<item>) -> u32;
+                    }
+
+                    interface guest {
+                        use resources.{item};
+                        read: func(x: borrow<item>) -> u32;
+                    }
+                "#
+            );
+        }
+
+        use bindings::test::borrowed_resource::{
+            Guest, Resources, TestExports, TestImports, resources,
+        };
+
+        /// Supplies a resource with a readable value.
+        struct Host;
+
+        #[allow(refining_impl_trait)]
+        impl TestImports<Negative> for Host {
+            type Resources = Self;
+
+            fn resources(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl resources::Item<Negative> for Host {
+            type T = u32;
+        }
+
+        impl Resources<Negative> for Host {
+            fn consume(&mut self, _x: u32) {}
+
+            fn read(&mut self, x: BorrowedResourceGuard<'_, u32>) -> u32 {
+                *x
+            }
+        }
+
+        /// Makes two host calls while the generated export keeps the loan active.
+        struct ReadAfterRejectedConsume(Sandbox);
+
+        impl Callable for ReadAfterRejectedConsume {
+            fn call<Output: ValueTuple>(
+                &mut self,
+                _func_name: &str,
+                args: impl ValueTuple,
+            ) -> hyperlight_host::Result<Output> {
+                let (handle,) = <(Vec<u8>,)>::from_value(args.into_value())?;
+
+                let result = self.0.call::<Vec<u8>>(
+                    "FuzzHostFunc",
+                    (
+                        "test:borrowed-resource/resources#consume".to_string(),
+                        handle.clone(),
+                    ),
+                );
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                        if message == "invalid resource handle"
+                ));
+
+                self.0.call(
+                    "FuzzHostFunc",
+                    ("test:borrowed-resource/resources#read".to_string(), handle),
+                )
+            }
+        }
+
+        #[test]
+        fn host_preserves_a_borrowed_handle_rejected_as_owned() {
+            let mut sb = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .build()
+                .unwrap();
+            let rt = bindings::register_host_functions(&mut sb, Host).unwrap();
+            let mut target = bindings::TestSandbox {
+                sb: ReadAfterRejectedConsume(sb),
+                rt,
+            };
+
+            assert_eq!(target.guest().read(&42).unwrap(), 42);
+        }
     }
 
     /// A [`Callable`] that answers every call with the same result bytes,
