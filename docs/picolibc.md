@@ -39,6 +39,26 @@ a synthetic monotonically-increasing timestamp: the first call returns Unix epoc
 (`1970-01-01 00:00:01`), the second returns epoch + 2 s, and so on. The nanosecond/microsecond
 component is always zero.
 
+## Entropy
+
+`hyperlight-libc` provides `getentropy()` for requests up to 256 bytes.
+It uses `RDRAND` on x86-64 and `RNDR` on AArch64 after checking guest-visible
+CPU features. Each word gets at most ten attempts. Missing hardware or exhausted
+retries fall back to the host OS cryptographic RNG through `HostGetEntropy`.
+A consumer enables host fallback with `SandboxBuilder::host_getentropy()`.
+The host function is not registered by default. If hardware entropy fails and
+the fallback is absent, `getentropy()` returns `EIO`. `HostGetEntropy` accepts a
+byte count from 0 to 256. The host validates it before allocation, and no guest
+pointers cross the interface.
+`getentropy` keeps no entropy pool or PRNG state. Snapshots still capture
+randomness retained by guest applications.
+
+Success fills the entire buffer, preserves errno, and returns 0.
+Host-call or host RNG failures return -1 with `EIO`.
+Requests over 256 bytes fail with `EIO`.
+A null buffer with nonzero length fails with `EFAULT`. Zero-length requests
+succeed. Errors leave the buffer unchanged.
+
 ## Build Configuration
 
 The build script (`build.rs`) generates a `picolibc.h` configuration header that controls which

@@ -2,6 +2,7 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 #[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
@@ -17,6 +18,14 @@ fn rust_guest_path() -> PathBuf {
 /// Returns the path to the C simple guest binary.
 fn c_guest_path() -> PathBuf {
     c_simple_guest_as_pathbuf()
+}
+
+fn c_guest_has_hardware_entropy() -> bool {
+    static HAS_HARDWARE_ENTROPY: LazyLock<bool> = LazyLock::new(|| {
+        let mut sandbox = SandboxBuilder::from_file(c_guest_path()).build().unwrap();
+        sandbox.call("HasHardwareEntropy", ()).unwrap()
+    });
+    *HAS_HARDWARE_ENTROPY
 }
 
 // =============================================================================
@@ -84,9 +93,13 @@ pub fn build_c_sandbox<C>(configure: C) -> Sandbox
 where
     C: FnOnce(SandboxBuilder) -> SandboxBuilder,
 {
-    configure(SandboxBuilder::from_file(c_guest_path()))
-        .build()
-        .unwrap()
+    let builder = SandboxBuilder::from_file(c_guest_path());
+    let builder = if c_guest_has_hardware_entropy() {
+        builder
+    } else {
+        builder.host_getentropy()
+    };
+    configure(builder).build().unwrap()
 }
 
 /// Runs a test with a C guest Sandbox.

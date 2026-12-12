@@ -216,6 +216,7 @@ fn generate_bindings(include_dir: &Path, out_dir: &Path) -> Result<()> {
         .header(include_dir.join("fenv.h").to_string_lossy())
         .header(include_dir.join("inttypes.h").to_string_lossy())
         .header(include_dir.join("sys/time.h").to_string_lossy())
+        .header(include_dir.join("unistd.h").to_string_lossy())
         .clang_arg(format!("-I{}", include_dir.display()))
         .clang_arg("-nostdlibinc")
         // Preserve size_t in runtime function declarations for bindgen.

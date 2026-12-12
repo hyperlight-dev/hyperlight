@@ -65,6 +65,59 @@ int check_libc_stubs(void) {
   return 0;
 }
 
+extern bool hyperlight_has_hardware_entropy(void);
+
+bool has_hardware_entropy(void) {
+  return hyperlight_has_hardware_entropy();
+}
+
+bool check_getentropy(void) {
+  unsigned char bytes[258];
+  memset(bytes, 0xab, sizeof(bytes));
+  assert(getentropy(NULL, 0) == 0);
+  assert(getentropy(NULL, 1) == -1 && errno == EFAULT);
+  assert(getentropy(bytes, 257) == -1 && errno == EIO);
+  for (size_t i = 0; i < sizeof(bytes); ++i) {
+    assert(bytes[i] == 0xab);
+  }
+
+  const size_t lengths[] = {1, 7, 8, 9, 255, 256};
+  for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+    memset(bytes, 0xab, sizeof(bytes));
+    errno = EINVAL;
+    assert(getentropy(bytes + 1, lengths[i]) == 0 && errno == EINVAL);
+    assert(bytes[0] == 0xab && bytes[lengths[i] + 1] == 0xab);
+  }
+  bool changed = false;
+  for (size_t i = 1; i <= 256; ++i) {
+    changed |= bytes[i] != 0xab;
+  }
+  assert(changed);
+  unsigned char next[256];
+  assert(getentropy(next, sizeof(next)) == 0);
+  assert(memcmp(bytes + 1, next, sizeof(next)) != 0);
+  return true;
+}
+
+// Exercise the runtime fallback even when the CPU provides hardware entropy.
+extern uint32_t hyperlight_getentropy(unsigned char *buf, size_t len);
+
+int check_host_getentropy(bool expected_success) {
+  unsigned char bytes[258];
+  memset(bytes, 0xab, sizeof(bytes));
+  assert(hyperlight_getentropy(NULL, 0) == 0);
+  assert(hyperlight_getentropy(NULL, 1) == EFAULT);
+  assert(hyperlight_getentropy(bytes, 257) == EIO);
+  assert(hyperlight_getentropy(bytes + 1, 256) == (expected_success ? 0u : (uint32_t)EIO));
+  assert(bytes[0] == 0xab && bytes[257] == 0xab);
+  bool changed = false;
+  for (size_t i = 1; i <= 256; ++i) {
+    changed |= bytes[i] != 0xab;
+  }
+  assert(changed == expected_success);
+  return 0;
+}
+
 __attribute__((optnone)) 
 int stack_allocate(int32_t length) {
   void *buffer = alloca(length);
@@ -481,6 +534,9 @@ HYPERLIGHT_WRAP_FUNCTION(echo, String, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(guest_function, Int, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(print_output, Int, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(check_libc_stubs, Int, 0)
+HYPERLIGHT_WRAP_FUNCTION(has_hardware_entropy, Bool, 0)
+HYPERLIGHT_WRAP_FUNCTION(check_getentropy, Bool, 0)
+HYPERLIGHT_WRAP_FUNCTION(check_host_getentropy, Int, 1, Bool)
 HYPERLIGHT_WRAP_FUNCTION(stack_allocate, Int, 1, Int)
 HYPERLIGHT_WRAP_FUNCTION(stack_overflow, Int, 1, Int)
 HYPERLIGHT_WRAP_FUNCTION(buffer_overrun, Int, 1, String)
@@ -524,6 +580,9 @@ void hyperlight_main(void)
     HYPERLIGHT_REGISTER_FUNCTION("GuestMethod1", guest_function);
     HYPERLIGHT_REGISTER_FUNCTION("PrintOutput", print_output);
     HYPERLIGHT_REGISTER_FUNCTION("CheckLibcStubs", check_libc_stubs);
+    HYPERLIGHT_REGISTER_FUNCTION("HasHardwareEntropy", has_hardware_entropy);
+    HYPERLIGHT_REGISTER_FUNCTION("CheckGetentropy", check_getentropy);
+    HYPERLIGHT_REGISTER_FUNCTION("CheckHostGetentropy", check_host_getentropy);
     HYPERLIGHT_REGISTER_FUNCTION("StackAllocate", stack_allocate);
     HYPERLIGHT_REGISTER_FUNCTION("StackOverflow", stack_overflow);
     HYPERLIGHT_REGISTER_FUNCTION("BufferOverrun", buffer_overrun);
