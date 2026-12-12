@@ -443,7 +443,9 @@ mod wit_test {
     use std::sync::atomic::AtomicUsize;
 
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-    use hyperlight_host::HyperlightError;
+    use hyperlight_host::func::ValueTuple;
+    use hyperlight_host::sandbox::Callable;
+    use hyperlight_host::{HostFunctions, HyperlightError};
     use proptest::prelude::*;
 
     use crate::bindings::test::wit::{
@@ -756,6 +758,302 @@ mod wit_test {
             &err,
             HyperlightError::GuestError(ErrorCode::HostFunctionError, msg)
                 if msg == "invalid resource handle"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_a_truncated_value_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            ("test:wit/roundtrip#roundtrip-u32".to_string(), vec![1u8, 2]),
+        );
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "truncated value"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_a_string_longer_than_its_buffer() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (
+                "test:wit/roundtrip#roundtrip-string".to_string(),
+                vec![5, 0, 0, 0, b'a'],
+            ),
+        );
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "truncated value"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_invalid_utf8_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (
+                "test:wit/roundtrip#roundtrip-string".to_string(),
+                vec![1u8, 0, 0, 0, 0xff],
+            ),
+        );
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "invalid utf-8 string"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_an_unknown_enum_case_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (
+                "test:wit/roundtrip#roundtrip-enum".to_string(),
+                3u32.to_le_bytes().to_vec(),
+            ),
+        );
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "invalid value for enum"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_an_unknown_variant_case_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        let function = "test:wit/roundtrip#roundtrip-variant";
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (function.to_string(), 4u32.to_le_bytes().to_vec()),
+        );
+
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "invalid value for variant"
+        ));
+
+        let variant_a = 0u32.to_le_bytes().to_vec();
+        assert_eq!(
+            target
+                .sb
+                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .unwrap(),
+            variant_a
+        );
+    }
+
+    #[test]
+    fn host_rejects_a_truncated_variant_tag_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+        let function = "test:wit/roundtrip#roundtrip-variant";
+
+        let result = target
+            .sb
+            .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), vec![0u8; 3]));
+
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "truncated value"
+        ));
+
+        let variant_a = 0u32.to_le_bytes().to_vec();
+        assert_eq!(
+            target
+                .sb
+                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .unwrap(),
+            variant_a
+        );
+    }
+
+    #[test]
+    fn host_rejects_an_invalid_owned_handle_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (
+                "test:wit/host-resource#return-own".to_string(),
+                99u32.to_le_bytes().to_vec(),
+            ),
+        );
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "invalid resource handle"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_an_invalid_borrowed_handle_from_the_guest() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.call::<Vec<u8>>(
+            "FuzzHostFunc",
+            (
+                "test:wit/host-resource#[method]testresource.append-char".to_string(),
+                99u32.to_le_bytes().to_vec(),
+                u32::from('a').to_le_bytes().to_vec(),
+            ),
+        );
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "invalid resource handle"
+        ));
+    }
+
+    mod borrowed_resource {
+        use hyperlight_common::component::Negative;
+        use hyperlight_common::resource::BorrowedResourceGuard;
+        use hyperlight_host::{Sandbox, SandboxBuilder};
+
+        use super::{Callable, ErrorCode, HyperlightError, ValueTuple, simple_guest_as_pathbuf};
+
+        mod bindings {
+            hyperlight_component_macro::host_bindgen!(
+                inline: r#"
+                    package test:borrowed-resource;
+
+                    world test {
+                        import resources;
+                        export guest;
+                    }
+
+                    interface resources {
+                        resource item;
+                        consume: func(x: own<item>);
+                        read: func(x: borrow<item>) -> u32;
+                    }
+
+                    interface guest {
+                        use resources.{item};
+                        read: func(x: borrow<item>) -> u32;
+                    }
+                "#
+            );
+        }
+
+        use bindings::test::borrowed_resource::{
+            Guest, Resources, TestExports, TestImports, resources,
+        };
+
+        /// Supplies a resource with a readable value.
+        struct Host;
+
+        #[allow(refining_impl_trait)]
+        impl TestImports<Negative> for Host {
+            type Resources = Self;
+
+            fn resources(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl resources::Item<Negative> for Host {
+            type T = u32;
+        }
+
+        impl Resources<Negative> for Host {
+            fn consume(&mut self, _x: u32) {}
+
+            fn read(&mut self, x: BorrowedResourceGuard<'_, u32>) -> u32 {
+                *x
+            }
+        }
+
+        /// Makes two host calls while the generated export keeps the loan active.
+        struct ReadAfterRejectedConsume(Sandbox);
+
+        impl Callable for ReadAfterRejectedConsume {
+            fn call<Output: ValueTuple>(
+                &mut self,
+                _func_name: &str,
+                args: impl ValueTuple,
+            ) -> hyperlight_host::Result<Output> {
+                let (handle,) = <(Vec<u8>,)>::from_value(args.into_value())?;
+
+                let result = self.0.call::<Vec<u8>>(
+                    "FuzzHostFunc",
+                    (
+                        "test:borrowed-resource/resources#consume".to_string(),
+                        handle.clone(),
+                    ),
+                );
+                assert!(matches!(
+                    result,
+                    Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                        if message == "invalid resource handle"
+                ));
+
+                self.0.call(
+                    "FuzzHostFunc",
+                    ("test:borrowed-resource/resources#read".to_string(), handle),
+                )
+            }
+        }
+
+        #[test]
+        fn host_preserves_a_borrowed_handle_rejected_as_owned() {
+            let mut sb = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .build()
+                .unwrap();
+            let rt = bindings::register_host_functions(&mut sb, Host).unwrap();
+            let mut target = bindings::TestSandbox {
+                sb: ReadAfterRejectedConsume(sb),
+                rt,
+            };
+
+            assert_eq!(target.guest().read(&42).unwrap(), 42);
+        }
+    }
+
+    /// A [`Callable`] that answers every call with the same result bytes,
+    /// standing in for a guest that returns them.
+    struct ReplyWith(Vec<u8>);
+
+    impl Callable for ReplyWith {
+        fn call<Output: ValueTuple>(
+            &mut self,
+            _func_name: &str,
+            _args: impl ValueTuple,
+        ) -> hyperlight_host::Result<Output> {
+            Ok(Output::from_value(self.0.clone().into_value())?)
+        }
+    }
+
+    #[test]
+    fn host_rejects_a_malformed_result_from_the_guest() {
+        let rt =
+            crate::bindings::register_host_functions(&mut HostFunctions::empty(), crate::Host {})
+                .unwrap();
+        let mut target = crate::TestSandbox {
+            sb: ReplyWith(5u32.to_le_bytes().to_vec()),
+            rt,
+        };
+
+        let err = target
+            .roundtrip()
+            .roundtrip_string("a".to_string())
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<HyperlightError>(),
+            Some(HyperlightError::Error(message)) if message == "truncated value"
         ));
     }
 
