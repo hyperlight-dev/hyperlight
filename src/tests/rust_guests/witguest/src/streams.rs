@@ -21,11 +21,14 @@ pub(crate) mod bindings {
 
 use bindings::Host;
 use bindings::test::streams::guest_streams::{Body, Framed};
-use bindings::test::streams::host_streams::{ErrorCode, Token};
+use bindings::test::streams::host_streams::{ErrorCode, Ticket, Token};
 use bindings::test::streams::{GuestStreams, HostStreams, StreamsExports};
 
 /// The guest's handle to a host token.
 type HostToken = <Host as Token<Negative>>::T;
+
+/// The guest's handle to a host ticket.
+type HostTicket = <Host as Ticket<Negative>>::T;
 
 /// Return the value of `f`, which must be ready.
 fn ready_value<T>(f: FutureReader<T>) -> T {
@@ -48,7 +51,7 @@ fn token_future(value: u32) -> FutureReader<HostToken> {
 
 pub(crate) struct Guest {}
 
-impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
+impl GuestStreams<Positive, ErrorCode, HostTicket, HostToken> for Guest {
     fn forward(&mut self, s: StreamReader<u8>) -> StreamReader<u8> {
         s
     }
@@ -127,6 +130,15 @@ impl GuestStreams<Positive, ErrorCode, HostToken> for Guest {
     fn read_token(&mut self, f: FutureReader<HostToken>) -> u32 {
         let token = ready_value(f);
         <Host as Token<Negative>>::value(&mut Host {}, &token)
+    }
+
+    fn has_ticket(&mut self, f: FutureReader<HostTicket>) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        match pin!(f.into_future()).poll(&mut cx) {
+            Poll::Ready(value) => value.is_ok(),
+            Poll::Pending => panic!("future is pending"),
+        }
     }
 
     fn send_token(&mut self, value: u32) {

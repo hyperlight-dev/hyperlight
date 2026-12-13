@@ -19,6 +19,9 @@ interface host-streams {
         value: func() -> u32;
     }
 
+    /// A resource that the host represents as a token.
+    resource ticket;
+
     /// Returns `a` and `b` in swapped order.
     swap: func(a: stream<u8>, b: stream<u8>) -> tuple<stream<u8>, stream<u8>>;
     /// Returns a future of `outcome`.
@@ -39,7 +42,7 @@ interface host-streams {
 }
 
 interface guest-streams {
-    use host-streams.{error-code, token};
+    use host-streams.{error-code, token, ticket};
 
     record framed {
         name: string,
@@ -86,6 +89,8 @@ interface guest-streams {
     make-token-on-host: func(value: u32) -> future<token>;
     /// Returns the token value in `f`, which the call carries.
     read-token: func(f: future<token>) -> u32;
+    /// Returns whether `f`, which the call carries, holds a ticket.
+    has-ticket: func(f: future<ticket>) -> bool;
     /// Passes a future of a new token of `value` to the host's `keep-token`.
     send-token: func(value: u32);
     /// Returns `f`. Its payload has the shape of wasi:http trailers.

@@ -1475,6 +1475,10 @@ impl host_streams::Token<Negative> for WitHost {
     }
 }
 
+impl host_streams::Ticket<Negative> for WitHost {
+    type T = WitToken;
+}
+
 #[allow(refining_impl_trait)]
 impl StreamsImports<Negative> for WitHost {
     type HostStreams = Self;
@@ -1850,6 +1854,26 @@ fn wit_host_function_with_a_borrow_fails_to_read_a_token_future_that_crossed() {
         receiver.try_recv().unwrap(),
         Poll::Ready(Err(StreamError::InvalidValue))
     );
+}
+
+/// The host forwards the stream that the guest wrote, since the payload type matches.
+#[test]
+fn wit_guest_function_reads_a_token_future_that_it_returned() {
+    let mut sandbox = wit_sandbox();
+    let token = sandbox.guest_streams().make_token(7).unwrap();
+
+    let value = sandbox.guest_streams().read_token(token).unwrap();
+    assert_eq!(value, 7);
+}
+
+/// A ticket has the token's host type, so the stream of a token future would decode as a ticket.
+#[test]
+fn wit_guest_function_fails_to_read_a_token_future_as_a_ticket() {
+    let mut sandbox = wit_sandbox();
+    let token = sandbox.guest_streams().make_token(7).unwrap();
+
+    let has_ticket = sandbox.guest_streams().has_ticket(token).unwrap();
+    assert!(!has_ticket);
 }
 
 #[test]
