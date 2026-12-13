@@ -32,6 +32,22 @@ fn emit_wasmtime_glue(mut f: impl FnMut(&mut emit::State) -> TokenStream) -> Str
     prettyplease::unparse(&glue)
 }
 
+/// Returns the generic parameters of the trait `name` in pretty-printed `generated` code, the
+/// text between `pub trait <name><` and the trait's body.
+///
+/// Guest type aliases bound their parameters by `'static` too, so a search of the whole code
+/// could match an alias instead of the trait.
+fn trait_generics<'a>(generated: &'a str, name: &str) -> &'a str {
+    let (_, rest) = generated
+        .split_once(&format!("pub trait {name}<"))
+        .unwrap_or_else(|| panic!("generated code should have a {name} trait"));
+    let (generics, _) = rest
+        .split_once('{')
+        .expect("generated trait should have a body");
+
+    generics
+}
+
 fn encode_wit_fixture_to_wasm(path: &Path) -> PathBuf {
     let mut resolve = wit_parser::Resolve::default();
     let (package, _) = resolve
@@ -662,6 +678,98 @@ fn wasmtime_guest_codegen_accepts_async_functions() {
 
     assert!(generated.contains("fn r#add_one("));
     assert!(generated.contains(") -> impl core::future::Future<"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bounds_interface_trait_parameters_by_static() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface types {
+                    resource response;
+                }
+
+                interface handler {
+                    use types.{response};
+
+                    handle: async func() -> response;
+                }
+
+                world calls {
+                    export handler;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(trait_generics(&generated, "Handler").contains("Response: 'static"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bounds_resource_trait_parameters_by_static() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface types {
+                    resource response;
+                }
+
+                interface handler {
+                    use types.{response};
+
+                    resource responder {
+                        respond: static async func() -> response;
+                    }
+                }
+
+                world calls {
+                    export handler;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(trait_generics(&generated, "Responder").contains("Response: 'static"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bounds_resource_types_by_static() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface types {
+                    resource response;
+                }
+
+                world calls {
+                    import types;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("type T: ::core::marker::Send + 'static;"));
 }
 
 #[test]

@@ -693,6 +693,22 @@ fn emit_type_defn_var_list(s: &mut State, vs: BTreeSet<u32>) -> TokenStream {
         quote! { <#(#vs),*> }
     }
 }
+/// Emit the bound of a trait type parameter, which stands for a type
+/// that the trait's functions use, such as a resource from another
+/// interface.
+///
+/// In wasmtime guest glue the bound is `'static`, because a resource
+/// handle is a `wasmtime::component::Resource<T>`, which needs
+/// `T: 'static`. A sync function gets that from the bounds that its
+/// signature implies, but the `impl Future` that an async function
+/// returns does not.
+fn emit_trait_var_bound(s: &State) -> TokenStream {
+    if s.is_wasmtime_guest {
+        quote! { 'static }
+    } else {
+        TokenStream::new()
+    }
+}
 /// Emit a type alias declaration, allowing one to name an anonymous
 /// Rust type without creating a new nominal type.
 ///
@@ -812,7 +828,8 @@ fn emit_extern_decl<'a, 'b, 'c>(
                     }
                     for v in needs_vars {
                         let id = s.noff_var_id(v);
-                        s.cur_trait().tvs.insert(id, (Some(v), TokenStream::new()));
+                        let bound = emit_trait_var_bound(&s);
+                        s.cur_trait().tvs.insert(id, (Some(v), bound));
                     }
                     quote! {}
                 }
@@ -849,8 +866,18 @@ fn emit_extern_decl<'a, 'b, 'c>(
                         s.add_helper_supertrait(rn.clone());
                         let mut s = s.helper();
                         s.cur_trait = Some(rn.clone());
+
+                        // Handles name `T` too, and the trait type parameters that
+                        // stand for resources are instantiated with it, so it gets
+                        // the same bound, see `emit_trait_var_bound`.
+                        let static_ = if s.is_wasmtime_guest {
+                            quote! { + 'static }
+                        } else {
+                            TokenStream::new()
+                        };
+
                         s.cur_trait().items.extend(quote! {
-                            type T: ::core::marker::Send;
+                            type T: ::core::marker::Send #static_;
                         });
                         quote! {}
                     }
@@ -975,7 +1002,8 @@ fn emit_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &'c Inst
         tracing::debug!("after exports, ncur_needs_vars is {:?}", needs_vars);
         for v in needs_vars {
             let id = s.noff_var_id(v);
-            s.cur_trait().tvs.insert(id, (Some(v), TokenStream::new()));
+            let bound = emit_trait_var_bound(s);
+            s.cur_trait().tvs.insert(id, (Some(v), bound));
         }
 
         s.cur_trait().items.extend(quote! { #(#exports)* });
