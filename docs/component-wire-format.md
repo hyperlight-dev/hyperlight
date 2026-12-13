@@ -113,6 +113,12 @@ bytes. Bytes that do not encode exactly one value fail the read. Payloads cannot
 hold borrows, streams or futures. The C# generator and the hyperlight-wasm
 guest runtime reject futures.
 
+A received future that crosses again passes on its stream, which carries the
+bytes that the peer encoded. So it crosses only as the payload type that it
+arrived as. Crossing as another payload type with the same Rust type, such as
+another resource with the same host type, closes the stream and aborts the
+future. To change the type, await the value and write it to a new future.
+
 An owned resource in a payload crosses as its handle, as in
 [Resources](#resources). The host adds the value to the table when it encodes
 it and takes it out when it decodes it, which can happen after the call.

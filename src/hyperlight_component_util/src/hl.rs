@@ -1103,25 +1103,31 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
         return quote! {
             ::hyperlight_common::future::FutureReader::into_stream_with(
                 #id,
-                ::hyperlight_common::future::FutureValue::encode,
+                ::hyperlight_common::future::PayloadType::RAW
+                    .with(::hyperlight_common::future::FutureValue::encode),
             )
         };
     };
 
+    let name = payload_type_name(s, vt);
     let marshal = emit_hl_marshal_value(s, format_ident!("__hl_value"), vt);
+    let encode = format_ident!("{}_encode", id);
 
     if s.is_guest || !has_own(vt) {
         return quote! {
+            let #encode = ::hyperlight_common::future::FutureReader::value_encoder(
+                &#id,
+                |__hl_value| ::core::convert::From::from({ #marshal }),
+            );
             ::hyperlight_common::future::FutureReader::into_stream_with(
                 #id,
-                |__hl_value| ::core::convert::From::from({ #marshal }),
+                ::hyperlight_common::future::PayloadType::named(#name).with(#encode),
             )
         };
     }
 
     let table = emit_table_weak(s);
     let lock = emit_table_lock();
-    let encode = format_ident!("{}_encode", id);
 
     quote! {
         let #encode = ::hyperlight_common::future::FutureReader::encoder(
@@ -1131,20 +1137,22 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
         );
         ::hyperlight_common::future::FutureReader::into_stream_split(
             #id,
-            |__hl_value| #encode(&mut *__rts, __hl_value),
-            {
-                #table
-                move |__hl_value| {
-                    #lock
-                    ::core::option::Option::Some(#encode(&mut *__rts, __hl_value))
-                }
-            },
+            ::hyperlight_common::future::PayloadType::named(#name).with((
+                |__hl_value| #encode(&mut *__rts, __hl_value),
+                {
+                    #table
+                    move |__hl_value| {
+                        #lock
+                        ::core::option::Option::Some(#encode(&mut *__rts, __hl_value))
+                    }
+                },
+            )),
         )
     }
 }
 
-/// Emit the function that decodes the value of a future with payload `vt` from the bytes that
-/// its stream carries.
+/// Emit the codec whose function decodes the value of a future with payload `vt` from the bytes
+/// that its stream carries.
 ///
 /// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
 /// trailing bytes make it invalid. Host unmarshaling errors make it invalid too. A host payload
@@ -1152,9 +1160,13 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
 /// function returns `None` when the table is gone or held by the reading thread.
 fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
-        return quote! { ::hyperlight_common::future::FutureValue::decode };
+        return quote! {
+            ::hyperlight_common::future::PayloadType::RAW
+                .with(::hyperlight_common::future::FutureValue::decode)
+        };
     };
 
+    let name = payload_type_name(s, vt);
     let unmarshal = emit_hl_unmarshal_value(s, format_ident!("__hl_payload"), vt);
 
     let unmarshal = if s.is_guest {
@@ -1175,7 +1187,7 @@ fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     };
 
     quote! {
-        {
+        ::hyperlight_common::future::PayloadType::named(#name).with({
             #table
             move |__hl_bytes: ::hyperlight_common::func::Bytes| {
                 #lock
@@ -1183,6 +1195,62 @@ fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
                 let (__hl_value, __hl_len) = { #unmarshal };
                 (__hl_len == __hl_payload.len()).then_some(__hl_value)
             }
+        })
+    }
+}
+
+/// Return the name of the future payload type `vt` in WIT syntax, which `PayloadType` compares.
+///
+/// Payload types can share a Rust type, such as two resources that an implementation gives the
+/// same type, so a resource renders as `own` with its table index. A named type renders as its
+/// kind, since it has its own Rust type.
+fn payload_type_name(s: &mut State, vt: &Value) -> String {
+    match vt {
+        Value::Bool => String::from("bool"),
+        Value::S(w) => format!("s{}", w.width()),
+        Value::U(w) => format!("u{}", w.width()),
+        Value::F(w) => format!("f{}", w.width()),
+        Value::Char => String::from("char"),
+        Value::String => String::from("string"),
+        Value::List(vt) => format!("list<{}>", payload_type_name(s, vt)),
+        Value::FixList(vt, n) => format!("list<{}, {n}>", payload_type_name(s, vt)),
+        Value::Tuple(vts) => {
+            let vts: Vec<_> = vts.iter().map(|vt| payload_type_name(s, vt)).collect();
+            format!("tuple<{}>", vts.join(", "))
+        }
+        Value::Option(vt) => format!("option<{}>", payload_type_name(s, vt)),
+        Value::Result(ok, err) => {
+            let [ok, err] = [ok, err].map(|vt| match &**vt {
+                Some(vt) => payload_type_name(s, vt),
+                None => String::from("_"),
+            });
+
+            format!("result<{ok}, {err}>")
+        }
+        Value::Own(ht) => format!("own<{}>", resolve_handleable_to_resource(s, ht)),
+        Value::Record(_) => String::from("record"),
+        Value::Variant(_) => String::from("variant"),
+        Value::Enum(_) => String::from("enum"),
+        Value::Flags(_) => String::from("flags"),
+        Value::Borrow(_) => panic!("impossible: future payloads cannot hold borrows"),
+        Value::Stream(_) | Value::Future(_) => {
+            panic!("future payloads cannot hold streams or futures")
+        }
+        Value::Var(tv, _) => {
+            let Some(Tyvar::Bound(n)) = tv else {
+                panic!("impossible tyvar")
+            };
+            let ResolvedBoundVar::Definite {
+                final_bound_var: n,
+                ty: Defined::Value(vt),
+            } = s.resolve_bound_var(*n)
+            else {
+                panic!("unresolvable tyvar (2)");
+            };
+
+            let mut s = s.clone();
+            s.var_offset += n as usize + 1;
+            payload_type_name(&mut s, &vt)
         }
     }
 }

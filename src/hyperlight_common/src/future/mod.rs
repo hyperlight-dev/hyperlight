@@ -15,7 +15,7 @@ mod endpoint;
 mod producer;
 mod value;
 
-pub use endpoint::{FutureRead, FutureReader, FutureWriter, new};
+pub use endpoint::{Codec, FutureRead, FutureReader, FutureWriter, PayloadType, new};
 pub use producer::producer;
 pub use value::FutureValue;
 

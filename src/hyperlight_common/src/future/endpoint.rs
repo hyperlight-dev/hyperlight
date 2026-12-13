@@ -73,69 +73,123 @@ enum Reader<T> {
     Local(LocalReader<T>),
     /// A stream that carries the value's bytes from the peer.
     Stream {
+        /// The payload type that the stream's bytes encode.
+        ty: PayloadType,
+        /// The read end of the stream, which crosses again when the future crosses as `ty`.
         reader: StreamReader<u8>,
+        /// Decodes the value from the stream's bytes.
         decode: Decode<T>,
     },
+}
+
+/// The payload type of a future that crosses a call, named in WIT syntax.
+///
+/// A received [`FutureReader`] crosses again only as the payload type that it arrived as, since
+/// its stream carries the bytes that the peer encoded. Bindings name resources by their table
+/// index, so payload types that share a Rust type, such as two resources with the same host
+/// type, get different names.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayloadType(&'static str);
+
+impl PayloadType {
+    /// Names the payload types that cross as their [`FutureValue`] encoding.
+    pub const RAW: Self = Self("");
+
+    /// Name a payload type, such as `own<3>` for the resource with table index 3.
+    pub const fn named(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    /// Return a codec that encodes or decodes values of this payload type with `op`.
+    pub fn with<F>(self, op: F) -> Codec<F> {
+        Codec { ty: self, op }
+    }
+}
+
+/// An encoder or decoder of a future's value, and the payload type that it encodes.
+#[doc(hidden)]
+pub struct Codec<F> {
+    ty: PayloadType,
+    op: F,
 }
 
 impl<T: FutureValue + 'static> FutureReader<T> {
     /// Create a reader of the value that `reader`'s stream carries.
     pub(crate) fn from_stream(reader: StreamReader<u8>) -> Self {
-        Self::from_stream_with(reader, T::decode)
+        Self::from_stream_with(reader, PayloadType::RAW.with(T::decode))
     }
 
     /// Return the reader of a stream that carries the value.
     pub(crate) fn into_stream(self) -> StreamReader<u8> {
-        self.into_stream_with(T::encode)
+        self.into_stream_with(PayloadType::RAW.with(T::encode))
     }
 }
 
 impl<T> FutureReader<T> {
-    /// Create a reader of the value that `reader`'s stream carries, which `decode` decodes.
+    /// Create a reader of the value that `reader`'s stream carries, which `codec` decodes.
     ///
     /// Call parameters, returns and generated bindings carry a future as its stream.
     #[doc(hidden)]
     pub fn from_stream_with(
         reader: StreamReader<u8>,
-        decode: impl FnOnce(Bytes) -> Option<T> + Send + Sync + 'static,
+        codec: Codec<impl FnOnce(Bytes) -> Option<T> + Send + Sync + 'static>,
     ) -> Self {
         Self {
             inner: Reader::Stream {
                 reader,
-                decode: Box::new(decode),
+                ty: codec.ty,
+                decode: Box::new(codec.op),
             },
         }
     }
 
-    /// Return the reader of a stream that carries the value, which `encode` encodes.
+    /// Return the reader of a stream that carries the value, which `codec` encodes.
     ///
-    /// A reader from [`from_stream_with`](Self::from_stream_with) returns its stream, which
-    /// carries the bytes that the peer encoded.
+    /// A reader from [`from_stream_with`](Self::from_stream_with) with the same [`PayloadType`]
+    /// returns its stream, which carries the bytes that the peer encoded. A reader with another
+    /// [`PayloadType`] closes, and the returned stream aborts.
     #[doc(hidden)]
     pub fn into_stream_with(
         self,
-        encode: impl FnOnce(T) -> Bytes + Clone + Send + 'static,
+        codec: Codec<impl FnOnce(T) -> Bytes + Clone + Send + 'static>,
     ) -> StreamReader<u8> {
-        self.into_stream_split(encode.clone(), move |value| Some(encode(value)))
+        let Codec { ty, op: encode } = codec;
+
+        self.into_stream_split(ty.with((encode.clone(), move |value| Some(encode(value)))))
     }
 
-    /// Return the reader of a stream that carries the value.
+    /// Return the reader of a stream that carries the value, which `codec` encodes.
     ///
-    /// `ready` encodes a value written before this call, and `pending` a later one. `pending`
-    /// returns `None` when the value cannot reach the reader, which fails the write with
-    /// [`StreamError::ReaderClosed`].
+    /// `codec` holds `ready`, which encodes a value written before this call, and `pending`,
+    /// which encodes a later one. `pending` returns `None` when the value cannot reach the
+    /// reader, which fails the write with [`StreamError::ReaderClosed`].
     ///
-    /// A reader from [`from_stream_with`](Self::from_stream_with) returns its stream, which
-    /// carries the bytes that the peer encoded.
+    /// A reader from [`from_stream_with`](Self::from_stream_with) with the same [`PayloadType`]
+    /// returns its stream, which carries the bytes that the peer encoded. A reader with another
+    /// [`PayloadType`] closes, and the returned stream aborts.
     #[doc(hidden)]
     pub fn into_stream_split(
         self,
-        ready: impl FnOnce(T) -> Bytes,
-        pending: impl FnOnce(T) -> Option<Bytes> + Send + 'static,
+        codec: Codec<(
+            impl FnOnce(T) -> Bytes,
+            impl FnOnce(T) -> Option<Bytes> + Send + 'static,
+        )>,
     ) -> StreamReader<u8> {
+        let (ready, pending) = codec.op;
+
         match self.inner {
             Reader::Local(local) => local.into_stream_split(ready, Box::new(pending)),
-            Reader::Stream { reader, .. } => reader,
+            Reader::Stream { reader, ty, .. } if ty == codec.ty => reader,
+            Reader::Stream { reader: other, .. } => {
+                // The peer encoded the bytes as another payload type with the same Rust type,
+                // such as another resource with the same host type.
+                other.close();
+
+                let reader = StreamReader::local();
+                reader.pipe().abort_writer();
+                reader
+            }
         }
     }
 
@@ -150,6 +204,18 @@ impl<T> FutureReader<T> {
     {
         encode
     }
+
+    /// Return `encode`, which encodes this reader's value.
+    ///
+    /// Bindings cannot name the type of the value, so this call infers the type of `encode`'s
+    /// parameter. [`PayloadType::with`] does not, since it takes any `op`.
+    #[doc(hidden)]
+    pub fn value_encoder<F>(&self, encode: F) -> F
+    where
+        F: FnOnce(T) -> Bytes,
+    {
+        encode
+    }
 }
 
 impl<T> IntoFuture for FutureReader<T> {
@@ -159,7 +225,7 @@ impl<T> IntoFuture for FutureReader<T> {
     fn into_future(self) -> Self::IntoFuture {
         let inner = match self.inner {
             Reader::Local(local) => Read::Local(local),
-            Reader::Stream { reader, decode } => {
+            Reader::Stream { reader, decode, .. } => {
                 let state = ReadState {
                     reader,
                     buffer: ValueBuffer::Chunk(Bytes::new()),
@@ -711,10 +777,10 @@ mod tests {
         let encodes = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&encodes);
 
-        drop(reader.into_stream_with(move |value| {
+        drop(reader.into_stream_with(U32.with(move |value| {
             counted.fetch_add(1, Ordering::SeqCst);
             encode_u32(value)
-        }));
+        })));
 
         assert_eq!(writer.write(7), Err(StreamError::ReaderClosed));
         assert_eq!(encodes.load(Ordering::SeqCst), 0);
@@ -765,6 +831,25 @@ mod tests {
         let out = reader.into_stream();
 
         assert!(Arc::ptr_eq(out.pipe(), &pipe));
+    }
+
+    #[test]
+    fn received_reader_crossing_as_another_payload_type_aborts() {
+        let (reader, mut writer) = stream::new();
+
+        let reader =
+            FutureReader::from_stream_with(reader, PayloadType::named("own<0>").with(decode_u32));
+        let out = reader.into_stream_with(U32.with(encode_u32));
+        let out = FutureReader::from_stream_with(out, U32.with(decode_u32));
+
+        assert_eq!(
+            poll_once(out.into_future()),
+            Poll::Ready(Err(StreamError::Aborted))
+        );
+        assert_eq!(
+            poll_once(writer.write(b"a")),
+            Poll::Ready(Err(StreamError::ReaderClosed))
+        );
     }
 
     #[test]
@@ -864,11 +949,14 @@ mod tests {
         <[u8; 4]>::try_from(&bytes[..]).ok().map(u32::from_le_bytes)
     }
 
+    /// The payload type that [`encode_u32`] encodes.
+    const U32: PayloadType = PayloadType::named("u32");
+
     #[test]
     fn u32_value_crosses() {
         let (reader, writer) = new::<u32>();
-        let stream = reader.into_stream_with(encode_u32);
-        let reader = FutureReader::from_stream_with(stream, decode_u32);
+        let stream = reader.into_stream_with(U32.with(encode_u32));
+        let reader = FutureReader::from_stream_with(stream, U32.with(decode_u32));
 
         assert_eq!(writer.write(7), Ok(()));
         assert_eq!(poll_once(reader.into_future()), Poll::Ready(Ok(7)));
@@ -880,8 +968,8 @@ mod tests {
 
         assert_eq!(writer.write(7), Ok(()));
 
-        let stream = reader.into_stream_split(encode_u32, |_| None);
-        let reader = FutureReader::from_stream_with(stream, decode_u32);
+        let stream = reader.into_stream_split(U32.with((encode_u32, |_| None)));
+        let reader = FutureReader::from_stream_with(stream, U32.with(decode_u32));
 
         assert_eq!(poll_once(reader.into_future()), Poll::Ready(Ok(7)));
     }
@@ -889,8 +977,9 @@ mod tests {
     #[test]
     fn value_written_after_crossing_uses_the_pending_encoder() {
         let (reader, writer) = new::<u32>();
-        let stream = reader.into_stream_split(|_| Bytes::new(), |value| Some(encode_u32(value)));
-        let reader = FutureReader::from_stream_with(stream, decode_u32);
+        let stream =
+            reader.into_stream_split(U32.with((|_| Bytes::new(), |value| Some(encode_u32(value)))));
+        let reader = FutureReader::from_stream_with(stream, U32.with(decode_u32));
 
         assert_eq!(writer.write(7), Ok(()));
         assert_eq!(poll_once(reader.into_future()), Poll::Ready(Ok(7)));
@@ -899,8 +988,8 @@ mod tests {
     #[test]
     fn failed_pending_encode_fails_the_write_and_aborts() {
         let (reader, writer) = new::<u32>();
-        let stream = reader.into_stream_split(encode_u32, |_| None);
-        let reader = FutureReader::from_stream_with(stream, decode_u32);
+        let stream = reader.into_stream_split(U32.with((encode_u32, |_| None)));
+        let reader = FutureReader::from_stream_with(stream, U32.with(decode_u32));
 
         assert_eq!(writer.write(7), Err(StreamError::ReaderClosed));
         assert_eq!(
