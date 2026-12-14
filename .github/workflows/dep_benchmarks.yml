@@ -75,7 +75,7 @@ jobs:
           # The baseline pass checks out another commit, which needs its history.
           fetch-depth: ${{ inputs.baseline_ref == '' && 1 || 0 }}
 
-      - uses: hyperlight-dev/ci-setup-workflow@59673866360458f8dd035f4a9fa766aeebad2038  # v2.3.1
+      - uses: hyperlight-dev/ci-setup-workflow@4d0ef39d68c7b35f36a2684cc2da969f85ebab69  # v2.3.2
         with:
           additional-toolchain-directory: src/tests/rust_guests
         env:
