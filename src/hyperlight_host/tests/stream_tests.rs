@@ -10,7 +10,7 @@ use std::future::{pending, poll_fn};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use std::{assert_matches, thread};
@@ -85,6 +85,38 @@ impl From<StreamError> for DriveError {
     fn from(error: StreamError) -> Self {
         Self::Stream(error)
     }
+}
+
+#[test]
+fn dynamic_host_call_transfers_a_reader() {
+    let received = Arc::new(Mutex::new(None));
+    let callback_reader = received.clone();
+    let configure = |builder: SandboxBuilder| {
+        builder.host_function("ReceiveStream", move |reader: StreamReader<u8>| {
+            *callback_reader.lock().unwrap() = Some(reader);
+        })
+    };
+    let data: Vec<u8> = (0..24 * 1024).map(|i| (i % 251) as u8).collect();
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        sandbox
+            .call::<()>("CallHostDynamicStream", ("ReceiveStream", &data))
+            .unwrap();
+        let mut reader = received.lock().unwrap().take().unwrap();
+        let mut output = Vec::new();
+        sandbox
+            .block_on(async {
+                while let Some(chunk) = reader.read_chunk().await? {
+                    output.extend_from_slice(&chunk);
+                }
+                Ok::<_, DriveError>(())
+            })
+            .unwrap();
+        assert_eq!(output, data);
+        reader.close();
+        sandbox.call::<i32>("EchoI32", 0).unwrap();
+        sandbox.snapshot().unwrap();
+    });
 }
 
 /// Both directions cross several windows with only two queue entries available.

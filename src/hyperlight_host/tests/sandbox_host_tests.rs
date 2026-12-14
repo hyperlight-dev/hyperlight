@@ -440,6 +440,67 @@ fn host_return_conversion_can_call_host() {
 }
 
 #[test]
+fn dynamic_host_calls_borrow_payloads_and_propagate_errors() {
+    let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+        .host_function("HostEchoVecBytes", |chunks: Vec<Bytes>| chunks)
+        .host_function("DynamicEcho", |message: String, chunks: Vec<Bytes>| {
+            assert_eq!(message, "borrowed text");
+            chunks
+        })
+        .host_function("WrongReturn", |_: String, _: Vec<Bytes>| 42i32)
+        .build()
+        .unwrap();
+
+    for len in [0, 6 * 1024] {
+        let input: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let typed: Vec<Bytes> = sandbox.call("RoundTripHostVecBytes", &input).unwrap();
+        let output: Vec<Bytes> = sandbox
+            .call("CallHostDynamic", ("DynamicEcho", "borrowed text", &input))
+            .unwrap();
+        assert_eq!(output.concat(), input);
+        assert_eq!(output.concat(), typed.concat());
+    }
+
+    // Both paths share the bounded space for a request and its response.
+    let large = vec![0u8; 24 * 1024];
+    let typed_error = sandbox
+        .call::<Vec<Bytes>>("RoundTripHostVecBytes", &large)
+        .unwrap_err();
+    let dynamic_error = sandbox
+        .call::<Vec<Bytes>>("CallHostDynamic", ("DynamicEcho", "borrowed text", &large))
+        .unwrap_err();
+    assert!(matches!(
+        typed_error,
+        HyperlightError::GuestError(ErrorCode::HostFunctionError, _)
+    ));
+    assert_eq!(typed_error.to_string(), dynamic_error.to_string());
+
+    let error = sandbox
+        .call::<Vec<Bytes>>("CallHostDynamic", ("Missing", "", b""))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        HyperlightError::GuestError(ErrorCode::HostFunctionError, _)
+    ));
+
+    let error = sandbox
+        .call::<Vec<Bytes>>("CallHostDynamic", ("WrongReturn", "", b""))
+        .unwrap_err();
+    assert!(
+        matches!(error, HyperlightError::GuestError(ErrorCode::GuestError, message)
+        if message.contains("host return value type mismatch"))
+    );
+
+    let output: Vec<Bytes> = sandbox
+        .call(
+            "CallHostDynamic",
+            ("DynamicEcho", "borrowed text", b"after errors"),
+        )
+        .unwrap();
+    assert_eq!(output.concat(), b"after errors");
+}
+
+#[test]
 fn c_byte_chunks_concat_keeps_contents_and_order() {
     with_c_sandbox(|mut sbox| {
         // 24 KiB spans several H2G buffers, so the guest receives several chunks.

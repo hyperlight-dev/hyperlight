@@ -546,7 +546,7 @@ impl Sandbox {
     /// let mut sandbox = SandboxBuilder::from_file("guest.bin").build()?;
     ///
     /// // Modify sandbox state
-    /// sandbox.call_guest_function_by_name::<i32>("SetValue", 42)?;
+    /// sandbox.call::<i32>("SetValue", 42)?;
     ///
     /// // Capture a snapshot of the current memory state
     /// let snapshot = sandbox.snapshot()?;
@@ -795,13 +795,13 @@ impl Sandbox {
     /// let snapshot = sandbox.snapshot()?;
     ///
     /// // Modify sandbox state
-    /// sandbox.call_guest_function_by_name::<i32>("SetValue", 100)?;
-    /// let value: i32 = sandbox.call_guest_function_by_name("GetValue", ())?;
+    /// sandbox.call::<i32>("SetValue", 100)?;
+    /// let value: i32 = sandbox.call("GetValue", ())?;
     /// assert_eq!(value, 100);
     ///
     /// // Restore to previous state (same sandbox)
     /// sandbox.restore(snapshot)?;
-    /// let restored_value: i32 = sandbox.call_guest_function_by_name("GetValue", ())?;
+    /// let restored_value: i32 = sandbox.call("GetValue", ())?;
     /// assert_eq!(restored_value, 0); // Back to initial state
     /// # Ok(())
     /// # }
@@ -1004,57 +1004,6 @@ impl Sandbox {
         let old = std::mem::replace(self, recreated);
         self.vm.adopt_interrupt_handle(old.vm);
         Ok(())
-    }
-
-    /// Calls a guest function by name with the specified arguments.
-    ///
-    /// Changes made to the sandbox during execution are *not* persisted.
-    ///
-    /// ## Poisoned Sandbox
-    ///
-    /// This method will return [`crate::HyperlightError::PoisonedSandbox`] if the sandbox
-    /// is currently poisoned. Use [`restore()`](Self::restore) to recover from a poisoned state.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use hyperlight_host::SandboxBuilder;
-    /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut sandbox = SandboxBuilder::from_file("guest.bin").build()?;
-    ///
-    /// // Call function with no arguments
-    /// let result: i32 = sandbox.call_guest_function_by_name("GetCounter", ())?;
-    ///
-    /// // Call function with single argument
-    /// let doubled: i32 = sandbox.call_guest_function_by_name("Double", 21)?;
-    /// assert_eq!(doubled, 42);
-    ///
-    /// // Call function with multiple arguments
-    /// let sum: i32 = sandbox.call_guest_function_by_name("Add", (10, 32))?;
-    /// assert_eq!(sum, 42);
-    ///
-    /// // Call function returning string
-    /// let message: String = sandbox.call_guest_function_by_name("Echo", "Hello, World!")?;
-    /// assert_eq!(message, "Hello, World!");
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[doc(hidden)]
-    #[deprecated(
-        since = "0.8.0",
-        note = "Deprecated in favour of call and snapshot/restore."
-    )]
-    #[instrument(err(Debug), skip(self, args), parent = Span::current())]
-    pub fn call_guest_function_by_name<'a, Output: ValueTuple>(
-        &mut self,
-        func_name: &str,
-        args: impl Arguments<'a>,
-    ) -> Result<Output> {
-        self.check_ready()?;
-        let snapshot = self.snapshot()?;
-        let res = self.call(func_name, args);
-        self.restore(snapshot)?;
-        res
     }
 
     /// Calls a guest function by name with the specified arguments.
@@ -1491,7 +1440,7 @@ impl Sandbox {
     /// });
     ///
     /// // This call may be interrupted by the spawned thread
-    /// let result = sandbox.call_guest_function_by_name::<i32>("LongRunningFunction", ());
+    /// let result = sandbox.call::<i32>("LongRunningFunction", ());
     /// # Ok(())
     /// # }
     /// ```
@@ -2608,13 +2557,6 @@ mod tests {
             std::fs::remove_file(&temp_file).ok(); // Clean up
         }
 
-        // call_guest_function_by_name (deprecated) should fail when poisoned
-        #[allow(deprecated)]
-        let res = sbox
-            .call_guest_function_by_name::<String>("Echo", "test")
-            .unwrap_err();
-        assert!(matches!(res, HyperlightError::PoisonedSandbox));
-
         // restore to non-poisoned snapshot should work and clear poison
         sbox.restore(snapshot.clone()).unwrap();
         assert_eq!(sbox.status(), SandboxStatus::Ready);
@@ -2718,9 +2660,8 @@ mod tests {
         }
     }
 
-    /// Tests that call_guest_function_by_name restores the state correctly
     #[test]
-    fn test_call_guest_function_by_name() {
+    fn snapshot_restores_guest_call_changes() {
         let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
             .unwrap();
@@ -2731,13 +2672,19 @@ mod tests {
         let res: i32 = sbox.call("GetStatic", ()).unwrap();
         assert_eq!(res, 5);
 
+        sbox.restore(snapshot.clone()).unwrap();
+        let res: i32 = sbox.call("GetStatic", ()).unwrap();
+        assert_eq!(res, 0);
+
+        sbox.call::<i32>("AddToStatic", 5i32).unwrap();
+        sbox.restore(snapshot.clone()).unwrap();
+        let res: i32 = sbox.call("GetStatic", ()).unwrap();
+        assert_eq!(res, 0);
+
+        let result = sbox.call::<i32>("AddToStaticAndFail", ());
         sbox.restore(snapshot).unwrap();
-        #[allow(deprecated)]
-        let _ = sbox
-            .call_guest_function_by_name::<i32>("AddToStatic", 5i32)
-            .unwrap();
-        #[allow(deprecated)]
-        let res: i32 = sbox.call_guest_function_by_name("GetStatic", ()).unwrap();
+        assert!(result.is_err());
+        let res: i32 = sbox.call("GetStatic", ()).unwrap();
         assert_eq!(res, 0);
     }
 
