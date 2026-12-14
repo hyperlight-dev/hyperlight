@@ -286,14 +286,30 @@ impl GuestContext {
 
     /// Queue a host call without reserving a reply or notifying the host.
     /// A full queue forces one drain before retrying.
-    pub fn post_host_function(&mut self, function_name: &str, parameters: Values) -> Result<()> {
-        let call = FunctionCall::new(
-            function_name.into(),
+    pub fn post_host_function(&mut self, function_name: &str, mut parameters: Values) -> Result<()> {
+        self.send_post(OutgoingCall::from_values(
+            function_name,
+            &mut parameters,
+            FunctionCallType::Host,
+            &[],
+        ))
+    }
+
+    /// Queue a host call with borrowed arguments and no reply.
+    pub fn post_host(
+        &mut self,
+        function_name: &str,
+        parameters: Vec<ParameterValueRef<'_>>,
+    ) -> Result<()> {
+        self.send_post(OutgoingCall::new(
+            function_name,
             parameters,
             FunctionCallType::Host,
             &[],
-        );
+        ))
+    }
 
+    fn send_post(&mut self, call: OutgoingCall<'_>) -> Result<()> {
         let pending = PendingMessage::new_post(call, &mut self.mux)
             .with_context(|| "failed to prepare host function post")?;
 
