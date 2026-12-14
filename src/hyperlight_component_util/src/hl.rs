@@ -881,27 +881,19 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
             }
         }
         Value::Future(vt) => {
-            let stream = format_ident!("{}_stream", id);
+            let vt = vt.as_ref().as_ref();
 
             // A stream bridge converts the future of its module to a Hyperlight one.
-            let (convert, future) = if let Some(bridge) = emit_stream_bridge(s) {
+            if let Some(bridge) = emit_stream_bridge(s) {
                 let future = format_ident!("{}_future", id);
-                let convert = quote! {
+                let push = emit_hl_push_future(s, &future, vt);
+
+                quote! {
                     let #future = #bridge::future_to_hl(&mut __hl_bridge_cx, #id);
-                };
-
-                (convert, future)
+                    #push
+                }
             } else {
-                (TokenStream::new(), id)
-            };
-
-            let into_stream_with = emit_future_into_stream_with(s, future, vt.as_ref().as_ref());
-            let push = emit_hl_push_reader(&stream);
-
-            quote! {
-                #convert
-                let #stream = { #into_stream_with };
-                #push
+                emit_hl_push_future(s, &id, vt)
             }
         }
         Value::Var(tv, _) => {
@@ -998,6 +990,22 @@ pub fn lowered_result<'a>(ft: &Func<'a>) -> etypes::Result<'a> {
     }
 }
 
+/// Emit code to marshal the lowered result of `ft`, as [`lowered_result`] gives it, from a Rust
+/// value named by `id`. The resultant token stream will be an expression which typechecks as
+/// `Vec<u8>`.
+///
+/// The glue creates the result future of an async function as a Hyperlight future, so it
+/// marshals without the stream bridge.
+pub fn emit_hl_marshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
+    if !ft.async_ {
+        return emit_hl_marshal_result(s, id, &ft.result);
+    }
+
+    let push = emit_hl_push_future(s, &id, ft.result.as_ref());
+
+    quote! { { #push } }
+}
+
 /// Whether a value of type `vt` holds a stream or a future.
 ///
 /// A call passes the streams of its parameters in a reader list after them, and returns the
@@ -1057,6 +1065,21 @@ fn emit_hl_push_reader(reader: &Ident) -> TokenStream {
         let #index = __hl_readers.len();
         __hl_readers.push(#reader);
         alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
+    }
+}
+
+/// Emit code that turns the Hyperlight future reader named by `future` with payload `vt` into the
+/// reader of the stream that carries its value, and pushes that to `__hl_readers`. The resultant
+/// token stream will be an expression which typechecks as `Vec<u8>`, the u32 index of the reader
+/// in the list.
+fn emit_hl_push_future(s: &mut State, future: &Ident, vt: Option<&Value>) -> TokenStream {
+    let stream = format_ident!("{}_stream", future);
+    let into_stream_with = emit_future_into_stream_with(s, future.clone(), vt);
+    let push = emit_hl_push_reader(&stream);
+
+    quote! {
+        let #stream = { #into_stream_with };
+        #push
     }
 }
 
