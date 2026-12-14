@@ -443,6 +443,7 @@ mod wit_test {
     use std::sync::atomic::AtomicUsize;
 
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
+    use hyperlight_common::func::Bytes;
     use hyperlight_host::func::ValueTuple;
     use hyperlight_host::sandbox::Callable;
     use hyperlight_host::{HostFunctions, HyperlightError};
@@ -634,7 +635,7 @@ mod wit_test {
                 bytes.extend(invalid.to_le_bytes());
                 let result = target
                     .sb
-                    .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes));
+                    .call::<Vec<Bytes>>("FuzzHostFunc", (function, &bytes));
                 assert!(matches!(
                     result,
                     Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -647,8 +648,9 @@ mod wit_test {
                 assert_eq!(
                     target
                         .sb
-                        .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), valid.clone()),)
-                        .unwrap(),
+                        .call::<Vec<Bytes>>("FuzzHostFunc", (function, &valid))
+                        .unwrap()
+                        .concat(),
                     valid
                 );
             }
@@ -667,11 +669,9 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>(
-                    "FuzzHostFunc",
-                    ("roundtrip-empty".to_string(), Vec::<u8>::new()),
-                )
-                .unwrap(),
+                .call::<Vec<Bytes>>("FuzzHostFunc", ("roundtrip-empty", &[] as &[u8]),)
+                .unwrap()
+                .concat(),
             Vec::<u8>::new()
         );
     }
@@ -695,12 +695,12 @@ mod wit_test {
             for index in 0..2 {
                 let handle = target
                     .sb
-                    .call::<Vec<u8>>(
+                    .call::<Vec<Bytes>>(
                         "FuzzHostFunc",
-                        "test:char-array/resources#[constructor]tracked".to_string(),
+                        "test:char-array/resources#[constructor]tracked",
                     )
                     .unwrap();
-                bytes.extend(handle);
+                bytes.extend(handle.concat());
                 let scalar = if invalid_index == Some(index) {
                     0xD800
                 } else {
@@ -710,9 +710,9 @@ mod wit_test {
             }
             assert_eq!(drop_counts(), [0, 0]);
 
-            let result = target.sb.call::<Vec<u8>>(
+            let result = target.sb.call::<Vec<Bytes>>(
                 "FuzzHostFunc",
-                ("test:char-array/resources#consume".to_string(), bytes),
+                ("test:char-array/resources#consume", &bytes),
             );
             if invalid_index.is_some() {
                 assert!(matches!(
@@ -745,11 +745,11 @@ mod wit_test {
         let handle = u32::MAX.to_le_bytes().to_vec();
         let err = target
             .sb
-            .call::<Vec<u8>>(
+            .call::<Vec<Bytes>>(
                 "FuzzHostFunc",
                 (
-                    "test:wit/host-resource#[resource-drop]testresource".to_string(),
-                    handle,
+                    "test:wit/host-resource#[resource-drop]testresource",
+                    &handle,
                 ),
             )
             .unwrap_err();

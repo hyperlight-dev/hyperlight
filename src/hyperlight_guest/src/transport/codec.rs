@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+#[cfg(test)]
+use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, FunctionCallResult};
 use hyperlight_common::stream::{GOOD_COPY_LEN, Mux};
 use hyperlight_common::transport::{MsgHeader, MsgKind};
@@ -117,7 +119,7 @@ mod tests {
 
     use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
     use hyperlight_common::flatbuffer_wrappers::function_types::Value;
-    use hyperlight_common::func::ValueTuple;
+    use hyperlight_common::func::{Arguments, ValueTuple};
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::PendingMessage;
 
@@ -254,9 +256,10 @@ mod tests {
 
         let external = Bytes::from(vec![1, 2, 3, 4]);
         let external_ptr = external.as_ptr();
-        let call = FunctionCall::new(
-            "echo".into(),
-            vec![external.clone()].into_value(),
+        let arguments = vec![external.clone()];
+        let call = OutgoingCall::new(
+            "echo",
+            (&arguments).into_parameters(),
             FunctionCallType::Guest,
             &[ValueType::ByteChunks],
         );
@@ -306,9 +309,9 @@ mod tests {
             Poll::Ready(Ok(large_data.len()))
         );
 
-        let call = FunctionCall::new(
-            "read".into(),
-            (small, large).into_value(),
+        let call = OutgoingCall::new(
+            "read",
+            (small, large).into_parameters(),
             FunctionCallType::Guest,
             &[],
         );

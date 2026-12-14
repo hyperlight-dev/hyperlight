@@ -442,10 +442,9 @@ fn byte_chunks_len(data: Vec<Bytes>) -> i32 {
     len as i32
 }
 
-/// Return the length of `data`, which the call copies into the guest.
 #[guest_function("VecBytesLen")]
-fn vec_bytes_len(data: Vec<u8>) -> i32 {
-    data.len() as i32
+fn vec_bytes_len(data: Vec<Bytes>) -> i32 {
+    data.iter().map(Bytes::len).sum::<usize>() as i32
 }
 
 static mut RETAINED_GUEST_CHUNKS: Option<Vec<Bytes>> = None;
@@ -634,8 +633,8 @@ fn return_byte_chunks(count: u32, len: u32) -> Vec<Bytes> {
 
 /// Return `count * len` bytes.
 #[guest_function("ReturnVecBytes")]
-fn return_vec_bytes(count: u32, len: u32) -> Vec<u8> {
-    vec![0x5a; count as usize * len as usize]
+fn return_vec_bytes(count: u32, len: u32) -> Vec<Bytes> {
+    vec![Bytes::from(vec![0x5a; count as usize * len as usize])]
 }
 
 /// The `StreamThenWait` producers that have not dropped.
@@ -750,10 +749,10 @@ fn send_future(value: String) -> Result<()> {
 }
 
 #[host_function("HostFuture")]
-fn host_future(value: String) -> FutureReader<String>;
+fn host_future(value: &str) -> FutureReader<String>;
 
 #[host_function("HostFuture")]
-fn try_host_future(value: String) -> Result<FutureReader<String>>;
+fn try_host_future(value: &str) -> Result<FutureReader<String>>;
 
 /// The future that `KeepHostFuture` or `TryKeepHostFuture` keeps for `ReadKeptFuture`.
 static mut KEPT_FUTURE: Option<FutureReader<String>> = None;
@@ -761,7 +760,7 @@ static mut KEPT_FUTURE: Option<FutureReader<String>> = None;
 /// Keep the future that the host function `HostFuture` returns.
 #[guest_function("KeepHostFuture")]
 fn keep_host_future(value: String) {
-    let reader = host_future(value);
+    let reader = host_future(&value);
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { KEPT_FUTURE = Some(reader) };
 }
@@ -769,7 +768,7 @@ fn keep_host_future(value: String) {
 /// Keep the future that the host function `HostFuture` returns, through its `Result` declaration.
 #[guest_function("TryKeepHostFuture")]
 fn try_keep_host_future(value: String) -> Result<()> {
-    let reader = try_host_future(value)?;
+    let reader = try_host_future(&value)?;
     // SAFETY: the guest is single threaded, so the static has no concurrent access.
     unsafe { KEPT_FUTURE = Some(reader) };
     Ok(())
@@ -838,12 +837,14 @@ fn host_keep_stream(reader: StreamReader<u8>) -> Result<()>;
 /// Pass a reader of `data` to the host function `HostKeepStream`, and return a future that
 /// resolves once the stream closes.
 #[guest_function("SendStream")]
-fn send_stream(data: Vec<u8>) -> Result<FutureReader<()>> {
+fn send_stream(data: Vec<Bytes>) -> Result<FutureReader<()>> {
     let (reader, mut writer) = stream::new();
     host_keep_stream(reader)?;
 
     Ok(future::produce(async move {
-        writer.write_chunk(data.into()).await?;
+        for chunk in data {
+            writer.write_chunk(chunk).await?;
+        }
         writer.close();
         Ok::<_, StreamError>(())
     }))
@@ -864,11 +865,11 @@ fn stream_with_outcome(len: u32) -> (StreamReader<u8>, FutureReader<()>) {
 }
 
 #[host_function("HostTuple")]
-fn host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<String>)>;
+fn host_tuple() -> Result<(StreamReader<u8>, Vec<Bytes>, FutureReader<String>)>;
 
 /// Return the tuple that the host function `HostTuple` returns.
 #[guest_function("ForwardHostTuple")]
-fn forward_host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<String>)> {
+fn forward_host_tuple() -> Result<(StreamReader<u8>, Vec<Bytes>, FutureReader<String>)> {
     host_tuple()
 }
 
@@ -967,7 +968,7 @@ fn convert_host_return_with_host_call(value: i32) -> Result<i32> {
         }
 
         fn from_value(value: Value) -> core::result::Result<Self, FuncError> {
-            let value = i32::from_value(value)?;
+            let value = <i32 as SupportedType>::from_value(value)?;
             host_noop()
                 .map_err(|_| FuncError::ValueConversionFailure(Value::Int(value), "Converted"))?;
             Ok(Self(value))
@@ -990,7 +991,10 @@ fn dynamic_host_call(name: String, message: String, bytes: Vec<Bytes>) -> Result
     )
     .and_then(|values| {
         <Vec<Bytes> as ValueTuple>::from_value(values).map_err(|error| {
-            HyperlightGuestError::new(ErrorCode::GuestError, format!("{error}"))
+            HyperlightGuestError::new(
+                ErrorCode::GuestError,
+                format!("G2H: host return value type mismatch: {error}"),
+            )
         })
     })
 }

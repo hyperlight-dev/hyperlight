@@ -283,8 +283,7 @@ impl GuestContext {
 
     /// Receive one host-to-guest dispatch action.
     ///
-    /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
-    /// `VecBytes` values copy directly into their final `Vec<u8>`.
+    /// External `ByteChunks` retain their owner-backed H2G slots.
     pub fn recv_h2g_dispatch(&mut self) -> Result<DispatchAction> {
         self.g2h_producer
             .reclaim()
@@ -978,7 +977,7 @@ mod tests {
 
     #[test]
     fn tuple_reply_with_bytes_takes_available_capacity() {
-        let cap = ReplyCapacity::for_return_types(&[ValueType::VecBytes, ValueType::UInt]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::ByteChunks, ValueType::UInt]);
         assert_matches!(cap, ReplyCapacity::Available);
     }
 

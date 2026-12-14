@@ -354,12 +354,12 @@ impl<'a> ExternalValueSink<'a> for ExternalValues<'a> {
 /// records pending. The Mux stays exclusively borrowed until settlement.
 #[must_use = "settle it with the publication result"]
 pub struct PendingMessage<'a> {
-    body: PendingBody,
+    body: PendingBody<'a>,
     streams: &'a mut Mux,
 }
 
 /// Message contents and the stream changes their publication commits.
-enum PendingBody {
+enum PendingBody<'a> {
     Call {
         cid: u32,
         call: OutgoingCall<'a>,
