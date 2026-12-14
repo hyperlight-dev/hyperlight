@@ -174,9 +174,7 @@ impl<'a> DebugMemoryView<'a> {
         #[cfg(target_arch = "aarch64")]
         {
             #[cfg(target_os = "windows")]
-            use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-            #[cfg(target_os = "windows")]
-            use windows::Win32::System::Threading::GetCurrentProcess;
+            use crate::bindings::{FlushInstructionCache, GetCurrentProcess};
 
             let range = self
                 .mem_mgr
@@ -188,7 +186,8 @@ impl<'a> DebugMemoryView<'a> {
             #[cfg(target_os = "windows")]
             // SAFETY: The current process handle is valid and the range belongs to a live sandbox mapping.
             unsafe {
-                FlushInstructionCache(GetCurrentProcess(), Some(range.start as *const _), len)
+                FlushInstructionCache(GetCurrentProcess(), range.start as *const _, len)
+                    .ok()
                     .map_err(|e| DebugMemoryAccessError::FlushInstructionCache(e.to_string()))?;
             }
 
