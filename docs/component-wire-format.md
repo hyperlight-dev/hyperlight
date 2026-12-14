@@ -50,6 +50,10 @@ their parts with no alignment.
 Receivers read a nonzero `bool`, `option` tag or `result` tag as `true`,
 `some` or `err`. They ignore unused flag bits and trailing bytes.
 
+Receivers reject other malformed values, such as a truncated buffer, invalid
+UTF-8, an invalid `char`, an unknown case index or an invalid handle. Host
+bindings return an error and guest bindings panic.
+
 ## Resources
 
 Resources are defined by the host. A handle indexes the host's table for the

@@ -42,6 +42,31 @@ pub fn emit_resource_drop_hl_name(v: &etypes::BoundedTyvar) -> Option<String> {
     }
 }
 
+/// Emit code that unwraps `opt`, an `Option` expression ending in a
+/// call, or fails with `msg` like [`emit_fail`] when it is `None`.
+fn emit_check(s: &State, opt: TokenStream, msg: &str) -> TokenStream {
+    if s.is_guest {
+        quote! { #opt.expect(#msg) }
+    } else {
+        quote! { #opt.ok_or_else(|| ::hyperlight_host::new_error!(#msg))? }
+    }
+}
+
+/// Emit code that fails to unmarshal a malformed value. Host code
+/// returns an error with `msg` from the enclosing fn or closure. Guest
+/// code panics with `msg`, since the host is trusted.
+fn emit_fail(s: &State, msg: &str) -> TokenStream {
+    if s.is_guest {
+        quote! { panic!(#msg) }
+    } else {
+        quote! {
+            return ::core::result::Result::Err(::core::convert::From::from(
+                ::hyperlight_host::new_error!(#msg),
+            ))
+        }
+    }
+}
+
 /// Emit code to unmarshal a value into a toplevel type (i.e. types
 /// that cannot be represented inline in a valtype).
 /// - `id`: an ident of a slice that the code will unmarshal from; also
@@ -56,6 +81,10 @@ pub fn emit_resource_drop_hl_name(v: &etypes::BoundedTyvar) -> Option<String> {
 /// second component is an integer. The second component represents
 /// the number of bytes consumed from the `id` slice while
 /// unmarshalling.
+///
+/// On malformed input, host code returns an error from the enclosing
+/// fn or closure, whose error type must implement
+/// `From<HyperlightError>`. Guest code panics.
 pub fn emit_hl_unmarshal_toplevel_value(
     s: &mut State,
     id: Ident,
@@ -99,11 +128,13 @@ pub fn emit_hl_unmarshal_toplevel_value(
         }
         Value::Flags(ns) => {
             let bytes = usize::div_ceil(ns.len(), 8);
+            let bytes_var = format_ident!("{}_bytes", id);
+            let read = emit_check(s, quote! { #id.first_chunk::<#bytes>() }, "truncated value");
             let result_var = format_ident!("{}_flags", id);
             let fields = ns.iter().enumerate().map(|(i, n)| {
                 let byte_offset = i / 8;
                 let bit_offset = i % 8;
-                let is_set = quote! { (#id[#byte_offset] >> #bit_offset) & 0x1 == 1 };
+                let is_set = quote! { (#bytes_var[#byte_offset] >> #bit_offset) & 0x1 == 1 };
                 if s.is_wasmtime_guest {
                     let const_name = kebab_to_flags_const(n.name);
                     quote! {
@@ -121,6 +152,7 @@ pub fn emit_hl_unmarshal_toplevel_value(
             if s.is_wasmtime_guest {
                 quote! {
                     {
+                        let #bytes_var = #read;
                         let mut #result_var = #tname::empty();
                         #(#fields)*
                         (#result_var, #bytes)
@@ -128,12 +160,15 @@ pub fn emit_hl_unmarshal_toplevel_value(
                 }
             } else {
                 quote! {
+                    let #bytes_var = #read;
                     (#tname { #(#fields)* }, #bytes)
                 }
             }
         }
         Value::Variant(vcs) => {
             let inid = format_ident!("{}_body", id);
+            let tag = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let fail = emit_fail(s, "invalid value for variant");
             let vcs = vcs.iter().enumerate().map(|(i, vc)| {
                 let case_name = kebab_to_cons(vc.name.name);
                 let i = i as u32;
@@ -154,25 +189,27 @@ pub fn emit_hl_unmarshal_toplevel_value(
                 }
             });
             quote! {
-                let n = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                let n = u32::from_le_bytes(*#tag);
                 let #inid = &#id[4..];
                 match n {
                     #(#vcs,)*
-                    _ => panic!("invalid value for variant"),
+                    _ => #fail,
                 }
             }
         }
         Value::Enum(ns) => {
+            let tag = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let fail = emit_fail(s, "invalid value for enum");
             let vcs = ns.iter().enumerate().map(|(i, n)| {
                 let case_name = kebab_to_cons(n.name);
                 let i = i as u32;
                 quote! { #i => ( #tname::#case_name, 4) }
             });
             quote! {
-                let n = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                let n = u32::from_le_bytes(*#tag);
                 match n {
                     #(#vcs,)*
-                    _ => panic!("invalid value for enum"),
+                    _ => #fail,
                 }
             }
         }
@@ -207,36 +244,54 @@ pub fn resolve_handleable_to_resource(s: &mut State, ht: &Handleable) -> u32 {
 /// second component is an integer. The second component represents
 /// the number of bytes consumed from the `id` slice while
 /// unmarshalling.
+///
+/// On malformed input, host code returns an error from the enclosing
+/// fn or closure, whose error type must implement
+/// `From<HyperlightError>`. Guest code panics.
 pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
     match vt {
-        Value::Bool => quote! { (#id[0] != 0, 1) },
+        Value::Bool => {
+            let byte = emit_check(s, quote! { #id.first() }, "truncated value");
+            quote! { (*#byte != 0, 1) }
+        }
         Value::S(_) | Value::U(_) | Value::F(_) => {
             let (tid, width) = rtypes::numeric_rtype(vt);
             let blen = width as usize / 8;
+            let bytes = emit_check(s, quote! { #id.first_chunk::<#blen>() }, "truncated value");
             quote! {
-                (#tid::from_le_bytes(#id[0..#blen].try_into().unwrap()), #blen)
+                (#tid::from_le_bytes(*#bytes), #blen)
             }
         }
-        Value::Char if !s.is_guest => quote! {
-            (char::from_u32(u32::from_le_bytes(
-                #id[0..4].try_into().unwrap()))
-                .ok_or_else(|| ::hyperlight_host::new_error!("invalid char"))?, 4)
-        },
-        Value::Char => quote! {
-            (char::from_u32(u32::from_le_bytes(
-                #id[0..4].try_into().unwrap())).expect("invalid char"), 4)
-        },
-        Value::String => quote! {
-            let n = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;
-            let s = ::alloc::string::ToString::to_string(::core::str::from_utf8(&#id[4..4 + n]).unwrap()); // todo: better error handling
-            (s, n + 4)
-        },
+        Value::Char => {
+            let bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let c = emit_check(
+                s,
+                quote! { char::from_u32(u32::from_le_bytes(*#bytes)) },
+                "invalid char",
+            );
+            quote! { (#c, 4) }
+        }
+        Value::String => {
+            let len = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let bytes = emit_check(s, quote! { #id[4..].get(..n) }, "truncated value");
+            let str = emit_check(
+                s,
+                quote! { ::core::str::from_utf8(#bytes).ok() },
+                "invalid utf-8 string",
+            );
+            quote! {
+                let n = u32::from_le_bytes(*#len) as usize;
+                let s = ::alloc::string::ToString::to_string(#str);
+                (s, n + 4)
+            }
+        }
         Value::List(vt) => {
             let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
+            let len = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             quote! {
-                let n = u32::from_le_bytes(#id[0..4].try_into().unwrap()) as usize;
+                let n = u32::from_le_bytes(*#len) as usize;
                 let mut #retid = alloc::vec::Vec::new();
                 let mut cursor = 4;
                 for i in 0..n {
@@ -311,9 +366,10 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         Value::Enum(_) => panic!("enum not at top level of valtype"),
         Value::Option(vt) => {
             let inid = format_ident!("{}_body", id);
+            let tag = emit_check(s, quote! { #id.first() }, "truncated value");
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             quote! {
-                let n = u8::from_le_bytes(#id[0..1].try_into().unwrap());
+                let n = *#tag;
                 if n != 0 {
                     let #inid = &#id[1..];
                     let (x, b) = { #vtun };
@@ -325,6 +381,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         }
         Value::Result(vt1, vt2) => {
             let inid = format_ident!("{}_body", id);
+            let tag = emit_check(s, quote! { #id.first() }, "truncated value");
             let vtun1 = if let Some(ref vt1) = **vt1 {
                 emit_hl_unmarshal_value(s, inid.clone(), vt1)
             } else {
@@ -336,7 +393,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 quote! { ((), 0) }
             };
             quote! {
-                let i = u8::from_le_bytes(#id[0..1].try_into().unwrap());
+                let i = *#tag;
                 let #inid = &#id[1..];
                 if i == 0 {
                     let (x, b) = { #vtun1 };
@@ -350,27 +407,35 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         Value::Own(ht) => {
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (1) {:?} {:?}", ht, vi);
+            let handle = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             if s.is_guest {
                 let rid = format_ident!("HostResource{}", vi);
                 if s.is_wasmtime_guest {
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        let i = u32::from_le_bytes(*#handle);
                         (::wasmtime::component::Resource::<#rid>::new_own(i), 4)
                     }
                 } else {
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        let i = u32::from_le_bytes(*#handle);
                         (#rid { rep: i }, 4)
                     }
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let entry = emit_check(
+                    s,
+                    quote! {
+                        rts.#rid
+                            .get_mut(i as usize)
+                            .filter(|e| matches!(e, ::hyperlight_common::resource::ResourceEntry::Owned(_)))
+                            .and_then(::hyperlight_common::resource::ResourceEntry::take)
+                    },
+                    "invalid resource handle",
+                );
                 quote! {
-                    let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                    let Some(v) = rts.#rid[i as usize].take() else {
-                        // todo: better error handling
-                        panic!("");
-                    };
+                    let i = u32::from_le_bytes(*#handle);
+                    let v = #entry;
                     (v, 4)
                 }
             }
@@ -378,11 +443,12 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         Value::Borrow(ht) => {
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (2) {:?} {:?}", ht, vi);
+            let handle = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             if s.is_guest {
                 let rid = format_ident!("HostResource{}", vi);
                 if s.is_wasmtime_guest {
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        let i = u32::from_le_bytes(*#handle);
                         (::wasmtime::component::Resource::<#rid>::new_borrow(i), 4)
                     }
                 } else {
@@ -399,19 +465,25 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                     // AsRef<HostResourceXX> or something in the
                     // future...
                     quote! {
-                        let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
+                        let i = u32::from_le_bytes(*#handle);
 
                         (::core::mem::ManuallyDrop::new(#rid { rep: i }), 4)
                     }
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let entry = emit_check(
+                    s,
+                    quote! {
+                        rts.#rid
+                            .get(i as usize)
+                            .and_then(::hyperlight_common::resource::ResourceEntry::borrow)
+                    },
+                    "invalid resource handle",
+                );
                 quote! {
-                    let i = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-                    let Some(v) = rts.#rid[i as usize].borrow() else {
-                        // todo: better error handling
-                        panic!("");
-                    };
+                    let i = u32::from_le_bytes(*#handle);
+                    let v = #entry;
                     (v, 4)
                 }
             }
@@ -751,7 +823,8 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
 /// Emit code to unmarshal a parameter with value type `pt` from a
 /// slice named by `id`. The resultant token stream will be an
 /// expression which typechecks at the Rust type (as defined by the
-/// [`crate::rtypes`] module) of the given value type.
+/// [`crate::rtypes`] module) of the given value type. Malformed input
+/// fails as in [`emit_hl_unmarshal_value`].
 pub fn emit_hl_unmarshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStream {
     let toks = emit_hl_unmarshal_value(s, id, pt);
     // Slight hack to avoid rust complaints about deserialised
@@ -774,7 +847,8 @@ pub fn emit_hl_unmarshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStr
 /// `rt` from a slice named by `id`. The resultant token stream
 /// will be an expression which typechecks at the Rust type (as
 /// defined by the [`crate::rtypes`] module) of the unnamed type of
-/// the result, or unit if named results are used.
+/// the result, or unit if named results are used. Malformed input
+/// fails as in [`emit_hl_unmarshal_value`].
 ///
 /// Precondition: the result type must only be a named result if there
 /// are no names in it (i.e. a unit type)
