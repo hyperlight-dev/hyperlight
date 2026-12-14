@@ -19,10 +19,11 @@ mod mem;
 #[allow(deprecated)]
 pub(crate) mod tests;
 
-pub(crate) use codec::{RecvMessage, recv_one_way, try_write_response};
+pub(crate) use codec::{RecvMessage, try_write_response};
 use hyperlight_common::transport::MailboxValue;
 use hyperlight_common::virtq::{
-    BootstrapInfo, Layout as VirtqLayout, Notifier, QueueStats, VirtqConsumer, h2g_pool_layout,
+    BootstrapInfo, Layout as VirtqLayout, Notifier, QueueStats, ReplyChain, VirtqConsumer,
+    h2g_pool_layout,
 };
 use mem::{HostMemOps, ImageMem};
 
@@ -32,6 +33,9 @@ use crate::{Result, new_error};
 
 /// Host-side G2H virtqueue consumer.
 pub(crate) type G2hConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
+
+/// Acknowledgment or writable reply paired with a G2H message.
+pub(crate) type G2hReply = ReplyChain<HostMemOps>;
 
 /// Host-side H2G virtqueue consumer.
 pub(crate) type H2gConsumer = VirtqConsumer<HostMemOps, HostNotifier>;

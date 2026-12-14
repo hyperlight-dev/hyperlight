@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* **Breaking:** `hyperlight_common::outb::VmAction::Wait` replaces
+  `OutBAction::VirtqNotify`. The port stays 109.
 * Sandboxes configured for debugging cannot create snapshots on x86_64 or ARM64, including after debugger detach.
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
   instead of `windows::Win32::Foundation::HANDLE`. Windows error variants use

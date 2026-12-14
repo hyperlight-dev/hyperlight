@@ -72,14 +72,12 @@ impl TryFrom<u8> for Exception {
     }
 }
 
-/// Supported actions when issuing an OUTB actions by Hyperlight.
-/// These are handled by the sandbox-level outb dispatcher.
+/// I/O ports handled by the sandbox's OUT handler.
 /// - Abort: aborts the execution of the guest,
 /// - DebugPrint: prints a message to the host
 /// - TraceBatch: reports a batch of spans and events from the guest
 /// - TraceMemoryAlloc: records memory allocation events
 /// - TraceMemoryFree: records memory deallocation events
-/// - VirtqNotify: reports newly available virtqueue work
 pub enum OutBAction {
     Abort = 102,
     DebugPrint = 103,
@@ -89,13 +87,9 @@ pub enum OutBAction {
     TraceMemoryAlloc = 105,
     #[cfg(feature = "mem_profile")]
     TraceMemoryFree = 106,
-    VirtqNotify = 109,
 }
 
-/// IO-port actions intercepted at the hypervisor level (in `run_vcpu`)
-/// before they ever reach the sandbox outb handler.  These are split
-/// from [`OutBAction`] so the outb handler does not need unreachable
-/// match arms for ports it can never see.
+/// I/O ports intercepted by the VM before the sandbox's OUT handler.
 pub enum VmAction {
     /// IO port for PV timer configuration. The guest writes a 32-bit
     /// LE value representing the desired timer period in microseconds.
@@ -106,6 +100,8 @@ pub enum VmAction {
     /// KVM's in-kernel LAPIC (which absorbs HLT exits) does not interfere
     /// with hyperlight's halt-based guest-host protocol.
     Halt = 108,
+    /// Pause the guest until the host has serviced the guest-to-host queue.
+    Wait = 109,
 }
 
 impl TryFrom<u16> for OutBAction {
@@ -120,7 +116,6 @@ impl TryFrom<u16> for OutBAction {
             105 => Ok(OutBAction::TraceMemoryAlloc),
             #[cfg(feature = "mem_profile")]
             106 => Ok(OutBAction::TraceMemoryFree),
-            109 => Ok(OutBAction::VirtqNotify),
             _ => Err(anyhow::anyhow!("Invalid OutBAction value: {}", val)),
         }
     }
@@ -132,6 +127,7 @@ impl TryFrom<u16> for VmAction {
         match val {
             107 => Ok(VmAction::PvTimerConfig),
             108 => Ok(VmAction::Halt),
+            109 => Ok(VmAction::Wait),
             _ => Err(anyhow::anyhow!("Invalid VmAction value: {}", val)),
         }
     }

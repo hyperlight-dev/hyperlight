@@ -74,7 +74,6 @@ impl EventsBatch {
 pub struct TraceContext {
     host_spans: Vec<EnteredSpan>,
     guest_spans: HashMap<u64, BoxedSpan>,
-    in_host_call: bool,
 
     // Lazily initialized members
     start_wall: Option<SystemTime>,
@@ -114,7 +113,6 @@ impl TraceContext {
         Self {
             host_spans: vec![entered],
             guest_spans: HashMap::new(),
-            in_host_call: false,
 
             start_wall: None,
             start_instant: None,
@@ -360,15 +358,11 @@ impl TraceContext {
         let _ = span.set_parent(ctx);
         let entered = span.entered();
         self.host_spans.push(entered);
-        self.in_host_call = true;
     }
 
+    /// Keep `call-to-guest` open across exits, even when no host span was opened.
     pub fn end_host_trace(&mut self) {
-        if self.in_host_call
-            && let Some(entered) = self.host_spans.pop()
-        {
-            entered.exit();
-        }
+        self.host_spans.truncate(1);
     }
 }
 
@@ -387,6 +381,7 @@ impl Drop for TraceContext {
 #[cfg(test)]
 mod tests {
     use hyperlight_common::flatbuffer_wrappers::guest_trace_data::{EventKeyValue, GuestEvent};
+    use tracing_core::callsite::Callsite;
 
     use super::*;
 
@@ -442,6 +437,33 @@ mod tests {
         let trace_ctx = TraceContext::new();
         assert!(trace_ctx.host_spans.len() == 1);
         assert!(trace_ctx.guest_spans.is_empty());
+    }
+
+    #[test]
+    fn consecutive_exits_keep_the_guest_span() {
+        tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+            let mut trace = TraceContext::new();
+            trace.host_spans.clear();
+
+            // Create spans directly to bypass the global interest cache.
+            let callsite = tracing::callsite!(
+                name: "trace_cleanup",
+                kind: tracing::metadata::Kind::SPAN,
+                fields:
+            );
+            let metadata = callsite.metadata();
+            let values = metadata.fields().value_set_all(&[]);
+            let guest = Span::new(metadata, &values).entered();
+            let guest_id = guest.id().unwrap();
+            let host = Span::new(metadata, &values).entered();
+            trace.host_spans.extend([guest, host]);
+
+            trace.end_host_trace();
+            assert_eq!(Span::current().id(), Some(guest_id.clone()));
+
+            trace.end_host_trace();
+            assert_eq!(Span::current().id(), Some(guest_id));
+        });
     }
 
     /// Test handling a batch with no spans or events.

@@ -127,6 +127,10 @@ jobs:
         if: steps.prime.outputs.skip != 'true'
         run: just ensure-cargo-hyperlight
 
+      - name: Build tracing guest
+        if: steps.prime.outputs.skip != 'true' && inputs.arch == 'X64' && inputs.config == 'debug'
+        run: just build-tracing-guest
+
       - name: Build Rust guests
         if: steps.prime.outputs.skip != 'true'
         run: |

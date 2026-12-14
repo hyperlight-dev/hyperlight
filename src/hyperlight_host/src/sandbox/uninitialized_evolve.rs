@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
-use rand::RngExt;
 use tracing::{Span, instrument};
 
 #[allow(deprecated)]
 use super::SandboxConfiguration;
+#[cfg(all(gdb, target_arch = "aarch64"))]
 use super::snapshot::NextAction;
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
 use crate::hypervisor::virtual_machine::get_available_hypervisor;
@@ -23,8 +23,7 @@ use crate::{Result, Sandbox, UninitializedSandbox};
 #[allow(deprecated)]
 #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
 pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox> {
-    let max_guest_log_level = u_sbox.config.get_max_guest_log_level();
-    let (mut hshm, gshm) = u_sbox.mgr.build()?;
+    let (hshm, gshm) = u_sbox.mgr.build()?;
 
     // Get the host page size. Narrowed to u32 because the guest ABI
     // stores it as u32, but widened back to usize
@@ -39,17 +38,10 @@ pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox
         u_sbox.load_info,
     )?;
 
-    let seed = {
-        let mut rng = rand::rng();
-        rng.random::<u64>()
-    };
-
     #[cfg(target_os = "linux")]
     setup_signal_handlers(&u_sbox.config)?;
 
-    // Apply any file mappings that were prepared before evolve.
-    // This must happen before vm.initialise() so the mapped data is
-    // visible to the guest's init code.
+    // Apply file mappings before guest initialization so it can read them.
     //
     // Each PreparedFileMapping is marked consumed immediately after
     // its map_region succeeds — on Windows, WhpVm::map_memory copies
@@ -73,21 +65,7 @@ pub(super) fn initialize_sandbox(u_sbox: UninitializedSandbox) -> Result<Sandbox
         prepared.mark_consumed();
     }
 
-    let initialise_guest = matches!(vm.get_next_action(), NextAction::Initialise(_));
-    vm.initialise(seed, &mut hshm, &u_sbox.host_funcs, max_guest_log_level)
-        .map_err(HyperlightVmError::Initialize)?;
-
-    if initialise_guest {
-        hshm.require_initialization_complete()?;
-    }
-
-    let mut sbox = Sandbox::from_uninit(u_sbox.host_funcs, hshm, vm, u_sbox.config);
-
-    if let Some(log_level) = max_guest_log_level {
-        sbox.log_level(log_level)?;
-    }
-
-    Ok(sbox)
+    Sandbox::from_uninit(u_sbox.host_funcs, hshm, vm, u_sbox.config)
 }
 
 #[allow(deprecated)]
@@ -180,7 +158,10 @@ mod tests {
     use std::assert_matches;
     use std::sync::Arc;
 
+    use hyperlight_common::flatbuffer_wrappers::function_types::Bytes;
     use hyperlight_testing::simple_guest_as_pathbuf;
+    use hyperlight_testing::tracing_subscriber::TracingSubscriber;
+    use tracing_core::LevelFilter;
 
     use super::initialize_sandbox;
     use crate::sandbox::snapshot::Snapshot;
@@ -195,6 +176,64 @@ mod tests {
                 UninitializedSandbox::new(GuestBinary::FilePath(guest_bin_path), None).unwrap();
             initialize_sandbox(u_sbox).unwrap();
         }
+    }
+
+    /// The log follows the host call and must arrive before the first guest call.
+    fn check_startup_host_call_and_log(builder: SandboxBuilder) {
+        let subscriber = TracingSubscriber::new(tracing::Level::INFO);
+        let mut sandbox = tracing::subscriber::with_default(subscriber.clone(), || {
+            builder
+                .guest_log_level(LevelFilter::INFO)
+                .host_function("InitialData", || vec![Bytes::copy_from_slice(b"startup")])
+                .build()
+                .unwrap()
+        });
+
+        let events = subscriber.get_events();
+        let logs = events.iter().filter(|record| {
+            let event = &record["event"];
+            event["metadata"]["target"] == "hyperlight_guest"
+                && event["message"] == "initial data loaded"
+        });
+        assert_eq!(logs.count(), 1);
+
+        let data: Vec<Bytes> = sandbox.call("ReadInitialData", ()).unwrap();
+        assert_eq!(data.concat(), b"startup");
+    }
+
+    #[test]
+    fn evolve_handles_startup_host_call_and_log() {
+        let path = simple_guest_as_pathbuf().with_file_name("simpleguest-initial-data");
+        check_startup_host_call_and_log(SandboxBuilder::from_file(path));
+    }
+
+    #[test]
+    fn from_snapshot_handles_startup_host_call_and_log() {
+        let path = simple_guest_as_pathbuf().with_file_name("simpleguest-initial-data");
+        let snapshot =
+            Snapshot::from_binary(GuestBinary::FilePath(path), Default::default()).unwrap();
+
+        check_startup_host_call_and_log(SandboxBuilder::from_snapshot(Arc::new(snapshot)));
+    }
+
+    #[test]
+    fn busy_registry_during_startup_fails_initialization() {
+        use crate::hypervisor::hyperlight_vm::{HyperlightVmError, InitializeError};
+        use crate::sandbox::dispatch::GuestRequestError;
+
+        let path = simple_guest_as_pathbuf().with_file_name("simpleguest-initial-data");
+        let sandbox = UninitializedSandbox::new(GuestBinary::FilePath(path), None).unwrap();
+        let registry = sandbox.host_funcs.clone();
+        let _guard = registry.lock().unwrap();
+
+        assert_matches!(
+            sandbox.evolve(),
+            Err(HyperlightError::HyperlightVmError(
+                HyperlightVmError::Initialize(InitializeError::GuestRequest(
+                    GuestRequestError::LockFailed(..)
+                ))
+            ))
+        );
     }
 
     #[test]

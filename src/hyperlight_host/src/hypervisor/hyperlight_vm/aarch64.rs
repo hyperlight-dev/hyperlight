@@ -8,8 +8,8 @@ use std::sync::Arc;
 #[cfg(gdb)]
 use super::SoftwareBreakpoints;
 use super::{
-    AccessPageTableError, CreateHyperlightVmError, DispatchGuestCallError, HyperlightVm,
-    InitializeError,
+    AccessPageTableError, CreateHyperlightVmError, DispatchExit, DispatchGuestCallError,
+    GuestDispatchContext, HyperlightVm, InitializeError,
 };
 #[cfg(hvf)]
 use crate::hypervisor::HvfInterruptHandle;
@@ -37,7 +37,6 @@ use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
-use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 #[cfg(feature = "mem_profile")]
 use crate::sandbox::trace::MemTraceInfo;
@@ -161,22 +160,19 @@ impl HyperlightVm {
         Ok(ret)
     }
 
-    pub(crate) fn initialise(
+    /// Set the entry registers for guest initialization.
+    pub(crate) fn prepare_initialization(
         &mut self,
+        entry: u64,
         seed: u64,
-        mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<std::sync::Mutex<FunctionRegistry>>,
         guest_max_log_level: Option<tracing_core::LevelFilter>,
     ) -> Result<(), InitializeError> {
-        let NextAction::Initialise(initialise) = self.next_action else {
-            return Ok(());
-        };
         let mut x: [u64; 31] = [0; 31];
         x[0] = seed;
         x[1] = self.page_size as u64;
         x[2] = get_guest_log_filter(guest_max_log_level);
         let regs = CommonRegisters {
-            pc: initialise,
+            pc: entry,
             sp: self.rsp_gva,
             x,
             // start up with interrupts disabled in EL1t
@@ -184,24 +180,29 @@ impl HyperlightVm {
         };
         self.vm.set_regs(&regs)?;
 
-        self.run(mem_mgr, host_funcs)
-            .map_err(InitializeError::Run)?;
+        Ok(())
+    }
 
+    /// Read the stack and dispatch address returned at the initialization halt.
+    pub(crate) fn finish_initialization(&mut self) -> Result<(), InitializeError> {
         let regs = self.vm.regs()?;
+
         if !regs.sp.is_multiple_of(16) {
             return Err(InitializeError::InvalidStackPointer(regs.sp));
         }
+
         self.rsp_gva = regs.sp;
         self.next_action = NextAction::Call(regs.x[0]);
 
         Ok(())
     }
 
+    /// Set the dispatch registers and run until the first wait or halt.
     pub(crate) fn dispatch_call_from_host(
         &mut self,
+        ctx: &mut GuestDispatchContext,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<std::sync::Mutex<FunctionRegistry>>,
-    ) -> Result<(), DispatchGuestCallError> {
+    ) -> Result<DispatchExit, DispatchGuestCallError> {
         let NextAction::Call(dispatch_func_addr) = self.next_action else {
             return Err(DispatchGuestCallError::Uninitialized);
         };
@@ -218,9 +219,11 @@ impl HyperlightVm {
         self.vm
             .set_regs(&regs)
             .map_err(DispatchGuestCallError::SetupRegs)?;
-        self.run(mem_mgr, host_funcs)?;
+
+        let exit = self.run(ctx, mem_mgr)?;
         self.pending_tlb_flush = false;
-        Ok(())
+
+        Ok(exit)
     }
 
     pub(crate) fn get_root_pt(&self) -> Result<u64, AccessPageTableError> {

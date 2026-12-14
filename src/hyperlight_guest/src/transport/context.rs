@@ -14,7 +14,7 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::layout::scratch_transport_end_gva;
-use hyperlight_common::outb::OutBAction;
+use hyperlight_common::outb::VmAction;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 use hyperlight_common::transport::{
     EncodedMessage, ExternalValues, MailboxValue, MsgHeader, MsgKind, PendingMessage,
@@ -37,8 +37,9 @@ pub struct OutbNotifier;
 
 impl Notifier for OutbNotifier {
     fn notify(&self, _stats: QueueStats) {
+        // SAFETY: The guest uses the reserved wait port with no payload.
         unsafe {
-            out32(OutBAction::VirtqNotify as u16, 0);
+            out32(VmAction::Wait as u16, 0);
         }
     }
 }

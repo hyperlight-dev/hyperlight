@@ -10,9 +10,8 @@ use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
 use hyperlight_common::transport::{EncodedMessage, MsgHeader, MsgKind};
-use hyperlight_common::virtq::{RecvChain, ReplyChain, WritableChain};
+use hyperlight_common::virtq::{RecvChain, WritableChain};
 
-use super::G2hConsumer;
 use super::mem::HostMemOps;
 
 /// One received G2H message with a validated header.
@@ -87,47 +86,6 @@ impl RecvMessage {
         self.chain.read_exact(&mut control)?;
         Ok(control)
     }
-}
-
-/// Process one G2H `Log` or `Stream` message and complete its chain.
-pub(crate) fn recv_one_way(
-    consumer: &mut G2hConsumer,
-    mux: &mut Mux,
-    mut message: RecvMessage,
-    reply: ReplyChain<HostMemOps>,
-) -> anyhow::Result<()> {
-    let kind = message.kind();
-
-    if !matches!(kind, MsgKind::Log | MsgKind::Stream) {
-        bail!("Unexpected G2H {kind:?} message");
-    }
-
-    if message.cid() != 0 {
-        bail!("G2H {kind:?} message has a correlation ID");
-    }
-
-    if !matches!(reply, ReplyChain::Ack(_)) {
-        bail!("G2H {kind:?} message has writable buffers");
-    }
-
-    let log = if kind == MsgKind::Log {
-        Some(message.decode_log().context("Invalid G2H log")?)
-    } else {
-        message
-            .recv_records(mux)
-            .context("Invalid G2H stream message")?;
-        None
-    };
-
-    consumer
-        .complete(message.into_chain(), reply)
-        .context("Failed to complete G2H message")?;
-
-    if let Some(log) = log {
-        crate::sandbox::outb::emit_guest_log(&log);
-    }
-
-    Ok(())
 }
 
 /// Append a complete response when it fits the remaining writable space.
@@ -226,43 +184,6 @@ mod tests {
             };
             assert_eq!(error.to_string(), "G2H message has an invalid header");
         });
-    }
-
-    #[test]
-    fn rejects_invalid_one_way_messages() {
-        let cases = [
-            (MsgKind::Request, 0, false, "Unexpected"),
-            (MsgKind::Stream, 1, false, "correlation ID"),
-            (MsgKind::Log, 0, true, "writable buffers"),
-        ];
-
-        for (kind, cid, writable, expected) in cases {
-            let case = TestCase::new();
-            let addr = case.g2h_pool_base;
-            let len = MsgHeader::SIZE as u32;
-
-            case.mem
-                .write(addr, MsgHeader::new(kind, cid, 0, 0).as_bytes())
-                .unwrap();
-
-            let readable = BufferChainBuilder::new().readable(addr, len);
-            let chain = if writable {
-                readable.writable(addr + u64::from(len), len).build()
-            } else {
-                readable.build()
-            };
-
-            let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());
-            producer.submit_available(&chain.unwrap()).unwrap();
-
-            let mut consumer = case.g2h_consumer();
-            let (request, reply) = consumer.poll(MsgHeader::SIZE).unwrap().unwrap();
-            let message = RecvMessage::new(request).unwrap();
-            let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
-
-            let error = recv_one_way(&mut consumer, &mut mux, message, reply).unwrap_err();
-            assert!(error.to_string().contains(expected), "{kind:?}: {error:#}");
-        }
     }
 
     #[test]

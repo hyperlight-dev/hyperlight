@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -34,7 +34,6 @@ use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
-use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 #[cfg(feature = "mem_profile")]
 use crate::sandbox::trace::MemTraceInfo;
@@ -45,7 +44,7 @@ type BoxedVm = Box<dyn DebuggableVm>;
 type BoxedVm = Box<dyn VirtualMachine>;
 
 impl HyperlightVm {
-    /// Create a new HyperlightVm instance (will not run vm until calling `initialise`)
+    /// Create a VM without entering the guest.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     #[allow(clippy::too_many_arguments, deprecated)]
     pub(crate) fn new(
@@ -159,21 +158,15 @@ impl HyperlightVm {
         Ok(ret)
     }
 
-    /// Initialise the vCPU with a random seed and run it until a HLT instruction.
-    #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
-    pub(crate) fn initialise(
+    /// Set the entry registers for guest initialization.
+    pub(crate) fn prepare_initialization(
         &mut self,
+        entry: u64,
         seed: u64,
-        mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
         guest_max_log_level: Option<LevelFilter>,
     ) -> std::result::Result<(), InitializeError> {
-        let NextAction::Initialise(initialise) = self.next_action else {
-            return Ok(());
-        };
-
         let regs = CommonRegisters {
-            rip: initialise,
+            rip: entry,
             // We usually keep the top of the stack 16-byte
             // aligned. However, the ABI requirement is that the stack
             // be aligned _before a call instruction_, which means
@@ -192,14 +185,17 @@ impl HyperlightVm {
         };
         self.vm.set_regs(&regs)?;
 
-        self.run(mem_mgr, host_funcs)
-            .map_err(InitializeError::Run)?;
+        Ok(())
+    }
 
+    /// Read the stack and dispatch address returned at the initialization halt.
+    pub(crate) fn finish_initialization(&mut self) -> std::result::Result<(), InitializeError> {
         let regs = self.vm.regs()?;
-        // todo(portability): this is architecture-specific
+
         if !regs.rsp.is_multiple_of(16) {
             return Err(InitializeError::InvalidStackPointer(regs.rsp));
         }
+
         self.rsp_gva = regs.rsp;
         self.next_action = NextAction::Call(regs.rax);
 
@@ -235,19 +231,12 @@ impl HyperlightVm {
         Ok(())
     }
 
-    /// Dispatch a call from the host to the guest using the given pointer
-    /// to the dispatch function _in the guest's address space_.
-    ///
-    /// Do this by setting the instruction pointer to `dispatch_func_addr`
-    /// and then running the execution loop until a halt instruction.
-    ///
-    /// Returns `Ok` if the call succeeded, and an `Err` if it failed
-    #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
+    /// Set the dispatch registers and run until the first wait or halt.
     pub(crate) fn dispatch_call_from_host(
         &mut self,
+        ctx: &mut GuestDispatchContext,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
-    ) -> std::result::Result<(), DispatchGuestCallError> {
+    ) -> Result<DispatchExit, DispatchGuestCallError> {
         let NextAction::Call(dispatch_func_addr) = self.next_action else {
             return Err(DispatchGuestCallError::Uninitialized);
         };
@@ -275,10 +264,10 @@ impl HyperlightVm {
             .set_regs(&regs)
             .map_err(DispatchGuestCallError::SetupRegs)?;
 
-        self.run(mem_mgr, host_funcs)?;
+        let exit = self.run(ctx, mem_mgr)?;
         self.pending_tlb_flush = false;
 
-        Ok(())
+        Ok(exit)
     }
 
     /// Resets the following vCPU state:
@@ -448,7 +437,7 @@ impl HyperlightVm {
 #[cfg(test)]
 #[allow(clippy::needless_range_loop, deprecated)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use hyperlight_common::vmem::{self, BasicMapping, Mapping, MappingKind};
     use rand::RngExt;
@@ -465,7 +454,6 @@ mod tests {
     use crate::mem::mgr::{GuestPageTableBuffer, SandboxMemoryManager};
     use crate::mem::shared_mem::ExclusiveSharedMemory;
     use crate::sandbox::SandboxConfiguration;
-    use crate::sandbox::host_funcs::FunctionRegistry;
     use crate::sandbox::uninitialized_evolve::set_up_hypervisor_partition;
 
     /// Test context holding an initialized VM with memory manager.
@@ -473,7 +461,6 @@ mod tests {
     struct TestVmContext {
         vm: HyperlightVm,
         hshm: SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: Arc<Mutex<FunctionRegistry>>,
     }
 
     // ==========================================================================
@@ -1071,11 +1058,12 @@ mod tests {
         );
 
         let scratch_mem = ExclusiveSharedMemory::new(config.get_scratch_size()).unwrap();
+        let entry = layout.get_guest_code_gva() as u64;
         let mem_mgr = SandboxMemoryManager::new(
             layout,
             SnapshotMemoryBacking::from_snapshot(Arc::new(snapshot_memory)).unwrap(),
             scratch_mem,
-            NextAction::Initialise(layout.get_guest_code_gva() as u64),
+            NextAction::Initialise(entry),
         );
 
         let (mut hshm, gshm) = mem_mgr.build().unwrap();
@@ -1094,15 +1082,12 @@ mod tests {
 
         let seed = rand::rng().random::<u64>();
 
-        let host_funcs = Arc::new(Mutex::new(FunctionRegistry::default()));
+        vm.prepare_initialization(entry, seed, None).unwrap();
+        let exit = vm.run(&mut GuestDispatchContext::new(), &mut hshm).unwrap();
+        assert_eq!(exit, DispatchExit::Halt);
+        vm.finish_initialization().unwrap();
 
-        vm.initialise(seed, &mut hshm, &host_funcs, None).unwrap();
-
-        TestVmContext {
-            vm,
-            hshm,
-            host_funcs,
-        }
+        TestVmContext { vm, hshm }
     }
 
     /// Simple helper that returns just the VM for tests that don't need memory access.
@@ -1302,6 +1287,54 @@ mod tests {
         use iced_x86::code_asm::*;
 
         use super::*;
+
+        /// Return a dispatch entry at initialization, then wait with the TLB flush flag in BL.
+        fn vm_at_wait(ctx: &mut GuestDispatchContext) -> TestVmContext {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut dispatch = a.create_label();
+            a.push(rax).unwrap(); // Align the stack.
+            a.lea(rax, ptr(dispatch)).unwrap();
+            a.out(VmAction::Halt as u32, eax).unwrap();
+
+            a.set_label(&mut dispatch).unwrap();
+            a.sete(bl).unwrap();
+            a.out(VmAction::Wait as u32, eax).unwrap();
+            a.inc(ebx).unwrap();
+            a.out(VmAction::Halt as u32, eax).unwrap();
+
+            let mut test = create_test_vm_context(&a.assemble(0).unwrap());
+            test.vm.pending_tlb_flush = true;
+
+            let exit = test
+                .vm
+                .dispatch_call_from_host(ctx, &mut test.hshm)
+                .unwrap();
+            assert_eq!(exit, DispatchExit::Wait);
+            assert!(!test.vm.pending_tlb_flush);
+            test
+        }
+
+        #[test]
+        fn resume_preserves_registers_and_continues_after_wait() {
+            let mut ctx = GuestDispatchContext::new();
+            let TestVmContext { mut vm, mut hshm } = vm_at_wait(&mut ctx);
+
+            let exit = vm.resume(&mut ctx, &mut hshm).unwrap();
+            assert_eq!(exit, DispatchExit::Halt);
+            assert_eq!(vm.vm.regs().unwrap().rbx, 2);
+        }
+
+        #[test]
+        fn kill_during_wait_cancels_an_entered_dispatch() {
+            let mut ctx = GuestDispatchContext::new();
+            let TestVmContext { mut vm, mut hshm } = vm_at_wait(&mut ctx);
+
+            assert!(!vm.interrupt_handle().kill());
+            assert!(matches!(
+                vm.resume(&mut ctx, &mut hshm),
+                Err(RunVmError::ExecutionCancelledByHost)
+            ));
+        }
 
         #[cfg_attr(feature = "hw-interrupts", ignore)]
         #[test]
@@ -1625,7 +1658,7 @@ mod tests {
                 .unwrap();
 
             // Re-run from entrypoint (flag=1 means guest skips dirty phase, just does FXSAVE)
-            // Use stack_top - 8 to match initialise()'s behavior (simulates call pushing return addr)
+            // Simulate the return address pushed by a call.
             let NextAction::Call(rip) = ctx.ctx.vm.next_action else {
                 panic!("entrypoint should be call");
             };
@@ -1697,10 +1730,12 @@ mod tests {
 
         impl FxsaveTestContext {
             fn run(&mut self) {
-                self.ctx
+                let exit = self
+                    .ctx
                     .vm
-                    .run(&mut self.ctx.hshm, &self.ctx.host_funcs)
+                    .run(&mut GuestDispatchContext::new(), &mut self.ctx.hshm)
                     .unwrap();
+                assert_eq!(exit, DispatchExit::Halt);
             }
 
             fn read_fxsave(&self) -> [u8; 512] {
@@ -1792,7 +1827,6 @@ mod tests {
             let code = a.assemble(0).unwrap();
             assert!(code.len() <= CODE_SIZE_BOUND);
 
-            // Reuse common test setup - initialise() will run the code
             let ctx = create_test_vm_context(&code);
             assert_eq!(ctx.hshm.first_free_scratch_gpa(), fxsave_gpa);
 

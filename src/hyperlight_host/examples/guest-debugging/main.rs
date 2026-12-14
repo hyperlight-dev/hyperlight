@@ -558,11 +558,9 @@ mod tests {
         // Order matters. The gdb stub event loop must enter (i.e.
         // `VcpuStopped` must be sent on the channel) before the gdb
         // client connects, otherwise the wire protocol desyncs. The
-        // evolve case gets this for free because `evolve()` runs
-        // `vm.initialise()` which trips the entry breakpoint
-        // immediately. For a `Call` snapshot `vm.initialise` is a
-        // no-op, so we trigger the breakpoint by running `sbox.call`
-        // here before the client is launched below.
+        // entry breakpoint fires during `evolve()`. A `Call` snapshot
+        // skips guest initialization, so we trigger the breakpoint with
+        // `sbox.call` before launching the client.
         let snap_thread = snap.clone();
         let sandbox_thread = thread::spawn(move || -> Result<()> {
             let mut sbox = SandboxBuilder::from_snapshot(snap_thread)

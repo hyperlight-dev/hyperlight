@@ -2,11 +2,10 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
 use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
-use hyperlight_common::transport::{Buf, EncodedMessage, MailboxValue, MsgKind, PendingMessage};
+use hyperlight_common::transport::{Buf, EncodedMessage, MailboxValue, PendingMessage};
 use hyperlight_common::virtq::ReplyChain;
 use hyperlight_common::vmem::{self, PAGE_TABLE_SIZE};
 #[cfg(crashdump)]
@@ -901,100 +900,6 @@ impl SandboxMemoryManager<HostSharedMemory> {
         Ok(true)
     }
 
-    /// Read a guest function result and the messages that follow it from the G2H virtqueue.
-    #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
-    pub(crate) fn read_h2g_result_from_g2h(&mut self, cid: u32) -> Result<FunctionCallResult> {
-        let max_recv_len = self.layout.get_g2h_queue_dims().pool_len();
-        let consumer = attached(&mut self.g2h_consumer)?;
-        let mut result = None;
-
-        loop {
-            let maybe_next = consumer.poll(max_recv_len).map_err(|err| {
-                HyperlightError::TransportError(format!("G2H poll failed: {err}"))
-            })?;
-
-            let Some((recv, reply)) = maybe_next else {
-                break;
-            };
-
-            let mut message = virtq::RecvMessage::new(recv).map_err(|err| {
-                HyperlightError::TransportError(format!("Failed to read G2H message header: {err}"))
-            })?;
-
-            if message.kind() != MsgKind::Response {
-                virtq::recv_one_way(consumer, &mut self.mux, message, reply)
-                    .map_err(|err| HyperlightError::TransportError(format!("{err:#}")))?;
-
-                continue;
-            }
-
-            if result.is_some() {
-                return Err(HyperlightError::TransportError(
-                    "G2H has more than one guest function result".into(),
-                ));
-            }
-
-            if !matches!(&reply, ReplyChain::Ack(_)) {
-                return Err(HyperlightError::TransportError(
-                    "G2H result entry has writable buffers".into(),
-                ));
-            }
-
-            if message.cid() != cid {
-                return Err(HyperlightError::TransportError(
-                    "G2H guest function result correlation ID mismatch".into(),
-                ));
-            }
-
-            let decoded = message.decode_result(&mut self.mux);
-
-            consumer
-                .complete(message.into_chain(), reply)
-                .map_err(|err| {
-                    HyperlightError::TransportError(format!(
-                        "Failed to complete G2H guest function result: {err}"
-                    ))
-                })?;
-
-            result = Some(decoded.map_err(|err| {
-                HyperlightError::TransportError(format!(
-                    "Failed to decode G2H guest function result: {err}"
-                ))
-            })?);
-        }
-
-        result.ok_or_else(|| {
-            HyperlightError::TransportError("G2H has no guest function result after halt".into())
-        })
-    }
-
-    /// Apply the one-way messages a progress turn left in the G2H virtqueue.
-    ///
-    /// A guest function result is a transport error.
-    #[cfg(feature = "streams")]
-    #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
-    pub(crate) fn read_progress_from_g2h(&mut self) -> Result<()> {
-        let max_recv_len = self.layout.get_g2h_queue_dims().pool_len();
-        let consumer = attached(&mut self.g2h_consumer)?;
-
-        loop {
-            let maybe_next = consumer.poll(max_recv_len).map_err(|err| {
-                HyperlightError::TransportError(format!("G2H poll failed: {err}"))
-            })?;
-
-            let Some((recv, reply)) = maybe_next else {
-                return Ok(());
-            };
-
-            let message = virtq::RecvMessage::new(recv).map_err(|err| {
-                HyperlightError::TransportError(format!("Failed to read G2H message header: {err}"))
-            })?;
-
-            virtq::recv_one_way(consumer, &mut self.mux, message, reply)
-                .map_err(|err| HyperlightError::TransportError(format!("{err:#}")))?;
-        }
-    }
-
     /// Require successful guest initialization at the startup halt.
     pub(crate) fn require_initialization_complete(&self) -> Result<()> {
         let status = self
@@ -1394,7 +1299,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
 #[cfg(test)]
 #[allow(deprecated)]
-mod tests {
+pub(crate) mod tests {
     use std::assert_matches;
     use std::sync::Arc;
     #[cfg(feature = "streams")]
@@ -1409,8 +1314,8 @@ mod tests {
     use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, StreamWriter};
-    use hyperlight_common::transport::MsgHeader;
-    use hyperlight_common::virtq::{BufferChainBuilder, DescFlags, MemOps, RingProducer};
+    use hyperlight_common::transport::{MsgHeader, MsgKind};
+    use hyperlight_common::virtq::{DescFlags, RingProducer};
     use hyperlight_common::vmem::{self, BasicMapping, Mapping, MappingKind, PAGE_SIZE};
     #[cfg(target_arch = "x86_64")]
     use hyperlight_testing::sandbox_sizes::{
@@ -1433,7 +1338,8 @@ mod tests {
     use crate::sandbox::snapshot::memory::tests::flat_memory;
     use crate::sandbox::snapshot::{SnapshotBlob, SnapshotMemory};
 
-    fn manager(case: &TestCase) -> SandboxMemoryManager<HostSharedMemory> {
+    /// A test manager with the prefilled H2G ring attached.
+    pub(crate) fn manager(case: &TestCase) -> SandboxMemoryManager<HostSharedMemory> {
         let host_page_size = page_size::get();
         let layout = memory_layout();
         let snapshot = Arc::new(flat_memory(
@@ -1561,75 +1467,6 @@ mod tests {
 
         assert_eq!(written, Poll::Ready(Err(stream::StreamError::ReaderClosed)));
         assert_eq!(mgr.write_guest_function_call(h2g_call(0)).unwrap(), 1);
-    }
-
-    #[test]
-    fn missing_g2h_result_is_fatal() {
-        let case = TestCase::new();
-        let mut mgr = manager(&case);
-        mgr.g2h_consumer = Some(case.g2h_consumer());
-
-        let Err(error) = mgr.read_h2g_result_from_g2h(1) else {
-            panic!("expected missing G2H result");
-        };
-
-        assert!(
-            error
-                .to_string()
-                .contains("G2H has no guest function result")
-        );
-        assert!(error.is_poison_error());
-        assert!(matches!(error, HyperlightError::TransportError(_)));
-    }
-
-    /// The drain continues past the result, so a malformed Stream message after it is fatal.
-    #[test]
-    fn malformed_g2h_stream_message_is_fatal() {
-        let case = TestCase::new();
-        let mut mgr = manager(&case);
-        mgr.g2h_consumer = Some(case.g2h_consumer());
-
-        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let mut buffer = Vec::new();
-        let result = FunctionCallResult::new(Ok(7i32.into_value()));
-        let pending = PendingMessage::new_result(result, 1, &mut guest).unwrap();
-        let response: Vec<u8> = pending
-            .encode(&mut buffer)
-            .unwrap()
-            .chunks()
-            .flatten()
-            .copied()
-            .collect();
-
-        // An unknown record tag.
-        let mut records = MsgHeader::new(MsgKind::Stream, 0, 1, 1).as_bytes().to_vec();
-        records.push(5);
-
-        let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());
-        let mut addr = case.g2h_pool_base;
-
-        for message in [&response, &records] {
-            case.mem.write(addr, message).unwrap();
-
-            let chain = BufferChainBuilder::new()
-                .readable(addr, message.len() as u32)
-                .build()
-                .unwrap();
-
-            producer.submit_available(&chain).unwrap();
-            addr += message.len() as u64;
-        }
-
-        let Err(error) = mgr.read_h2g_result_from_g2h(1) else {
-            panic!("expected a malformed G2H stream message");
-        };
-
-        assert!(
-            error.to_string().contains("Invalid G2H stream message"),
-            "{error:#}"
-        );
-        assert!(error.is_poison_error());
-        assert!(matches!(error, HyperlightError::TransportError(_)));
     }
 
     /// A request carrying external bytes can use every posted buffer.

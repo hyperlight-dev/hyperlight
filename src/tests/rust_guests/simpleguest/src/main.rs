@@ -800,6 +800,15 @@ fn count_stream(mut input: StreamReader<u8>) -> FutureReader<String> {
     })
 }
 
+/// Wait for the host to start a progress turn before calling back.
+#[guest_function("CallHostOnProgress")]
+fn call_host_on_progress(start: FutureReader<()>) {
+    hyperlight_guest::task::spawn(async move {
+        start.await.unwrap();
+        host_noop().unwrap();
+    });
+}
+
 /// Return a future of the number of bytes that `input` carries, copied out with `read` into a
 /// 4 KiB buffer.
 #[guest_function("CountStreamRead")]
@@ -1010,6 +1019,20 @@ fn round_trip_host_noop() -> Result<()> {
 fn log_then_host_noop() -> Result<()> {
     log::info!("log before host call");
     host_noop()
+}
+
+/// Each log records the result of the preceding host call.
+#[guest_function("LogAndCallHost")]
+fn log_and_call_host(count: u32) -> Result<i32> {
+    let mut value = 0;
+
+    for _ in 0..count {
+        let _step = tracing::info_span!("guest_step").entered();
+        log::info!("guest step {value}");
+        value = host_echo_i32(value)?;
+    }
+
+    Ok(value)
 }
 
 static mut HEAP_PATTERN: Option<Vec<u8>> = None;

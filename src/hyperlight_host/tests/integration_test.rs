@@ -760,6 +760,107 @@ fn log_test_messages(levelfilter: Option<tracing_core::LevelFilter>) {
 }
 
 #[test]
+fn repeated_waits_keep_logs_and_host_calls_in_order() {
+    use hyperlight_testing::tracing_subscriber::TracingSubscriber;
+
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .guest_log_level(LevelFilter::INFO)
+            .guest_to_host_queue_size(4)
+            .host_function("HostEchoI32", |value: i32| {
+                tracing::info!(target: "test_host", "host step {value}");
+                value + 1
+            })
+    });
+
+    let subscriber = TracingSubscriber::new(tracing::Level::INFO);
+    let value = tracing::subscriber::with_default(subscriber.clone(), || {
+        // Another test can register the guest INFO callsite without a subscriber.
+        sandbox.call::<()>("LogMessageN", 1_i32).unwrap();
+        tracing_core::callsite::rebuild_interest_cache();
+        subscriber.clear();
+
+        sandbox.call::<i32>("LogAndCallHost", 20u32).unwrap()
+    });
+    assert_eq!(value, 20);
+
+    let events = subscriber.get_events();
+    let mut steps = events
+        .iter()
+        .filter_map(|record| record["event"]["message"].as_str())
+        .filter(|message| message.starts_with("guest step ") || message.starts_with("host step "));
+
+    for i in 0..20 {
+        assert_eq!(steps.next().unwrap(), format!("guest step {i}"));
+        assert_eq!(steps.next().unwrap(), format!("host step {i}"));
+    }
+
+    assert!(steps.next().is_none());
+}
+
+#[cfg(feature = "trace_guest")]
+#[test]
+#[ignore = "requires simpleguest-trace and an isolated global tracer"]
+fn guest_spans_keep_their_parent_across_waits() {
+    use std::sync::mpsc;
+
+    use opentelemetry::global;
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// Collect spans from both the guest tracer and the host subscriber.
+    #[derive(Debug)]
+    struct Capture(mpsc::Sender<Vec<SpanData>>);
+
+    impl SpanExporter for Capture {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            self.0.send(batch).unwrap();
+            Ok(())
+        }
+    }
+
+    let path = hyperlight_testing::rust_guest_as_pathbuf("simpleguest-trace");
+    let mut sandbox = SandboxBuilder::from_file(path)
+        .guest_log_level(LevelFilter::TRACE)
+        .host_function("HostEchoI32", |value: i32| value + 1)
+        .build()
+        .unwrap();
+
+    let (send, recv) = mpsc::channel();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(Capture(send))
+        .build();
+
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("host")));
+
+    let previous = global::tracer_provider();
+    global::set_tracer_provider(provider);
+    let result = tracing::subscriber::with_default(subscriber, || {
+        sandbox.call::<i32>("LogAndCallHost", 2u32)
+    });
+    global::set_tracer_provider(previous);
+    assert_eq!(result.unwrap(), 2);
+
+    let spans: Vec<_> = recv.try_iter().flatten().collect();
+    let span = |name: &str| spans.iter().find(|s| s.name == name).unwrap();
+    let root = span("call-to-guest");
+    let dispatch = span("internal_dispatch_function");
+    let call = span("call_guest_function");
+    assert_eq!(dispatch.parent_span_id, root.span_context.span_id());
+    assert_eq!(call.parent_span_id, dispatch.span_context.span_id());
+
+    let parents: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "guest_step")
+        .map(|s| s.parent_span_id)
+        .collect();
+    assert_eq!(parents, [call.span_context.span_id(); 2]);
+}
+
+#[test]
 #[ignore]
 #[allow(deprecated)]
 fn virtq_repeated_log_delivery_small_ring() {
