@@ -12,8 +12,8 @@ use crate::emit::{
 use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_lowered_result, emit_hl_marshal_param,
-    emit_hl_marshal_readers, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
-    emit_hl_unmarshal_result, emit_resource_drop_hl_name, has_borrow, has_stream, lowered_result,
+    emit_hl_marshal_readers, emit_hl_unmarshal_lowered_result, emit_hl_unmarshal_param,
+    emit_hl_unmarshal_readers, emit_resource_drop_hl_name, has_borrow, has_stream, lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -53,7 +53,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .iter()
                         .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
                         .collect::<Vec<_>>();
-                    let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &result);
+                    let unmarshal = emit_hl_unmarshal_lowered_result(s, ret.clone(), ft);
 
                     let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                         marshal.push(quote! { __hl_readers });
