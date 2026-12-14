@@ -1541,7 +1541,7 @@ pub(crate) mod tests {
         let mut mgr = manager(&case);
         let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
         let data = vec![0x5a; H2G_BUFFER_SIZE * 3];
-        let (call, _writer) = h2g_stream_call(Values::new(), &data);
+        let (call, _writer) = h2g_stream_call(Vec::new(), &data);
 
         mgr.write_guest_function_call(call).unwrap();
         assert_eq!(mgr.h2g_consumer.as_ref().unwrap().avail_cursor().head(), 4);
@@ -1571,7 +1571,7 @@ pub(crate) mod tests {
         desc.len = 0;
         case.set_h2g_desc(1, desc);
 
-        let (call, _writer) = h2g_stream_call(Values::new(), b"hello");
+        let (call, _writer) = h2g_stream_call(Vec::new(), b"hello");
         let error = mgr.write_guest_function_call(call).unwrap_err();
 
         assert!(error.to_string().contains("not writable"), "{error:#}");

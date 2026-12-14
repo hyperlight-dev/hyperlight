@@ -53,10 +53,18 @@ impl<'a> WireValue<'a> {
             ParameterValueRef::Double(v) => Self::Double(*v),
             ParameterValueRef::String(v) => Self::String(v),
             ParameterValueRef::Bool(v) => Self::Bool(*v),
-            ParameterValueRef::Bytes(v) => Self::ExternalBytes { length: v.len() as u64 },
-            ParameterValueRef::ByteChunks(v) => Self::ExternalBytes { length: byte_chunks_len(v) as u64 },
-            ParameterValueRef::ByteSlices(v) => Self::ExternalBytes { length: byte_chunks_len(v) as u64 },
-            ParameterValueRef::StreamReader(_) => Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?),
+            ParameterValueRef::Bytes(v) => Self::ExternalBytes {
+                length: v.len() as u64,
+            },
+            ParameterValueRef::ByteChunks(v) => Self::ExternalBytes {
+                length: byte_chunks_len(v) as u64,
+            },
+            ParameterValueRef::ByteSlices(v) => Self::ExternalBytes {
+                length: byte_chunks_len(v) as u64,
+            },
+            ParameterValueRef::StreamReader(_) => {
+                Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
+            }
         })
     }
 

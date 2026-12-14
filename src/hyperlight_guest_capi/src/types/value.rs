@@ -5,7 +5,7 @@ use core::ffi::c_char;
 
 use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
 
-use super::{FfiByteChunks, FfiVec};
+use super::FfiByteChunks;
 
 /// The type of a C value. `Void` marks a function that returns no value.
 #[repr(C)]
@@ -20,7 +20,6 @@ pub enum FfiValueType {
     String,
     Bool,
     Void,
-    VecBytes,
     ByteChunks,
     StreamReader,
 }
@@ -38,7 +37,6 @@ impl FfiValueType {
             Self::String => ValueType::String,
             Self::Bool => ValueType::Bool,
             Self::Void => return None,
-            Self::VecBytes => ValueType::VecBytes,
             Self::ByteChunks => ValueType::ByteChunks,
             Self::StreamReader => ValueType::StreamReader,
         };
@@ -58,7 +56,6 @@ impl From<ValueType> for FfiValueType {
             ValueType::Double => Self::Double,
             ValueType::String => Self::String,
             ValueType::Bool => Self::Bool,
-            ValueType::VecBytes => Self::VecBytes,
             ValueType::ByteChunks => Self::ByteChunks,
             ValueType::StreamReader => Self::StreamReader,
         }
@@ -78,6 +75,5 @@ pub union FfiValue {
     pub Double: f64,
     pub Bool: bool,
     pub String: *mut c_char,
-    pub VecBytes: FfiVec,
     pub ByteChunks: FfiByteChunks,
 }

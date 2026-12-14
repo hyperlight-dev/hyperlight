@@ -15,8 +15,12 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "streams")]
 use std::thread::{self, Thread};
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
-use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, ValueType, Values};
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
+};
+#[cfg(feature = "fuzzing")]
+use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
+use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
 use hyperlight_common::transport::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -1325,16 +1329,17 @@ impl Sandbox {
         self.snapshot = None;
 
         maybe_time_and_emit_guest_call(func_name, || {
-            let call =
-                OutgoingCall::from_values(func_name, &mut args, FunctionCallType::Guest, return_types);
+            let call = OutgoingCall::from_values(
+                func_name,
+                &mut args,
+                FunctionCallType::Guest,
+                return_types,
+            );
             self.call_guest_function_by_name_no_reset(call)
         })
     }
 
-    fn call_guest_function_by_name_no_reset(
-        &mut self,
-        call: OutgoingCall<'_>,
-    ) -> Result<Values> {
+    fn call_guest_function_by_name_no_reset(&mut self, call: OutgoingCall<'_>) -> Result<Values> {
         self.check_ready()?;
 
         // ===== KILL() TIMING POINT 1 =====
@@ -1698,7 +1703,6 @@ mod tests {
     use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
     #[cfg(feature = "streams")]
     use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
-    use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
     use hyperlight_common::func::{Bytes, ValueTuple};
     #[cfg(feature = "streams")]
@@ -2645,10 +2649,7 @@ mod tests {
             .unwrap();
 
         let result = sandbox
-            .call::<i64>(
-                "CallGivenParamlessHostFuncThatReturnsI64",
-                "HostI32".to_string(),
-            )
+            .call::<i64>("CallGivenParamlessHostFuncThatReturnsI64", "HostI32")
             .unwrap_err();
 
         assert_matches!(
@@ -3309,12 +3310,8 @@ mod tests {
 
         let error = sandbox
             .with_guest_execution(|sandbox| {
-                let call = OutgoingCall::new(
-                    "GetStatic",
-                    Vec::new(),
-                    FunctionCallType::Guest,
-                    i32::TYPES,
-                );
+                let call =
+                    OutgoingCall::new("GetStatic", Vec::new(), FunctionCallType::Guest, i32::TYPES);
                 let cid = sandbox.mem_mgr.write_guest_function_call(call)?;
                 assert!(!sandbox.interrupt_handle().kill());
                 sandbox.dispatch_turn(Some(&mut PendingCall::new(cid)))
@@ -6530,10 +6527,7 @@ mod tests {
                     .expect_err("restore must reject an unrestorable snapshot MSR");
                 assert_snapshot_msr_index_invalid(&err);
                 assert!(target.status().is_ready());
-                assert_eq!(
-                    target.call::<String>("Echo", "hi").unwrap(),
-                    "hi"
-                );
+                assert_eq!(target.call::<String>("Echo", "hi").unwrap(), "hi");
             }
         }
 

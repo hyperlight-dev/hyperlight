@@ -731,7 +731,7 @@ fn retained_guest_byte_chunks_leave_h2g_buffers_for_streams() {
         // Each 1 KiB chunk holds one of the 8 slots of the default H2G pool.
         for len in 1..=8 {
             let chunk = Bytes::from(vec![0x5a; 1024]);
-            let retained: i32 = sandbox.call("AppendGuestByteChunks", vec![chunk]).unwrap();
+            let retained: i32 = sandbox.call("AppendGuestByteChunks", &vec![chunk]).unwrap();
             assert_eq!(retained, len * 1024);
         }
 
@@ -760,9 +760,7 @@ fn retained_guest_byte_chunks_leave_h2g_buffers_for_streams() {
         assert_eq!(received, data);
 
         // The request takes all 8 buffers the last progress turn posted.
-        let len: i32 = sandbox
-            .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 28 * 1024])])
-            .unwrap();
+        let len: i32 = sandbox.call("ByteChunksLen", &[0x3c; 28 * 1024]).unwrap();
         assert_eq!(len, 28 * 1024);
 
         let released: i32 = sandbox.call("ReleaseGuestByteChunks", ()).unwrap();
@@ -950,8 +948,7 @@ fn guest_function_reads_a_host_future_in_the_same_call() {
 #[test]
 fn guest_function_returns_a_written_future() {
     with_rust_sandbox(|mut sandbox| {
-        let reader: FutureReader<String> =
-            sandbox.call("WriteFuture", "hello".to_string()).unwrap();
+        let reader: FutureReader<String> = sandbox.call("WriteFuture", "hello").unwrap();
         let mut read = reader.into_future();
 
         assert_eq!(poll_once(&mut read), Poll::Ready(Ok("hello".to_string())));
@@ -974,9 +971,7 @@ fn host_function_receives_a_guest_future() {
     };
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        sandbox
-            .call::<()>("SendFuture", "hello".to_string())
-            .unwrap();
+        sandbox.call::<()>("SendFuture", "hello").unwrap();
 
         let reader = receiver.try_recv().unwrap();
 
@@ -1000,9 +995,7 @@ fn register_host_future(builder: SandboxBuilder) -> SandboxBuilder {
 #[test]
 fn host_function_returns_a_future() {
     with_rust_sandbox_from(register_host_future, |mut sandbox| {
-        sandbox
-            .call::<()>("KeepHostFuture", "hello".to_string())
-            .unwrap();
+        sandbox.call::<()>("KeepHostFuture", "hello").unwrap();
 
         let value: String = sandbox.call("ReadKeptFuture", ()).unwrap();
         assert_eq!(value, "hello");
@@ -1013,9 +1006,7 @@ fn host_function_returns_a_future() {
 #[test]
 fn host_function_returns_a_future_through_a_result() {
     with_rust_sandbox_from(register_host_future, |mut sandbox| {
-        sandbox
-            .call::<()>("TryKeepHostFuture", "hello".to_string())
-            .unwrap();
+        sandbox.call::<()>("TryKeepHostFuture", "hello").unwrap();
 
         let value: String = sandbox.call("ReadKeptFuture", ()).unwrap();
         assert_eq!(value, "hello");
@@ -1059,7 +1050,7 @@ fn produced_future_resolves_after_a_stream_kept_by_the_host() {
     };
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        let done: FutureReader<()> = sandbox.call("SendStream", data.clone()).unwrap();
+        let done: FutureReader<()> = sandbox.call("SendStream", &data).unwrap();
         let mut reader = receiver.try_recv().unwrap();
 
         let received = sandbox
@@ -1082,7 +1073,7 @@ fn produced_future_resolves_after_a_stream_kept_by_the_host() {
 /// A stream of `"one"`, 1 KiB of bytes, and a future of `"two"`.
 ///
 /// The bytes exceed the reply capacity that a guest reserves for a scalar.
-fn stream_bytes_and_future() -> (StreamReader<u8>, Vec<u8>, FutureReader<String>) {
+fn stream_bytes_and_future() -> (StreamReader<u8>, Vec<Bytes>, FutureReader<String>) {
     let (one, mut one_writer) = stream::new();
     let (two, two_writer) = future::new::<String>();
 
@@ -1090,7 +1081,7 @@ fn stream_bytes_and_future() -> (StreamReader<u8>, Vec<u8>, FutureReader<String>
     one_writer.close();
     two_writer.write("two".to_string()).unwrap();
 
-    (one, vec![7; 1024], two)
+    (one, vec![Bytes::from(vec![7; 1024])], two)
 }
 
 /// The host reads the stream to its end, then awaits the future of its producer's outcome.
@@ -1129,13 +1120,13 @@ fn host_function_tuple_returns_to_its_origin() {
         |builder: SandboxBuilder| builder.host_function("HostTuple", stream_bytes_and_future);
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        let (mut one, bytes, two): (StreamReader<u8>, Vec<u8>, FutureReader<String>) =
+        let (mut one, bytes, two): (StreamReader<u8>, Vec<Bytes>, FutureReader<String>) =
             sandbox.call("ForwardHostTuple", ()).unwrap();
         let mut received = Vec::new();
 
         assert!(read_received(&mut one, &mut received));
         assert_eq!(received, b"one");
-        assert_eq!(bytes, vec![7; 1024]);
+        assert_eq!(bytes.concat(), vec![7; 1024]);
         assert_eq!(
             poll_once(two.into_future()),
             Poll::Ready(Ok("two".to_string()))

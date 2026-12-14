@@ -3312,6 +3312,7 @@ fn legacy_config_versions_rejected() {
         "application/vnd.hyperlight.snapshot.config.v5+json",
         "application/vnd.hyperlight.snapshot.config.v6+json",
         "application/vnd.hyperlight.snapshot.config.v7+json",
+        "application/vnd.hyperlight.snapshot.config.v8+json",
     ] {
         let (_dir, path) = save_for_mutation();
         rewrite_manifest(&path, |m| {

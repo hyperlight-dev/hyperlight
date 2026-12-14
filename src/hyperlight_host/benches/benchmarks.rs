@@ -10,7 +10,7 @@ use hyperlight_common::flatbuffer_wrappers::ExternalValueSource;
 use hyperlight_common::flatbuffer_wrappers::function_call::{
     FunctionCall, FunctionCallType, OutgoingCall,
 };
-use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, Value, ValueType, smallvec};
+use hyperlight_common::flatbuffer_wrappers::function_types::{Bytes, ValueType};
 use hyperlight_common::func::ParameterValueRef;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 use hyperlight_common::transport::PendingMessage;
@@ -998,12 +998,15 @@ fn g2h_streams_benchmark(c: &mut Criterion) {
 
         warm_up(|| {
             sandbox
-                .call::<Vec<u8>>("ReturnVecBytes", (count, len))
+                .call::<Vec<Bytes>>("ReturnVecBytes", (count, len))
                 .unwrap()
         });
 
         b.iter(|| {
-            let bytes: Vec<u8> = sandbox.call("ReturnVecBytes", (count, len)).unwrap();
+            let bytes = sandbox
+                .call::<Vec<Bytes>>("ReturnVecBytes", (count, len))
+                .unwrap()
+                .concat();
             assert_eq!(bytes.len(), total);
             bytes
         });
@@ -1151,12 +1154,9 @@ fn h2g_streams_benchmark(c: &mut Criterion) {
         let data = vec![0x5a; count as usize * len as usize];
         let total = data.len() as i32;
 
-        warm_up(|| sandbox.call::<i32>("VecBytesLen", data.clone()).unwrap());
+        warm_up(|| sandbox.call::<i32>("VecBytesLen", &data).unwrap());
 
-        b.iter_with_setup(
-            || data.clone(),
-            |data| assert_eq!(sandbox.call::<i32>("VecBytesLen", data).unwrap(), total),
-        );
+        b.iter(|| assert_eq!(sandbox.call::<i32>("VecBytesLen", &data).unwrap(), total));
     }
 
     /// Calls `ByteChunksLen` in each iteration.
@@ -1165,16 +1165,14 @@ fn h2g_streams_benchmark(c: &mut Criterion) {
         let chunks = vec![Bytes::from(vec![0x5a; len as usize]); count as usize];
         let total = count as i32 * len as i32;
 
-        warm_up(|| {
-            sandbox
-                .call::<i32>("ByteChunksLen", chunks.clone())
-                .unwrap()
-        });
+        warm_up(|| sandbox.call::<i32>("ByteChunksLen", &chunks).unwrap());
 
-        b.iter_with_setup(
-            || chunks.clone(),
-            |chunks| assert_eq!(sandbox.call::<i32>("ByteChunksLen", chunks).unwrap(), total),
-        );
+        b.iter(|| {
+            assert_eq!(
+                sandbox.call::<i32>("ByteChunksLen", &chunks).unwrap(),
+                total
+            )
+        });
     }
 
     /// Calls `function` with a stream, then writes `count` clones of `chunk` to it and closes it.
