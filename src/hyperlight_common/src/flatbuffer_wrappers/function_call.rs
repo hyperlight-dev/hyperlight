@@ -28,7 +28,8 @@ pub struct FunctionCall {
     pub function_name: String,
     /// The parameters for the function call.
     pub parameters: Values,
-    /// The type of each returned value in order, as [`ValueTuple::TYPES`] lists them.
+    /// The type of each returned value in order, as
+    /// [`ValueTuple::TYPES`](crate::func::ValueTuple::TYPES) lists them.
     pub return_types: ValueTypes,
     /// The type of function call, either to a guest or host function.
     function_call_type: FunctionCallType,
