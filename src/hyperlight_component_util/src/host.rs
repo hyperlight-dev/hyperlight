@@ -367,7 +367,8 @@ fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
 
     Some(quote! {
         let captured_rts = rts.clone();
-        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<u8>| {
+        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<::hyperlight_common::func::Bytes>| {
+            let handle = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&handle);
             let mut rts = captured_rts.lock()
                 .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
 
@@ -382,7 +383,7 @@ fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
             ::std::mem::drop(rts);
 
             value
-                .map(|_| ::std::vec::Vec::<u8>::new())
+                .map(|_| ::std::vec::Vec::<::hyperlight_common::func::Bytes>::new())
                 .ok_or_else(|| ::hyperlight_host::new_error!("invalid resource handle"))
         })?;
     })

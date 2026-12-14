@@ -867,8 +867,8 @@ fn h2g_capacity_failure_does_not_poison_sandbox() {
         assert!(!sandbox.status().is_poisoned());
 
         let expected = vec![0x5a; 9 * 1024];
-        let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
-        assert_eq!(actual, expected);
+        let actual: Vec<Bytes> = sandbox.call("EchoGuestByteChunks", &expected).unwrap();
+        assert_eq!(actual.concat(), expected);
     });
 }
 
@@ -877,13 +877,11 @@ fn append_and_fill_h2g(sandbox: &mut Sandbox, chunks: &mut Vec<Bytes>, fill: u8)
     let chunk = Bytes::from(vec![fill; 1024]);
     chunks.push(chunk.clone());
 
-    let retained: i32 = sandbox.call("AppendGuestByteChunks", vec![chunk]).unwrap();
+    let retained: i32 = sandbox.call("AppendGuestByteChunks", &vec![chunk]).unwrap();
     assert_eq!(retained as usize, chunks.len() * 1024);
 
     // The request takes all 8 buffers the default H2G pool posts.
-    let len: i32 = sandbox
-        .call("ByteChunksLen", vec![Bytes::from(vec![0x3c; 28 * 1024])])
-        .unwrap();
+    let len: i32 = sandbox.call("ByteChunksLen", &[0x3c; 28 * 1024]).unwrap();
     assert_eq!(len, 28 * 1024);
 
     let actual: Vec<Bytes> = sandbox.call("ReadRetainedGuestByteChunks", ()).unwrap();
@@ -929,7 +927,7 @@ fn retained_guest_byte_chunks_abort_when_scratch_runs_out() {
         let error = loop {
             assert!(retained < 100, "scratch never ran out");
 
-            match sandbox.call::<i32>("AppendGuestByteChunks", vec![chunk.clone()]) {
+            match sandbox.call::<i32>("AppendGuestByteChunks", &vec![chunk.clone()]) {
                 Ok(len) => {
                     retained += 1;
                     assert_eq!(len, retained * 1024);

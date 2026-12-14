@@ -39,6 +39,7 @@ pub trait Argument<'a>: sealed::Argument<'a> {
 /// | String | `&str`, `&String` | `String` | `String` |
 /// | Bytes | `&[u8]`, `&[u8; N]`, `&Vec<u8>`, `&[Bytes]`, `&Vec<Bytes>` | `Vec<Bytes>` | `Vec<Bytes>` |
 /// | Stream | `StreamReader<u8>` | `StreamReader<u8>` | `StreamReader<u8>` |
+/// | Future | `FutureReader<T>` | `FutureReader<T>` | `FutureReader<T>` |
 /// | None | `()` | `()` | `()` |
 ///
 /// Every byte argument arrives as one logical `Vec<Bytes>`. Read the chunks in

@@ -17,7 +17,9 @@ use hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition;
 use hyperlight_guest_bin::guest_function::register::GuestFunctionRegister;
 
 use crate::error::take_guest_error;
-use crate::types::{FfiArgument, FfiFunctionCall, FfiReturnValue, FfiValueType, OwnedFfiFunctionCall};
+use crate::types::{
+    FfiArgument, FfiFunctionCall, FfiReturnValue, FfiValueType, OwnedFfiFunctionCall,
+};
 
 static mut REGISTERED_C_GUEST_FUNCTIONS: GuestFunctionRegister<CGuestFunc> =
     GuestFunctionRegister::new();
@@ -107,8 +109,12 @@ pub extern "C" fn hl_register_function_definition(
         Vec::new()
     } else {
         // SAFETY: C callers pass `param_no` parameter types.
-        unsafe { slice::from_raw_parts(params_type, param_no) }.iter()
-            .map(|ty| ty.value_type().expect("C guest functions cannot take void parameters"))
+        unsafe { slice::from_raw_parts(params_type, param_no) }
+            .iter()
+            .map(|ty| {
+                ty.value_type()
+                    .expect("C guest functions cannot take void parameters")
+            })
             .collect()
     };
 
@@ -147,7 +153,9 @@ pub unsafe extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) 
     let parameters = arguments.iter().map(FfiArgument::as_parameter).collect();
     let return_type = unsafe { function_call.copy_return_type() };
 
-    let result = transport::with_ctx(|ctx| ctx.call_host(&func_name, parameters, return_type.value_type().as_slice()));
+    let result = transport::with_ctx(|ctx| {
+        ctx.call_host(&func_name, parameters, return_type.value_type().as_slice())
+    });
     // SAFETY: Single vCPU guest execution serializes access to this slot.
     let _ = unsafe { (&raw mut LAST_HOST_RESULT).replace(Some(result)) };
 }

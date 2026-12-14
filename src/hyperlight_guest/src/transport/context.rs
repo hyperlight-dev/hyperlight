@@ -395,8 +395,7 @@ impl GuestContext {
     /// calls is a progress turn.
     ///
     /// Stream records and results apply before any handler runs. External `ByteChunks` retain
-    /// their owner-backed H2G slots. Contiguous `VecBytes` values copy directly into their final
-    /// `Vec<u8>`. Results of async host calls wake their tasks once
+    /// their owner-backed H2G slots. Results of async host calls wake their tasks once
     /// [`with_ctx`](super::with_ctx) ends its borrow, and make room for queued host calls.
     pub fn recv_h2g_dispatch(&mut self) -> Result<Vec<DispatchAction>> {
         self.g2h_producer
@@ -1081,7 +1080,7 @@ mod tests {
 
     #[test]
     fn tuple_reply_with_bytes_takes_available_capacity() {
-        let cap = ReplyCapacity::for_return_types(&[ValueType::VecBytes, ValueType::UInt]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::ByteChunks, ValueType::UInt]);
         assert_matches!(cap, ReplyCapacity::Available);
     }
 
