@@ -526,11 +526,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             }
         }
         Value::Future(vt) => {
-            let decode = emit_future_decode(s, vt.as_ref().as_ref());
-            let (take, reader) = emit_hl_take_reader(&id);
-            let future = quote! {
-                ::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode)
-            };
+            let (take, future) = emit_hl_take_future(s, &id, vt.as_ref().as_ref());
 
             // A stream bridge converts the Hyperlight future to one of its module.
             let future = match emit_stream_bridge(s) {
@@ -1006,6 +1002,24 @@ pub fn emit_hl_marshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> To
     quote! { { #push } }
 }
 
+/// Emit code to unmarshal the lowered result of `ft`, as [`lowered_result`] gives it, from a
+/// slice named by `id`. The resultant token stream will be an expression which typechecks at the
+/// Rust type of the result for a sync function, as [`emit_hl_unmarshal_result`] emits it, and as
+/// a Hyperlight `FutureReader` of that type for an async one.
+///
+/// The glue awaits the result future of an async function as a Hyperlight future, so it
+/// unmarshals without the stream bridge.
+pub fn emit_hl_unmarshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
+    if !ft.async_ {
+        return emit_hl_unmarshal_result(s, id, &ft.result);
+    }
+
+    let (take, future) = emit_hl_take_future(s, &id, ft.result.as_ref());
+
+    // The `(value, length)` pair of a future, unwrapped as `emit_hl_unmarshal_result` unwraps it.
+    quote! { { #take (#future, 4) }.0 }
+}
+
 /// Whether a value of type `vt` holds a stream or a future.
 ///
 /// A call passes the streams of its parameters in a reader list after them, and returns the
@@ -1100,6 +1114,24 @@ fn emit_hl_take_reader(id: &Ident) -> (TokenStream, Ident) {
     };
 
     (take, reader)
+}
+
+/// Emit statements that take the reader of the stream that carries a future's value out of
+/// `__hl_readers`, as [`emit_hl_take_reader`] does, and an expression that turns it into the
+/// Hyperlight future reader with payload `vt`.
+fn emit_hl_take_future(
+    s: &mut State,
+    id: &Ident,
+    vt: Option<&Value>,
+) -> (TokenStream, TokenStream) {
+    let decode = emit_future_decode(s, vt);
+    let (take, reader) = emit_hl_take_reader(id);
+
+    let future = quote! {
+        ::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode)
+    };
+
+    (take, future)
 }
 
 /// Emit the path of the module that represents streams and futures in the glue being emitted, or

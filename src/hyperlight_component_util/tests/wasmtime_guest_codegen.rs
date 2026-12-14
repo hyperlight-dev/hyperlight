@@ -862,6 +862,37 @@ fn wasmtime_guest_codegen_bridges_futures_in_sync_results() {
 }
 
 #[test]
+fn wasmtime_guest_codegen_skips_the_bridge_for_unmarshaled_async_results() {
+    let ft = Func {
+        async_: true,
+        params: Vec::new(),
+        result: Some(Value::U(IntWidth::I32)),
+    };
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_lowered_result(s, format_ident!("ret"), &ft));
+
+    assert!(glue.contains("::hyperlight_common::future::FutureReader::from_stream_with("));
+    assert!(glue.contains("ret_reader,"));
+    assert!(!glue.contains("future_from_hl"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_futures_in_unmarshaled_sync_results() {
+    let ft = Func {
+        async_: false,
+        params: Vec::new(),
+        result: Some(Value::Future(Box::new(Some(Value::U(IntWidth::I32))))),
+    };
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_lowered_result(s, format_ident!("ret"), &ft));
+
+    assert!(glue.contains("crate::bridge::future_from_hl("));
+    assert!(glue.contains("&mut __hl_bridge_cx,"));
+}
+
+#[test]
 #[should_panic(expected = "wasmtime guest streams and futures need a bridge")]
 fn wasmtime_guest_codegen_requires_a_bridge_to_marshal_streams() {
     let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
