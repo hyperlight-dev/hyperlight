@@ -15,7 +15,6 @@ use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::transport;
 use hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition;
 use hyperlight_guest_bin::guest_function::register::GuestFunctionRegister;
-use hyperlight_guest_bin::host_comm::post_host_function;
 
 use crate::error::take_guest_error;
 use crate::types::{FfiArgument, FfiFunctionCall, FfiReturnValue, FfiValueType, OwnedFfiFunctionCall};
@@ -161,15 +160,18 @@ pub unsafe extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) 
 /// for their declared lengths until this function returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hl_post_host_function(function_call: &FfiFunctionCall) {
-    // SAFETY: The caller keeps the name and parameter storage valid during the copies.
-    let (name, parameters) = unsafe {
-        (
-            function_call.copy_function_name(),
-            function_call.copy_parameters(),
-        )
-    };
+    // SAFETY: The caller keeps the name and parameter storage valid during publication.
+    let name = unsafe { function_call.function_name() };
+    // SAFETY: Required by the caller.
+    let arguments = unsafe { function_call.parameters() }
+        .iter()
+        // SAFETY: Required by the caller.
+        .map(|parameter| unsafe { parameter.to_argument() })
+        .collect::<Vec<_>>();
+    let parameters = arguments.iter().map(FfiArgument::as_parameter).collect();
 
-    post_host_function(&name, parameters).expect("Failed to post a host function call");
+    transport::with_ctx(|ctx| ctx.post_host(name, parameters))
+        .expect("Failed to post a host function call");
 }
 
 /// Retrieve the return value stashed by the last `hl_call_host_function`.

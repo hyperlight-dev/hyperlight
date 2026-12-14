@@ -61,6 +61,67 @@ fn wasmtime_guest_codegen_emits_wasmtime_flags_macro() {
 }
 
 #[test]
+fn guest_exports_use_typed_registration() {
+    let params = (0..32)
+        .map(|i| format!("p{i}: string"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(format!(
+            "package test:typed-exports;
+             world test {{
+                 export empty: func();
+                 export named: func(state: string, ret: u32) -> string;
+                 export many: func({params});
+             }}"
+        )),
+        None,
+        |name, ct| {
+            emit::run_state(true, false, |s| {
+                rtypes::emit_toplevel(s, &name, ct);
+                guest::emit_toplevel(s, &name, ct);
+            })
+        },
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(
+        generated.contains("register_fn(\"empty\",r#empty::<T>"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("register_fn(\"named\",r#named::<T>"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("register_fn(\"many\",r#many::<T>"),
+        "{generated}"
+    );
+    assert!(generated.contains("__hl_arg_31:::alloc::vec::Vec<"));
+    assert!(!generated.contains("FunctionCall"));
+    assert!(!generated.contains("register_function("));
+}
+
+#[test]
+#[should_panic(expected = "guest exports support at most 32 parameters")]
+fn guest_exports_reject_unsupported_arity() {
+    let params = (0..33)
+        .map(|i| format!("p{i}: u32"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    util::read_wit_type(
+        util::WitSource::Inline(format!(
+            "package test:arity;
+             world test {{ export many: func({params}); }}"
+        )),
+        None,
+        |name, ct| emit::run_state(true, false, |s| guest::emit_toplevel(s, &name, ct)),
+    );
+}
+
+#[test]
 fn read_wit_type_accepts_wasm_encoded_wit() {
     let wasm_path =
         encode_wit_fixture_to_wasm(&fixture_path("../tests/rust_guests/witguest/guest.wit"));

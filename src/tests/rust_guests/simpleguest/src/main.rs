@@ -35,7 +35,7 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
 use hyperlight_common::flatbuffer_wrappers::util::byte_chunks_from_vec;
-use hyperlight_common::func::{Error as FuncError, SupportedType};
+use hyperlight_common::func::{Error as FuncError, ParameterValueRef, SupportedType, ValueTuple};
 use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::vmem::{BasicMapping, MappingKind, PAGE_SIZE};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
@@ -45,11 +45,7 @@ use hyperlight_guest::stream::{self, StreamError, StreamReader, StreamWriter};
 use hyperlight_guest::transport::with_ctx;
 #[cfg(target_arch = "x86_64")]
 use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
-use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
-use hyperlight_guest_bin::guest_function::register::register_function;
-use hyperlight_guest_bin::host_comm::{
-    call_host, call_host_function, post_host, print_output_with_host_print,
-};
+use hyperlight_guest_bin::host_comm::{call_host, call_host_dynamic, post_host};
 use hyperlight_guest_bin::memory::malloc;
 use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
 // `log` is intentionally kept here: the LogMessage guest function exercises the
@@ -543,6 +539,16 @@ fn stream_bytes(data: Vec<Bytes>, abort: bool) -> StreamReader<u8> {
             Ok(())
         }
     })
+}
+
+#[guest_function("CallHostDynamicStream")]
+fn dynamic_host_stream(name: String, data: Vec<Bytes>) -> Result<()> {
+    call_host_dynamic(
+        &name,
+        vec![ParameterValueRef::StreamReader(stream_bytes(data, false))],
+        &[],
+    )?;
+    Ok(())
 }
 
 /// Return a reader of the bytes read from `input`.
@@ -1097,6 +1103,23 @@ fn convert_host_return_with_host_call(value: i32) -> Result<i32> {
 
     let value = call_host::<Converted>("HostEchoI32", (value,))?;
     Ok(value.0)
+}
+
+#[guest_function("CallHostDynamic")]
+fn dynamic_host_call(name: String, message: String, bytes: Vec<Bytes>) -> Result<Vec<Bytes>> {
+    call_host_dynamic(
+        &name,
+        vec![
+            ParameterValueRef::String(&message),
+            ParameterValueRef::ByteChunks(&bytes),
+        ],
+        &[ValueType::ByteChunks],
+    )
+    .and_then(|values| {
+        <Vec<Bytes> as ValueTuple>::from_value(values).map_err(|error| {
+            HyperlightGuestError::new(ErrorCode::GuestError, format!("{error}"))
+        })
+    })
 }
 
 #[guest_function("RoundTripHostU32")]
@@ -2266,14 +2289,11 @@ fn execute_vmlaunch() {
 
 #[hyperlight_guest_bin::main]
 #[instrument(skip_all, parent = Span::current(), level= "Trace")]
-fn main() {
-    let print_output_def = GuestFunctionDefinition::<GuestFunc>::new(
-        "PrintOutputWithHostPrint".to_string(),
-        Vec::from(&[ValueType::String]),
-        Vec::from(&[ValueType::Int]),
-        print_output_with_host_print,
-    );
-    register_function(print_output_def);
+fn main() {}
+
+#[guest_function("PrintOutputWithHostPrint")]
+fn print_output_via_host(message: String) -> Result<i32> {
+    call_host("HostPrint", message.as_str())
 }
 
 #[host_function("HostMethod")]
@@ -2385,6 +2405,7 @@ fn fuzz_guest_trace(max_depth: u32, msg: String) -> u32 {
 }
 
 // Interprets the given guest function call as a host function call and dispatches it to the host.
+#[allow(deprecated)]
 fn fuzz_host_function(func: FunctionCall) -> Result<Values> {
     let mut params = func.parameters;
     // first parameter must be string (the name of the host function to call)
@@ -2400,7 +2421,7 @@ fn fuzz_host_function(func: FunctionCall) -> Result<Values> {
         }
     };
 
-    call_host_function(&host_func_name, params, &func.return_types)
+    hyperlight_guest_bin::host_comm::call_host_function(&host_func_name, params, &func.return_types)
 }
 
 #[hyperlight_guest_bin::dispatch]
@@ -2421,7 +2442,7 @@ fn dispatch(function_call: FunctionCall) -> Result<Values> {
         1,
     );
 
-    let result = call_host::<i32>("HostPrint", (message.to_string(),))?;
+    let result = call_host::<i32>("HostPrint", message)?;
     let function_name = function_call.function_name.clone();
     let param_len = function_call.parameters.len();
     let call_type = function_call.function_call_type().clone();

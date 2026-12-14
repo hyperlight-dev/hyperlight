@@ -14,7 +14,7 @@ use libfuzzer_sys::fuzz_target;
 
 static SANDBOX: OnceLock<Mutex<Sandbox>> = OnceLock::new();
 
-// This fuzz target tests all combinations of ValueType and Parameters for `call_guest_function_by_name`.
+// This fuzz target tests combinations of return types and parameters for host calls.
 // For fuzzing efficiency, we create one Sandbox and reuse it for all fuzzing iterations.
 fuzz_target!(
     init: {

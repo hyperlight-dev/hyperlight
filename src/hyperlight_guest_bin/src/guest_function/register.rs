@@ -77,6 +77,7 @@ fn register(definition: GuestFunctionDefinition<GuestHandler>) {
 }
 
 /// Register a guest function that accepts a decoded call.
+#[deprecated(note = "Use register_fn to derive the signature and decoder from a function.")]
 pub fn register_function(definition: GuestFunctionDefinition<GuestFunc>) {
     register(GuestFunctionDefinition::new(
         definition.function_name,
