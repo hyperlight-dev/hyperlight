@@ -93,12 +93,10 @@ Requires Windows 11 Pro/Enterprise/Education or Windows Server 2025 or later.
 ```bash
         LLVM_VERSION="23.1.7"  
         # x86_64 
-        LLVM_SHA256="18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78"
-        # aarch64
-        LLVM_SHA256="66cef051e42dd9b131130495079886549a51c6c03766636a7ec3d505c04ff153"
         case "$(uname -m)" in
-        x86_64) LLVM_ARCH=X64 ;;
-        aarch64) LLVM_ARCH=ARM64 ;;
+        x86_64) LLVM_ARCH=X64; LLVM_SHA256="18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78" ;;
+        aarch64) LLVM_ARCH=ARM64; LLVM_SHA256="66cef051e42dd9b131130495079886549a51c6c03766636a7ec3d505c04ff153" ;;
+        *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
         esac
         
         LLVM_PREFIX=/opt/llvm
