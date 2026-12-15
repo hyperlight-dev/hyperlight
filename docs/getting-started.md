@@ -107,11 +107,11 @@ Requires Windows 11 Pro/Enterprise/Education or Windows Server 2025 or later.
         curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail \
         "$LLVM_URL" -o "$LLVM_TEMP/llvm.tar.xz"
         echo "$LLVM_SHA256  $LLVM_TEMP/llvm.tar.xz" | sha256sum --check --strict
-        mkdir -p "$LLVM_PREFIX"
-        tar -xJf "$LLVM_TEMP/llvm.tar.xz" -C "$LLVM_PREFIX" --strip-components=1
+        sudo mkdir -p "$LLVM_PREFIX"
+        sudo tar -xJf "$LLVM_TEMP/llvm.tar.xz" -C "$LLVM_PREFIX" --strip-components=1
         
         for tool in clang clang++ clang-format clang-tidy clangd ld.lld lld llvm-ar llvm-config llvm-objcopy llvm-objdump llvm-readelf; do
-        ln -sfn "$LLVM_PREFIX/bin/$tool" "/usr/local/bin/$tool"
+        sudo ln -sfn "$LLVM_PREFIX/bin/$tool" "/usr/local/bin/$tool"
         if [[ "$tool" != lld ]]; then
             "$LLVM_PREFIX/bin/$tool" --version
         fi
