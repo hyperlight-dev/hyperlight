@@ -69,6 +69,19 @@ impl FfiByteChunk {
     }
 }
 
+/// `Bytes` owns the descriptor. The C caller keeps the payload alive.
+struct HostCallChunk(FfiByteChunk);
+
+// SAFETY: The payload stays readable and immutable until the last handle drops.
+unsafe impl Send for HostCallChunk {}
+
+impl AsRef<[u8]> for HostCallChunk {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `borrow_for_host_call` requires a live payload for every handle.
+        unsafe { self.0.as_slice() }
+    }
+}
+
 /// A borrowed array of byte chunks exposed through the C API.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -78,17 +91,23 @@ pub struct FfiByteChunks {
 }
 
 impl FfiByteChunks {
+    /// Borrow the payloads without giving `Bytes` ownership of the C buffers.
+    ///
     /// # Safety
     ///
-    /// `chunks` must reference `count` live descriptors when `count` is
-    /// nonzero. Each descriptor must reference its declared number of bytes.
-    pub(crate) unsafe fn copy_to_bytes(self) -> Vec<Bytes> {
-        // SAFETY: required by the caller.
+    /// `chunks` must reference `count` live descriptors when `count` is nonzero.
+    /// Each nonempty payload must stay readable and unchanged until all
+    /// returned `Bytes` and their clones have been dropped.
+    pub(crate) unsafe fn borrow_for_host_call(self) -> Vec<Bytes> {
+        // SAFETY: The caller supplies a live descriptor array.
         unsafe { self.as_slice() }
             .iter()
-            .map(|chunk| {
-                // SAFETY: required by the caller.
-                Bytes::copy_from_slice(unsafe { chunk.as_slice() })
+            .map(|&chunk| {
+                if chunk.len == 0 {
+                    Bytes::new()
+                } else {
+                    Bytes::from_owner(HostCallChunk(chunk))
+                }
             })
             .collect()
     }
@@ -242,17 +261,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn borrowed_view_preserves_chunks_without_copying() {
-        let chunks = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
-        let addresses = chunks.iter().map(Bytes::as_ptr).collect::<Vec<_>>();
-        let owner = FfiByteChunksOwner::new(chunks);
-        let view = owner.view();
+    fn host_reply_can_be_forwarded_without_copying() {
+        let chunks = vec![Bytes::from(vec![1, 2]), Bytes::from(vec![3, 4, 5])];
+        let addresses = [chunks[0].as_ptr(), chunks[1].as_ptr()];
+        let reply = OwnedFfiByteChunks::into_raw(chunks);
 
-        // SAFETY: `owner` keeps the descriptor array and chunks alive.
-        let descriptors = unsafe { view.as_slice() };
-        assert_eq!(descriptors.len(), 2);
-        assert_eq!(descriptors[0].data, addresses[0]);
-        assert_eq!(descriptors[1].data, addresses[1]);
+        // SAFETY: The reply owns its buffers until after the spans drop.
+        let spans = unsafe { (*reply).borrow_for_host_call() };
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].as_ptr(), addresses[0]);
+        assert_eq!(spans[1].as_ptr(), addresses[1]);
+        drop(spans);
+
+        // SAFETY: This is the original handle and all borrows have ended.
+        unsafe { OwnedFfiByteChunks::free(reply) };
+    }
+
+    #[test]
+    fn host_call_accepts_a_null_empty_chunk() {
+        let chunk = FfiByteChunk {
+            data: ptr::null(),
+            len: 0,
+        };
+        let view = FfiByteChunks {
+            chunks: &chunk,
+            count: 1,
+        };
+
+        // SAFETY: The descriptor is live and an empty chunk needs no storage.
+        let spans = unsafe { view.borrow_for_host_call() };
+        assert_eq!(spans, [Bytes::new()]);
     }
 
     #[test]

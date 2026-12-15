@@ -6,8 +6,12 @@
 
 extern crate alloc;
 
+// The guest entry points link a panic handler that conflicts with the host test harness.
+#[cfg(not(test))]
 pub mod dispatch;
+#[cfg(not(test))]
 pub mod error;
 pub mod logging;
+#[cfg(not(test))]
 pub mod return_value;
 pub mod types;

@@ -296,8 +296,13 @@ C guest function parameters expose `ByteChunks` as a borrowed
 descriptor array is allocated, but its payload pointers reference the
 underlying `Bytes` directly. The view is valid until the guest function
 returns. `hl_get_host_return_value_as_ByteChunks` returns an owning view that
-must be released with `hl_free_byte_chunks`. Chunk arrays produced by C are
-copied by `hl_result_from_ByteChunks`.
+must be released with `hl_free_byte_chunks`.
+
+`hl_call_host_function` borrows `ByteChunks` payloads through submission and
+any retry. It copies each span directly into G2H slots. `VecBytes` arguments
+are copied into an owned vector before submission.
+`hl_result_from_ByteChunks` copies the spans because the callback can return
+before the guest writes its result to G2H.
 
 The wire format does not preserve the sender's `Vec<Bytes>` boundaries. It
 records one total length, not each source chunk length. The receiver sees the

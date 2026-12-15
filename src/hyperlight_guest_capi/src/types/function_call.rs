@@ -79,20 +79,27 @@ impl OwnedFfiFunctionCall {
 }
 
 impl FfiFunctionCall {
-    /// Copies the parameters of `self` into a new [`Values`].
+    /// Build arguments for one synchronous host call.
+    ///
     /// # Safety
-    /// Every pointer in `self` must reference a live value of the declared
-    /// length.
-    pub unsafe fn copy_parameters(&self) -> Values {
+    ///
+    /// `parameters` must reference `parameters_len` live entries when nonempty.
+    /// Each entry must satisfy [`FfiParameter::to_host_argument`]. No chunk
+    /// handle or clone may outlive the call.
+    pub(crate) unsafe fn host_parameters(&self) -> Values {
         let slice = if self.parameters_len == 0 {
             &[]
         } else {
-            // SAFETY: required by the caller.
+            // SAFETY: The caller keeps the parameter array live for the borrow.
             unsafe { slice::from_raw_parts(self.parameters, self.parameters_len) }
         };
+
         slice
             .iter()
-            .map(|param| unsafe { param.copy_to_parameter_value() })
+            .map(|param| {
+                // SAFETY: The caller guarantees each parameter's tag and storage.
+                unsafe { param.to_host_argument() }
+            })
             .collect()
     }
 
@@ -100,11 +107,10 @@ impl FfiFunctionCall {
     /// # Safety
     /// `function_name` must point to a live NUL-terminated string.
     pub unsafe fn copy_function_name(&self) -> String {
-        unsafe {
-            CStr::from_ptr(self.function_name)
-                .to_string_lossy()
-                .into_owned()
-        }
+        // SAFETY: The caller keeps the name live and NUL-terminated.
+        unsafe { CStr::from_ptr(self.function_name) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// Copies the return type of `self` into a new `FfiValueType`.
@@ -112,5 +118,56 @@ impl FfiFunctionCall {
     /// `return_type` must contain a valid [`FfiValueType`] discriminant.
     pub unsafe fn copy_return_type(&self) -> FfiValueType {
         self.return_type
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
+    use hyperlight_common::flatbuffer_wrappers::function_types::{
+        Bytes, Value, ValueType, smallvec,
+    };
+    use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
+    use hyperlight_common::transport::PendingMessage;
+
+    use super::*;
+
+    #[test]
+    fn forwarded_chunks_reach_the_encoder_without_copying() {
+        let first = Bytes::from(vec![1, 2]);
+        let second = Bytes::from(vec![3, 4, 5]);
+        let addresses = [first.as_ptr(), second.as_ptr()];
+        let call = FunctionCall::new(
+            "forward".into(),
+            smallvec![Value::ByteChunks(vec![first, Bytes::new(), second])],
+            FunctionCallType::Guest,
+            &[ValueType::ByteChunks],
+        );
+        let owner = OwnedFfiFunctionCall::from_function_call(call).unwrap();
+        let ffi = owner.as_ffi();
+
+        // SAFETY: The owner supplies a valid call and outlives all request handles.
+        let call = unsafe {
+            FunctionCall::new(
+                ffi.copy_function_name(),
+                ffi.host_parameters(),
+                FunctionCallType::Host,
+                ffi.copy_return_type().value_type().as_slice(),
+            )
+        };
+        let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let pending = PendingMessage::new_call(call, 1, &mut mux).unwrap();
+        let mut buffer = Vec::new();
+        let message = pending.encode(&mut buffer).unwrap();
+
+        let spans = message
+            .external_chunks()
+            .map(<[u8]>::as_ptr)
+            .collect::<Vec<_>>();
+        assert_eq!(spans, addresses);
+        drop(message);
+        pending.settle(Ok(())).unwrap();
     }
 }

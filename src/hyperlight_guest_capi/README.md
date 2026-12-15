@@ -15,7 +15,11 @@ for (uintptr_t i = 0; i < value.count; i++) {
 
 The parameter view is valid until the guest function returns. A value from
 `hl_get_host_return_value_as_ByteChunks` remains valid until
-`hl_free_byte_chunks`. `hl_result_from_ByteChunks` copies the supplied spans.
+`hl_free_byte_chunks`.
+
+`hl_call_host_function` borrows `ByteChunks` arguments and copies `VecBytes`
+arguments. Keep the chunk descriptors and bytes valid and unchanged until
+the call returns. `hl_result_from_ByteChunks` copies the supplied spans.
 
 # Important
 
