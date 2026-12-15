@@ -123,15 +123,25 @@ pub extern "C" fn hl_register_function_definition(
     unsafe { (&mut *registry).register(func_def) };
 }
 
-/// Call a host function. The return value can be retrieved with
-/// `hl_get_host_return_value_as_*` immediately after.
+/// Call a host function synchronously. Retrieve its result with `hl_get_host_return_value_as_*`.
+///
+/// # Safety
+///
+/// All tags must match their payloads and strings must be NUL-terminated.
+/// Keep all arrays and payloads readable and unchanged until the call returns.
+/// Calls must be serialized within a single-vCPU guest.
 #[unsafe(no_mangle)]
-pub extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
-    let parameters = unsafe { function_call.copy_parameters() };
-    let func_name = unsafe { function_call.copy_function_name() };
-    let return_type = unsafe { function_call.copy_return_type() };
+pub unsafe extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
+    // SAFETY: C keeps the inputs live. The synchronous call drops all request
+    // handles and clones before returning, including on retries and errors.
+    let result = unsafe {
+        let parameters = function_call.host_parameters();
+        let func_name = function_call.copy_function_name();
+        let return_type = function_call.copy_return_type();
 
-    let result = call_host_function(&func_name, parameters, return_type.value_type().as_slice());
+        call_host_function(&func_name, parameters, return_type.value_type().as_slice())
+    };
+
     // SAFETY: Single vCPU guest execution serializes access to this slot.
     let _ = unsafe { (&raw mut LAST_HOST_RESULT).replace(Some(result)) };
 }

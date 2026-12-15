@@ -22,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* `hl_call_host_function` copies `ByteChunks` payloads directly into the queue.
+  Keep the descriptors and bytes valid and unchanged until the call returns.
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
   instead of `windows::Win32::Foundation::HANDLE`. Windows error variants use
   `windows-result` 0.101.

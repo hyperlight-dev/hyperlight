@@ -116,31 +116,36 @@ impl OwnedFfiParameter {
 }
 
 impl FfiParameter {
-    /// Copies self into a new `Value`.
+    /// Only `ByteChunks` borrows its payload for the host call.
+    ///
     /// # Safety
-    /// Every pointer selected by `tag` must reference a live value of the
-    /// declared length.
-    pub unsafe fn copy_to_parameter_value(&self) -> Value {
-        match self.tag {
-            FfiValueType::Int => Value::Int(unsafe { self.value.Int }),
-            FfiValueType::UInt => Value::UInt(unsafe { self.value.UInt }),
-            FfiValueType::Long => Value::Long(unsafe { self.value.Long }),
-            FfiValueType::ULong => Value::ULong(unsafe { self.value.ULong }),
-            FfiValueType::Float => Value::Float(unsafe { self.value.Float }),
-            FfiValueType::Double => Value::Double(unsafe { self.value.Double }),
-            FfiValueType::Bool => Value::Bool(unsafe { self.value.Bool }),
-            FfiValueType::String => Value::String(
-                unsafe { CStr::from_ptr(self.value.String) }
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            FfiValueType::VecBytes => Value::VecBytes(unsafe { self.value.VecBytes.copy_to_vec() }),
-            FfiValueType::ByteChunks => {
-                // SAFETY: required by the caller.
-                Value::ByteChunks(unsafe { self.value.ByteChunks.copy_to_bytes() })
+    ///
+    /// `tag` must select a valid field. Strings must be NUL-terminated and
+    /// arrays readable for their declared lengths. Chunk payloads must stay
+    /// readable and unchanged until the last `Bytes` handle drops.
+    pub(crate) unsafe fn to_host_argument(&self) -> Value {
+        // SAFETY: The caller guarantees the active field and the lifetime of its storage.
+        unsafe {
+            match self.tag {
+                FfiValueType::Int => Value::Int(self.value.Int),
+                FfiValueType::UInt => Value::UInt(self.value.UInt),
+                FfiValueType::Long => Value::Long(self.value.Long),
+                FfiValueType::ULong => Value::ULong(self.value.ULong),
+                FfiValueType::Float => Value::Float(self.value.Float),
+                FfiValueType::Double => Value::Double(self.value.Double),
+                FfiValueType::Bool => Value::Bool(self.value.Bool),
+                FfiValueType::String => Value::String(
+                    CStr::from_ptr(self.value.String)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                FfiValueType::VecBytes => Value::VecBytes(self.value.VecBytes.copy_to_vec()),
+                FfiValueType::ByteChunks => {
+                    Value::ByteChunks(self.value.ByteChunks.borrow_for_host_call())
+                }
+                FfiValueType::Void => panic!("C guests cannot send void parameters"),
+                FfiValueType::StreamReader => panic!("C guests cannot send stream readers"),
             }
-            FfiValueType::Void => panic!("C guests cannot send void parameters"),
-            FfiValueType::StreamReader => panic!("C guests cannot send stream readers"),
         }
     }
 }
@@ -156,7 +161,7 @@ mod tests {
     #[test]
     fn byte_chunks_parameter_is_borrowed_without_copying() {
         let chunks = vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")];
-        let addresses = chunks.iter().map(Bytes::as_ptr).collect::<Vec<_>>();
+        let addresses = [chunks[0].as_ptr(), chunks[1].as_ptr()];
         let parameter = OwnedFfiParameter::from_parameter_value(Value::ByteChunks(chunks)).unwrap();
         let ffi = parameter.ffi();
 
@@ -166,10 +171,10 @@ mod tests {
         assert_eq!(descriptors[0].data(), addresses[0]);
         assert_eq!(descriptors[1].data(), addresses[1]);
 
-        // SAFETY: `parameter` keeps every pointer in `ffi` alive.
-        let copied = unsafe { ffi.copy_to_parameter_value() };
+        // SAFETY: `parameter` outlives the host argument.
+        let argument = unsafe { ffi.to_host_argument() };
         assert_eq!(
-            copied,
+            argument,
             Value::ByteChunks(vec![
                 Bytes::from_static(b"first"),
                 Bytes::from_static(b"second")
