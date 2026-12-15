@@ -75,6 +75,7 @@ const _: () = {
     abi_assert!(MsgKind::Response as u8 == 0x02);
     abi_assert!(MsgKind::Stream as u8 == 0x03);
     abi_assert!(MsgKind::Log as u8 == 0x06);
+    abi_assert!(MsgKind::Post as u8 == 0x07);
 };
 
 const _: () = {

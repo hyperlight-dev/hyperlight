@@ -18,8 +18,8 @@ use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
 use super::wire::WireValue;
-use crate::stream::{Side, StreamId, Transfer};
-use crate::transport::{ExternalValues, MsgHeader, MsgKind};
+use crate::stream::{DEFAULT_WINDOW, Mux, Side, StreamId, Transfer};
+use crate::transport::{ExternalValues, MsgHeader, MsgKind, PendingMessage};
 
 #[track_caller]
 fn assert_wire_bytes(what: &str, actual: &[u8], expected: &[u8]) {
@@ -78,6 +78,35 @@ fn function_call() {
     ];
     assert_wire_bytes("FunctionCall", encoded, &expected);
     assert_eq!(external_values.total_len(), 3);
+}
+
+#[test]
+fn post_message() {
+    let call = FunctionCall::new(
+        "log".to_string(),
+        smallvec![Value::Int(-1)],
+        FunctionCallType::Host,
+        &[],
+    );
+    let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
+    let message = PendingMessage::new_post(call, &mut mux).unwrap();
+    let mut buffer = Vec::new();
+    let encoded = message.encode(&mut buffer).unwrap();
+    let actual: Vec<u8> = encoded.chunks().flatten().copied().collect();
+
+    #[rustfmt::skip]
+    let expected = [
+        0x07, 0, 0, 0,       // kind, reserved
+        0, 0, 0, 0,          // cid
+        9, 0, 0, 0,          // payload_len
+        9, 0, 0, 0,          // control_len
+        3, b'l', b'o', b'g', // name
+        1,                   // host
+        0,                   // no return types
+        1,                   // parameter count
+        0, 1,                // Int(-1), zigzag varint
+    ];
+    assert_wire_bytes("post message", &actual, &expected);
 }
 
 #[test]
