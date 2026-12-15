@@ -70,6 +70,10 @@ ABI 14 requires config v8. A call lists its return types in order, and a
 result lists its values. Rebuild guests and regenerate earlier snapshots. The
 memory-layer encoding is unchanged.
 
+ABI 15 carries guest activity in a standalone G2H `Status` message.
+Rebuild guests and regenerate earlier snapshots. The config and memory
+encodings are unchanged.
+
 The `OCI_LAYOUT_VERSION` constant is pinned by the OCI image-layout
 spec at `1.0.0`.
 
