@@ -1,3 +1,4 @@
+ 
 # Getting Started with Hyperlight
 
 This guide covers everything you need to start using Hyperlight in your own project.
@@ -67,13 +68,13 @@ Requires Windows 11 Pro/Enterprise/Education or Windows Server 2025 or later.
     ```sh
     wget https://apt.llvm.org/llvm.sh
     chmod +x llvm.sh
-    sudo ./llvm.sh 18
+    sudo ./llvm.sh 23
     ```
 
-    The LLVM binaries are installed to `/usr/lib/llvm-18/bin/`. You may want to add this to your PATH:
+    The LLVM binaries are installed to `/usr/lib/llvm-23/bin/`. You may want to add this to your PATH:
 
     ```sh
-    echo 'export PATH=/usr/lib/llvm-18/bin:$PATH' >> ~/.bashrc
+    echo 'export PATH=/usr/lib/llvm-23/bin:$PATH' >> ~/.bashrc
     source ~/.bashrc
     ```
 
@@ -87,11 +88,17 @@ Requires Windows 11 Pro/Enterprise/Education or Windows Server 2025 or later.
 
 2. Ensure mshv is available (`/dev/mshv`).
 
-3. If building guest binaries, install clang:
+3. If building guest binaries, run the [LLVM installer](../dev/install-llvm.sh)
+   from the repository root:
 
     ```sh
-    sudo dnf install clang
+    bash dev/install-llvm.sh
+    export LIBCLANG_PATH=/opt/llvm/lib
     ```
+
+    The script installs LLVM 23.1.7 for x86_64 or aarch64 in `/opt/llvm`.
+    It verifies the archive checksum before installation and uses `sudo` to
+    write there and create tool symlinks in `/usr/local/bin`.
 
 ### WSL2
 

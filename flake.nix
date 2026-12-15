@@ -15,11 +15,11 @@
               [ "rustc,rustdoc,clippy-driver,cargo-clippy,miri,cargo-miri" "librustc_driver-*.{so,dylib}" ]
               oA.buildCommand) + (let
                 wrapperPath = self.path + "/pkgs/build-support/bintools-wrapper/ld-wrapper.sh";
-                baseOut = self.clangStdenv.cc.bintools.out;
+                baseOut = self.llvmPackages_23.stdenv.cc.bintools.out;
                 getStdenvAttrs = drv: (drv.overrideAttrs (oA: {
                   passthru.origAttrs = oA;
                 })).origAttrs;
-                baseEnv = (getStdenvAttrs self.clangStdenv.cc.bintools).env;
+                baseEnv = (getStdenvAttrs self.llvmPackages_23.stdenv.cc.bintools).env;
                 baseSubstitutedWrapper = self.replaceVars wrapperPath
                   {
                     inherit (baseEnv)
@@ -39,7 +39,7 @@
                 done
 
                 # TODO: Work out how to make this work with cross builds
-                ldlld="$out/lib/rustlib/${self.clangStdenv.targetPlatform.config}/bin/gcc-ld/ld.lld";
+                ldlld="$out/lib/rustlib/${self.llvmPackages_23.stdenv.targetPlatform.config}/bin/gcc-ld/ld.lld";
                 if [ -e "$ldlld" ]; then
                   export prog="$(readlink -f "$ldlld")"
                   rm "$ldlld"
@@ -249,7 +249,7 @@
             ];
           };
 
-          buildRustPackageClang = rust-platform.buildRustPackage.override { stdenv = clangStdenv; };
+          buildRustPackageClang = rust-platform.buildRustPackage.override { stdenv = llvmPackages_23.stdenv; };
 
           # Keep the version in lockstep with the one pinned in the Justfile.
           # `dev/update-cargo-hyperlight-version.sh` updates both.
@@ -283,9 +283,9 @@
             azure-cli
             just
             dotnet-sdk_9
-            llvmPackages_18.llvm
+            llvmPackages_23.llvm
             gh
-            lld
+            llvmPackages_23.lld
             pkg-config
             ffmpeg
             mkvtoolnix
@@ -308,9 +308,9 @@
 
           auditable = false;
 
-          LIBCLANG_PATH = "${pkgs.llvmPackages_18.libclang.lib}/lib";
+          LIBCLANG_PATH = "${pkgs.llvmPackages_23.libclang.lib}/lib";
           # Use unwrapped clang for compiling guests
-          HYPERLIGHT_GUEST_clang = "${clang.cc}/bin/clang";
+          HYPERLIGHT_GUEST_clang = "${llvmPackages_23.clang.cc}/bin/clang";
 
           RUST_NIGHTLY = "${toolchains.nightly.rust}";
           # Set this through shellHook rather than nativeBuildInputs to be
