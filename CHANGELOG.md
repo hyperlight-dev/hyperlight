@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
+* Rust guests can queue host calls without waiting for replies using
+  `host_comm::post_host` or `host_comm::post_host_function`. C guests use
+  `hl_post_host_function`. The host runs posts in queue order at the next
+  guest notification or halt.
 * Add an aarch64 devcontainer image. Both architectures run Hyperlight tests before publication.
 * Add guest libc `getentropy` backed by `RDRAND` on x86-64 and `RNDR` on
   AArch64, with an optional consumer-provided `HostGetEntropy` fallback.
@@ -27,6 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* **Breaking:** Exhaustive matches on `hyperlight_common::transport::MsgKind`
+  must handle `Post`. Guests that post calls require a host that supports it.
+* Guest results and stream records can use the entire G2H queue. Activity
+  reports no longer need a reserved descriptor or buffer.
 * **Breaking:** `hyperlight_common::outb::VmAction::Wait` replaces
   `OutBAction::VirtqNotify`. The port stays 109.
 * Sandboxes configured for debugging cannot create snapshots on x86_64 or ARM64, including after debugger detach.

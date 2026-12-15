@@ -32,13 +32,15 @@ impl PendingCall {
     }
 }
 
-/// Failures that prevent the host from replying to a guest request.
+/// Failures while serving a guest request.
 #[derive(Debug, thiserror::Error)]
 pub enum GuestRequestError {
     #[error("Failed to read host function call: {0}")]
     ReadHostFunctionCall(String),
     #[error("Failed to acquire lock at {0}:{1} - {2}")]
     LockFailed(&'static str, u32, String),
+    #[error("Posted host function {0} failed: {1}")]
+    PostFailed(String, String),
     #[error("Failed to write host function response: {0}")]
     WriteHostFunctionResponse(String),
 }
@@ -66,11 +68,18 @@ pub(crate) enum DispatchError {
     Request(#[from] GuestRequestError),
 }
 
+/// Whether the guest can receive a reply to a synchronous request.
+pub(crate) enum ReplyPolicy {
+    Allow,
+    Forbid,
+}
+
 /// Process messages in order until we reply to a request or the queue is empty.
-/// `host_funcs` permits requests. `pending` accepts one matching response.
+/// Posts need no reply. `pending` accepts one matching response.
 pub(crate) fn dispatch_guest_requests(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: Option<&Mutex<FunctionRegistry>>,
+    host_funcs: &Mutex<FunctionRegistry>,
+    reply_policy: ReplyPolicy,
     mut pending: Option<&mut PendingCall>,
 ) -> Result<(), DispatchError> {
     let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
@@ -84,7 +93,6 @@ pub(crate) fn dispatch_guest_requests(
 
     loop {
         let maybe_next = consumer.poll(max_recv_len).context("G2H poll failed")?;
-
         let Some((recv, reply)) = maybe_next else {
             break;
         };
@@ -94,6 +102,12 @@ pub(crate) fn dispatch_guest_requests(
         match message.kind() {
             MsgKind::Log | MsgKind::Stream => {
                 recv_one_way(consumer, mux, message, reply)?;
+            }
+            MsgKind::Post => {
+                recv_post(consumer, mux, message, reply, host_funcs)?;
+            }
+            MsgKind::Request if matches!(reply_policy, ReplyPolicy::Forbid) => {
+                return Err(anyhow!("Unexpected G2H Request message").into());
             }
             MsgKind::Request => {
                 recv_request(consumer, mux, message, reply, encode_buffer, host_funcs)?;
@@ -121,13 +135,7 @@ fn recv_one_way(
         return Err(anyhow!("Unexpected G2H {kind:?} message").into());
     }
 
-    if message.cid() != 0 {
-        return Err(anyhow!("G2H {kind:?} message has a correlation ID").into());
-    }
-
-    if !matches!(reply, G2hReply::Ack(_)) {
-        return Err(anyhow!("G2H {kind:?} message has writable buffers").into());
-    }
+    check_one_way(&message, &reply)?;
 
     let log = if kind == MsgKind::Log {
         Some(message.decode_log().context("Invalid G2H log")?)
@@ -149,6 +157,42 @@ fn recv_one_way(
     Ok(())
 }
 
+/// Acknowledge the copied arguments before running the post. Discard the return values.
+fn recv_post(
+    consumer: &mut G2hConsumer,
+    mux: &mut Mux,
+    mut message: RecvMessage,
+    reply: G2hReply,
+    host_funcs: &Mutex<FunctionRegistry>,
+) -> Result<(), DispatchError> {
+    check_one_way(&message, &reply)?;
+
+    let call = message.decode_call(mux).context("Invalid G2H post")?;
+    if call.function_call_type() != FunctionCallType::Host {
+        return Err(anyhow!("G2H post does not target a host function").into());
+    }
+
+    if !call.return_types.is_empty() {
+        return Err(anyhow!("G2H post declares return types").into());
+    }
+
+    consumer
+        .complete(message.into_chain(), reply)
+        .context("Failed to complete G2H post")?;
+
+    let name = call.function_name;
+    let fns = host_funcs
+        .try_lock()
+        .map_err(|err| GuestRequestError::LockFailed(file!(), line!(), err.to_string()))?;
+
+    let result = fns.call_host_function(&name, call.parameters);
+    drop(fns);
+
+    result.map_err(|err| GuestRequestError::PostFailed(name, err.to_string()))?;
+
+    Ok(())
+}
+
 /// Validate the request, call the host and reply on the same chain.
 /// Stream transfers commit only when the guest can see the reply.
 fn recv_request(
@@ -157,9 +201,8 @@ fn recv_request(
     mut message: RecvMessage,
     reply: G2hReply,
     encode_buffer: &mut Vec<u8>,
-    host_funcs: Option<&Mutex<FunctionRegistry>>,
+    host_fns: &Mutex<FunctionRegistry>,
 ) -> Result<(), DispatchError> {
-    let host_funcs = host_funcs.context("Unexpected G2H Request message")?;
     let cid = message.cid();
 
     if cid == 0 {
@@ -178,11 +221,15 @@ fn recv_request(
         return Err(GuestRequestError::read("G2H request does not target a host function").into());
     }
 
-    let result = host_funcs
+    let fns = host_fns
         .try_lock()
-        .map_err(|err| GuestRequestError::LockFailed(file!(), line!(), err.to_string()))?
+        .map_err(|err| GuestRequestError::LockFailed(file!(), line!(), err.to_string()))?;
+
+    let result = fns
         .call_host_function(&call.function_name, call.parameters)
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
+
+    drop(fns);
 
     let result = FunctionCallResult::new(result);
     let resp_capacity = resp.capacity();
@@ -272,6 +319,21 @@ fn recv_result(
     Ok(())
 }
 
+/// One-way messages have no correlation ID or reply storage.
+fn check_one_way(message: &RecvMessage, reply: &G2hReply) -> Result<(), DispatchError> {
+    let kind = message.kind();
+
+    if message.cid() != 0 {
+        return Err(anyhow!("G2H {kind:?} message has a correlation ID").into());
+    }
+
+    if !matches!(reply, G2hReply::Ack(_)) {
+        return Err(anyhow!("G2H {kind:?} message has writable buffers").into());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
@@ -287,9 +349,7 @@ mod tests {
     use crate::func::{Registerable, ValueTuple};
     use crate::mem::mgr::tests::manager;
     use crate::mem::virtq::tests::TestCase;
-    #[cfg(feature = "streams")]
-    use crate::sandbox::initialized::drain_after_halt;
-    use crate::sandbox::initialized::{on_call_halt, on_wait};
+    use crate::sandbox::initialized::{drain_after_halt, on_call_halt, on_wait};
     use crate::{HostFunctions, HyperlightError};
 
     /// Publish each message with the given writable capacity. Zero means ack only.
@@ -390,11 +450,67 @@ mod tests {
     }
 
     #[test]
+    fn post_rejects_a_correlation_id() {
+        let header = MsgHeader::new(MsgKind::Post, 1, 0, 0);
+        let mut mgr = queued(&[(header.as_bytes().to_vec(), 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "correlation ID");
+    }
+
+    #[test]
+    fn post_rejects_writable_buffers() {
+        let header = MsgHeader::new(MsgKind::Post, 0, 0, 0);
+        let mut mgr = queued(&[(header.as_bytes().to_vec(), 512)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "writable buffers");
+    }
+
+    #[test]
+    fn post_rejects_a_guest_target() {
+        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let call = FunctionCall::new(
+            "record".into(),
+            ().into_value(),
+            FunctionCallType::Guest,
+            &[],
+        );
+        let post = encode(PendingMessage::new_post(call, &mut guest).unwrap());
+        let mut mgr = queued(&[(post, 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "does not target a host function");
+    }
+
+    #[test]
+    fn post_rejects_declared_return_types() {
+        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let call = FunctionCall::new(
+            "record".into(),
+            ().into_value(),
+            FunctionCallType::Host,
+            i32::TYPES,
+        );
+        let post = encode(PendingMessage::new_post(call, &mut guest).unwrap());
+        let mut mgr = queued(&[(post, 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "declares return types");
+    }
+
+    #[test]
     fn empty_queue_leaves_a_call_pending() {
         let mut mgr = queued(&[]);
         let mut call = PendingCall::new(1);
 
-        dispatch_guest_requests(&mut mgr, None, Some(&mut call)).unwrap();
+        dispatch_guest_requests(
+            &mut mgr,
+            &Mutex::default(),
+            ReplyPolicy::Forbid,
+            Some(&mut call),
+        )
+        .unwrap();
 
         assert!(call.result.is_none());
     }
@@ -413,7 +529,7 @@ mod tests {
             .unwrap();
         let funcs = Mutex::new(funcs.into_inner());
 
-        dispatch_guest_requests(&mut mgr, Some(&funcs), Some(&mut call)).unwrap();
+        dispatch_guest_requests(&mut mgr, &funcs, ReplyPolicy::Allow, Some(&mut call)).unwrap();
 
         let values = call.result.unwrap().into_inner().unwrap();
         assert_eq!(i32::from_value(values).unwrap(), 7);
@@ -423,7 +539,7 @@ mod tests {
 
     #[test]
     fn empty_wait_succeeds() {
-        on_wait(&mut queued(&[]), &Mutex::default()).unwrap();
+        on_wait(&mut queued(&[]), &Mutex::default(), None).unwrap();
     }
 
     #[test]
@@ -452,27 +568,55 @@ mod tests {
             .unwrap();
         let funcs = Mutex::new(funcs.into_inner());
 
-        on_wait(&mut mgr, &funcs).unwrap();
+        on_wait(&mut mgr, &funcs, None).unwrap();
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), [1]);
         assert_eq!(mgr.g2h_consumer.as_ref().unwrap().used_cursor().head(), 3);
 
-        on_wait(&mut mgr, &funcs).unwrap();
+        on_wait(&mut mgr, &funcs, None).unwrap();
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), [2]);
     }
 
     #[test]
-    fn wait_rejects_a_response() {
+    fn wait_without_a_pending_call_rejects_a_response() {
         let mut mgr = queued(&[(response(1), 0)]);
-        let error = on_wait(&mut mgr, &Mutex::default()).unwrap_err();
+        let error = on_wait(&mut mgr, &Mutex::default(), None).unwrap_err();
 
         assert!(matches!(error, GuestRequestError::ReadHostFunctionCall(_)));
         assert!(error.to_string().contains("Unexpected G2H Response"));
     }
 
+    /// A wait for room to publish status can deliver the result before halt.
+    #[test]
+    fn call_halt_keeps_the_result_collected_at_wait() {
+        let mut mgr = queued(&[(response(1), 0)]);
+        let mut call = PendingCall::new(1);
+        let funcs = Mutex::default();
+
+        on_wait(&mut mgr, &funcs, Some(&mut call)).unwrap();
+        assert!(call.result.is_some());
+
+        let result = on_call_halt(&mut mgr, &funcs, call)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        assert_eq!(i32::from_value(result).unwrap(), 7);
+    }
+
+    #[test]
+    fn call_halt_rejects_a_second_result_after_wait() {
+        let mut mgr = queued(&[(response(1), 0), (request(2), 512), (response(1), 0)]);
+        let mut call = PendingCall::new(1);
+        let funcs = Mutex::default();
+
+        on_wait(&mut mgr, &funcs, Some(&mut call)).unwrap();
+        let result = on_call_halt(&mut mgr, &funcs, call);
+        assert_transport_error(result, "more than one guest function result");
+    }
+
     #[test]
     fn wait_requires_a_writable_reply() {
         let mut mgr = queued(&[(request(1), 0)]);
-        let error = on_wait(&mut mgr, &Mutex::default()).unwrap_err();
+        let error = on_wait(&mut mgr, &Mutex::default(), None).unwrap_err();
 
         assert!(matches!(
             error,
@@ -483,7 +627,7 @@ mod tests {
     #[test]
     fn detached_consumer_fails_a_wait() {
         let mut mgr = manager(&TestCase::new());
-        let error = on_wait(&mut mgr, &Mutex::default()).unwrap_err();
+        let error = on_wait(&mut mgr, &Mutex::default(), None).unwrap_err();
 
         assert!(matches!(error, GuestRequestError::ReadHostFunctionCall(_)));
     }
@@ -491,7 +635,7 @@ mod tests {
     #[test]
     fn detached_consumer_at_halt_does_not_poison() {
         let mut mgr = manager(&TestCase::new());
-        let Err(error) = on_call_halt(&mut mgr, 1) else {
+        let Err(error) = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1)) else {
             panic!("expected a detached consumer");
         };
 
@@ -502,40 +646,41 @@ mod tests {
     #[test]
     fn call_halt_rejects_a_request() {
         let mut mgr = queued(&[(request(1), 512)]);
-        assert_transport_error(on_call_halt(&mut mgr, 1), "Unexpected G2H Request");
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
+
+        assert_transport_error(result, "Unexpected G2H Request");
     }
 
     #[test]
     fn missing_g2h_result_is_fatal() {
         let mut mgr = queued(&[]);
-        assert_transport_error(
-            on_call_halt(&mut mgr, 1),
-            "G2H has no guest function result",
-        );
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
+
+        assert_transport_error(result, "G2H has no guest function result");
     }
 
     #[test]
     fn call_halt_rejects_duplicate_results() {
         let mut mgr = queued(&[(response(1), 0), (response(1), 0)]);
-        assert_transport_error(
-            on_call_halt(&mut mgr, 1),
-            "more than one guest function result",
-        );
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
+
+        assert_transport_error(result, "more than one guest function result");
     }
 
     #[test]
     fn call_halt_rejects_a_mismatched_result() {
         let mut mgr = queued(&[(response(2), 0)]);
-        assert_transport_error(on_call_halt(&mut mgr, 1), "correlation ID mismatch");
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
+
+        assert_transport_error(result, "correlation ID mismatch");
     }
 
     #[test]
     fn call_halt_rejects_a_writable_result() {
         let mut mgr = queued(&[(response(1), 512)]);
-        assert_transport_error(
-            on_call_halt(&mut mgr, 1),
-            "result entry has writable buffers",
-        );
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
+
+        assert_transport_error(result, "result entry has writable buffers");
     }
 
     #[test]
@@ -543,8 +688,9 @@ mod tests {
         let mut records = MsgHeader::new(MsgKind::Stream, 0, 1, 1).as_bytes().to_vec();
         records.push(5); // Unknown record tag.
         let mut mgr = queued(&[(response(1), 0), (records, 0)]);
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
 
-        assert_transport_error(on_call_halt(&mut mgr, 1), "Invalid G2H stream message");
+        assert_transport_error(result, "Invalid G2H stream message");
     }
 
     #[cfg(feature = "streams")]
@@ -554,7 +700,10 @@ mod tests {
         let status = encode(PendingMessage::new_status(&mut guest, StatusFlags::READY).unwrap());
         let mut mgr = queued(&[(response(1), 0), (status, 0)]);
 
-        let result = on_call_halt(&mut mgr, 1).unwrap().into_inner().unwrap();
+        let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1))
+            .unwrap()
+            .into_inner()
+            .unwrap();
 
         assert_eq!(i32::from_value(result).unwrap(), 7);
         assert_eq!(mgr.mux.status(), StatusFlags::READY);
@@ -564,13 +713,17 @@ mod tests {
     #[test]
     fn progress_halt_rejects_a_request() {
         let mut mgr = queued(&[(request(1), 512)]);
-        assert_transport_error(drain_after_halt(&mut mgr, None), "Unexpected G2H Request");
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "Unexpected G2H Request");
     }
 
     #[cfg(feature = "streams")]
     #[test]
     fn progress_halt_rejects_a_response() {
         let mut mgr = queued(&[(response(1), 0)]);
-        assert_transport_error(drain_after_halt(&mut mgr, None), "Unexpected G2H Response");
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "Unexpected G2H Response");
     }
 }

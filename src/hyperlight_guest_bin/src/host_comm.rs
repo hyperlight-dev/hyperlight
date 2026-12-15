@@ -39,6 +39,19 @@ pub fn call_host<T: ValueTuple>(
     })
 }
 
+/// Queue a host call without waiting for a reply. A full queue can force a wait.
+///
+/// Success means the call is queued, not that it ran. The host runs posts in order
+/// and discards return values. A callback error fails the enclosing guest operation.
+pub fn post_host_function(function_name: &str, parameters: Values) -> Result<()> {
+    transport::with_ctx(|ctx| ctx.post_host_function(function_name, parameters))
+}
+
+/// Post typed arguments without waiting for a reply. See [`post_host_function`].
+pub fn post_host(function_name: impl AsRef<str>, args: impl ValueTuple) -> Result<()> {
+    post_host_function(function_name.as_ref(), args.into_value())
+}
+
 /// Print a message using the host's print function.
 pub fn print_output_with_host_print(function_call: FunctionCall) -> Result<Values> {
     if let Some(Value::String(message)) = function_call.parameters.into_iter().next() {

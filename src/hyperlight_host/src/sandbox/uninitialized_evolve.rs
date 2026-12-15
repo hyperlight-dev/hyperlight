@@ -159,14 +159,16 @@ mod tests {
     use std::sync::Arc;
 
     use hyperlight_common::flatbuffer_wrappers::function_types::Bytes;
-    use hyperlight_testing::simple_guest_as_pathbuf;
     use hyperlight_testing::tracing_subscriber::TracingSubscriber;
+    use hyperlight_testing::{rust_guest_as_pathbuf, simple_guest_as_pathbuf};
     use tracing_core::LevelFilter;
 
     use super::initialize_sandbox;
+    use crate::hypervisor::hyperlight_vm::{HyperlightVmError, InitializeError};
+    use crate::sandbox::dispatch::GuestRequestError;
     use crate::sandbox::snapshot::Snapshot;
     use crate::sandbox::uninitialized::GuestBinary;
-    use crate::{HyperlightError, SandboxBuilder, UninitializedSandbox};
+    use crate::{HyperlightError, Result, SandboxBuilder, UninitializedSandbox};
 
     #[test]
     fn test_evolve() {
@@ -216,11 +218,55 @@ mod tests {
         check_startup_host_call_and_log(SandboxBuilder::from_snapshot(Arc::new(snapshot)));
     }
 
+    /// No guest call should be needed to deliver startup posts.
+    fn check_startup_posts(builder: SandboxBuilder) {
+        let (send, recv) = std::sync::mpsc::channel();
+        let _sandbox = builder
+            .guest_log_level(LevelFilter::OFF)
+            .host_function("HostRecord", move |value: i32| send.send(value).unwrap())
+            .build()
+            .unwrap();
+
+        assert_eq!(recv.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn evolve_drains_startup_posts() {
+        let path = rust_guest_as_pathbuf("simpleguest-posts");
+        check_startup_posts(SandboxBuilder::from_file(path));
+    }
+
+    #[test]
+    fn pre_init_snapshot_drains_startup_posts() {
+        let path = rust_guest_as_pathbuf("simpleguest-posts");
+        let snapshot =
+            Snapshot::from_binary(GuestBinary::FilePath(path), Default::default()).unwrap();
+
+        check_startup_posts(SandboxBuilder::from_snapshot(Arc::new(snapshot)));
+    }
+
+    #[test]
+    fn failed_startup_post_aborts_initialization() {
+        let path = rust_guest_as_pathbuf("simpleguest-posts");
+        let result = SandboxBuilder::from_file(path)
+            .guest_log_level(LevelFilter::OFF)
+            .host_function("HostRecord", |_: i32| -> Result<()> {
+                Err(crate::new_error!("record failed"))
+            })
+            .build();
+
+        assert_matches!(
+            result,
+            Err(HyperlightError::HyperlightVmError(
+                HyperlightVmError::Initialize(InitializeError::GuestRequest(
+                    GuestRequestError::PostFailed(name, reason)
+                ))
+            )) if name == "HostRecord" && reason.contains("record failed")
+        );
+    }
+
     #[test]
     fn busy_registry_during_startup_fails_initialization() {
-        use crate::hypervisor::hyperlight_vm::{HyperlightVmError, InitializeError};
-        use crate::sandbox::dispatch::GuestRequestError;
-
         let path = simple_guest_as_pathbuf().with_file_name("simpleguest-initial-data");
         let sandbox = UninitializedSandbox::new(GuestBinary::FilePath(path), None).unwrap();
         let registry = sandbox.host_funcs.clone();

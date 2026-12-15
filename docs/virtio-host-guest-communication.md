@@ -28,10 +28,9 @@ transfer.
 Producer ownership describes who publishes descriptors. It does not always
 describe the direction in which payload bytes move.
 
-* **G2H** carries guest requests, guest function results, and logs. Guest
-  readable descriptors carry bytes to the host. A guest call to a host
-  function also includes writable descriptors in the same chain for the host
-  response.
+* **G2H** carries guest requests, posts, guest function results, logs and
+  stream records. Readable descriptors carry bytes to the host. A synchronous
+  host call also includes writable descriptors in the same chain for the reply.
 * **H2G** carries host requests to guest functions and internal control
   requests. The guest preposts writable buffers. The host fills and completes
   them before entering the VM.
@@ -80,7 +79,7 @@ when constructing rings and pools. Descriptor buffer addresses are GVAs.
   them available before it knows the next message size. Retained buffers
   grow the pool below the arena, as [Extra H2G slots](#extra-h2g-slots)
   describes.
-* **G2H** allocates buffers for guest requests, results, and logs. Small
+* **G2H** allocates buffers for guest requests, posts, results and logs. Small
   control messages can use 256-byte buffers, leaving larger buffers free
   for data.
 
@@ -214,12 +213,13 @@ Every logical message has this byte layout:
 covers the control data and never exceeds `payload_len`. The host reads it
 first so it can copy exactly the control data out of guest memory in one read
 before parsing. Request IDs are nonzero. Responses echo the request ID.
-Logs use ID zero.
+Posts, logs and stream records use ID zero.
 
 The active message kinds are:
 
 * `Request`
 * `Response`
+* `Post`
 * `Log`
 * `Stream` (requires the `streams` feature)
 
@@ -343,7 +343,7 @@ zero-copy receive path through `ByteChunks`. For example, consider one
   |                         |      run guest call   |
   |                         |                       |
   |<----------------------- G2H Response(cid) ------|
-  | poll after guest halt                           |
+  | drain G2H at wait or halt                       |
 ```
 
 The complete flow is:
@@ -355,8 +355,14 @@ The complete flow is:
 5. The guest polls completed H2G buffers, reconstructs the message, and
    invokes the registered guest function.
 6. The guest submits a G2H `Response` with the same correlation ID.
-7. The guest refills H2G and halts without notifying for the deferred response.
-8. The host polls G2H, decodes the result, and completes the chain.
+7. The guest flushes stream records and reports activity. It refills H2G
+   and halts.
+8. The host drains G2H at halt and returns the result.
+
+The response needs no notification. If the guest waits for queue space
+after publishing it, the host copies the result and completes its chain
+at the wait. It resumes the guest and keeps the result until halt.
+The entire call must produce exactly one matching response.
 
 ## Guest calls a host function
 
@@ -400,6 +406,23 @@ Logs use readable G2H chains without writable response capacity. Each log
 triggers a wait. The host acknowledges it before resuming the guest.
 A wait for queue space can find an empty queue and still resume the guest.
 Only `VmAction::Halt` ends the dispatch.
+
+## Guest posts a host call
+
+Use `hyperlight_guest_bin::host_comm::post_host("Record", 42_i32)` in Rust
+or `hl_post_host_function(&call)` in C when the guest needs no reply.
+A `Post` (`0x07`) carries a host `FunctionCall` with no declared return
+types. Its chain has no writable buffers.
+
+The guest queues the post without a VM exit. The sandbox runs posts in
+order at the next wait or halt, including during initialization and stream
+progress. If a post, result or STATUS record cannot fit while messages
+are in flight, the guest asks the host to drain the queue and retries once.
+
+Success means the post was queued. An abort or cancellation before the
+next drain can leave it unprocessed. The host discards return values.
+A missing or failing callback stops the drain and fails initialization
+or poisons the running sandbox.
 
 ## Buffer ownership
 
@@ -576,8 +599,8 @@ after guest halt.
 The mailbox reports initialization readiness without a G2H response.
 
 Before initialization, the host writes `InitPending`. The guest writes
-`InitComplete` after user initialization and trace flushing. The host reads
-the value after a successful guest halt. Queue cursors remain unchanged.
+`InitComplete` after user initialization and trace flushing. The host checks
+the value after a successful guest halt, then drains any queued posts.
 
 * `InitPending` (`0`) is a fatal incomplete initialization.
 * `InitComplete` (`1`) permits normal guest calls.
@@ -603,5 +626,6 @@ and VIRTIO feature negotiation are not supported.
 * Arena layout: [`src/hyperlight_common/src/layout.rs`](../src/hyperlight_common/src/layout.rs)
 * Guest transport: [`src/hyperlight_guest/src/transport`](../src/hyperlight_guest/src/transport)
 * Guest initialization: [`src/hyperlight_guest_bin/src/transport.rs`](../src/hyperlight_guest_bin/src/transport.rs)
+* Host G2H dispatch: [`src/hyperlight_host/src/sandbox/dispatch.rs`](../src/hyperlight_host/src/sandbox/dispatch.rs)
 * Host runtime transport: [`src/hyperlight_host/src/mem/mgr.rs`](../src/hyperlight_host/src/mem/mgr.rs)
 * Host validation and snapshots: [`src/hyperlight_host/src/mem/virtq`](../src/hyperlight_host/src/mem/virtq)

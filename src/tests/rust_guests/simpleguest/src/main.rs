@@ -44,7 +44,7 @@ use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
 use hyperlight_guest_bin::guest_function::register::register_function;
 use hyperlight_guest_bin::host_comm::{
-    call_host, call_host_function, print_output_with_host_print,
+    call_host, call_host_function, post_host, print_output_with_host_print,
 };
 use hyperlight_guest_bin::memory::malloc;
 use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
@@ -809,6 +809,15 @@ fn call_host_on_progress(start: FutureReader<()>) {
     });
 }
 
+/// Post a reader from a guest task once the host supplies its value.
+#[guest_function("PostFutureOnProgress")]
+fn post_future_on_progress(start: FutureReader<String>) -> FutureReader<()> {
+    future::produce(async move {
+        let value = start.await.map_err(stream_error)?;
+        post_host("HostKeepFuture", write_future(value)?)
+    })
+}
+
 /// Return a future of the number of bytes that `input` carries, copied out with `read` into a
 /// 4 KiB buffer.
 #[guest_function("CountStreamRead")]
@@ -1033,6 +1042,31 @@ fn log_and_call_host(count: u32) -> Result<i32> {
     }
 
     Ok(value)
+}
+
+/// Number the posts so the host can check delivery order.
+#[guest_function("PostHostCalls")]
+fn post_host_calls(count: i32) -> Result<()> {
+    for i in 0..count {
+        post_host("HostRecord", i)?;
+    }
+
+    Ok(())
+}
+
+/// The synchronous reply counts all calls, including the preceding posts.
+#[guest_function("PostHostCallsThenCallHost")]
+fn post_host_calls_then_call_host(count: i32) -> Result<i32> {
+    post_host_calls(count)?;
+    call_host::<i32>("HostRecord", count)
+}
+
+/// Starting a task requires a STATUS alongside the result.
+#[guest_function("PostHostCallsThenStartLocalTask")]
+fn post_host_calls_then_start_local_task(count: i32) -> Result<()> {
+    post_host_calls(count)?;
+    start_local_task();
+    Ok(())
 }
 
 static mut HEAP_PATTERN: Option<Vec<u8>> = None;

@@ -14,7 +14,7 @@ use hyperlight_common::func::ValueTuple;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition;
 use hyperlight_guest_bin::guest_function::register::GuestFunctionRegister;
-use hyperlight_guest_bin::host_comm::call_host_function;
+use hyperlight_guest_bin::host_comm::{call_host_function, post_host_function};
 
 use crate::error::take_guest_error;
 use crate::types::{FfiFunctionCall, FfiReturnValue, FfiValueType, OwnedFfiFunctionCall};
@@ -134,6 +134,25 @@ pub extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
     let result = call_host_function(&func_name, parameters, return_type.value_type().as_slice());
     // SAFETY: Single vCPU guest execution serializes access to this slot.
     let _ = unsafe { (&raw mut LAST_HOST_RESULT).replace(Some(result)) };
+}
+
+/// Queue a host call without a reply. The return type is ignored.
+/// Panics if the call cannot be queued.
+///
+/// # Safety
+/// The name must be a live NUL-terminated string. Parameter pointers must be valid
+/// for their declared lengths until this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hl_post_host_function(function_call: &FfiFunctionCall) {
+    // SAFETY: The caller keeps the name and parameter storage valid during the copies.
+    let (name, parameters) = unsafe {
+        (
+            function_call.copy_function_name(),
+            function_call.copy_parameters(),
+        )
+    };
+
+    post_host_function(&name, parameters).expect("Failed to post a host function call");
 }
 
 /// Retrieve the return value stashed by the last `hl_call_host_function`.
