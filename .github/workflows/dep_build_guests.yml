@@ -91,11 +91,9 @@ jobs:
             echo "directory=" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: hyperlight-dev/ci-setup-workflow@4d0ef39d68c7b35f36a2684cc2da969f85ebab69  # v2.3.2
+      - uses: hyperlight-dev/ci-setup-workflow@7c7edfb518d7a88655ba5f3568dde453c95aff1e  # v2.3.3
         with:
           additional-toolchain-directory: ${{ steps.guest-toolchain.outputs.directory }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # cargo-hyperlight builds a custom sysroot for the Hyperlight guest target.
       # rust-cache cleans "anything not a dependency" from target dirs, removing the sysroot.
