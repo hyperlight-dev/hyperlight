@@ -1,6 +1,6 @@
 ## Dockerfile for devcontainer
 
-FROM mcr.microsoft.com/devcontainers/base:bookworm AS base
+FROM mcr.microsoft.com/devcontainers/base:trixie AS base
 
 ARG USER=vscode
 ARG GROUP=vscode
@@ -25,7 +25,7 @@ RUN apt-get update \
         wget \
         musl-tools
 
-ARG LLVM_VERSION=18
+ARG LLVM_VERSION=23
 
 # Install llvm
 RUN wget https://apt.llvm.org/llvm.sh \

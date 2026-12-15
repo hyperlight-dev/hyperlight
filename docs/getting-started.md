@@ -1,3 +1,4 @@
+ 
 # Getting Started with Hyperlight
 
 This guide covers everything you need to start using Hyperlight in your own project.
@@ -67,13 +68,13 @@ Requires Windows 11 Pro/Enterprise/Education or Windows Server 2025 or later.
     ```sh
     wget https://apt.llvm.org/llvm.sh
     chmod +x llvm.sh
-    sudo ./llvm.sh 18
+    sudo ./llvm.sh 23
     ```
 
-    The LLVM binaries are installed to `/usr/lib/llvm-18/bin/`. You may want to add this to your PATH:
+    The LLVM binaries are installed to `/usr/lib/llvm-23/bin/`. You may want to add this to your PATH:
 
     ```sh
-    echo 'export PATH=/usr/lib/llvm-18/bin:$PATH' >> ~/.bashrc
+    echo 'export PATH=/usr/lib/llvm-23/bin:$PATH' >> ~/.bashrc
     source ~/.bashrc
     ```
 
@@ -89,9 +90,37 @@ Requires Windows 11 Pro/Enterprise/Education or Windows Server 2025 or later.
 
 3. If building guest binaries, install clang:
 
-    ```sh
-    sudo dnf install clang
-    ```
+```bash
+        LLVM_VERSION="23.1.7"  
+        # x86_64 
+        LLVM_SHA256="18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78"
+        # aarch64
+        LLVM_SHA256="66cef051e42dd9b131130495079886549a51c6c03766636a7ec3d505c04ff153"
+        case "$(uname -m)" in
+        x86_64) LLVM_ARCH=X64 ;;
+        aarch64) LLVM_ARCH=ARM64 ;;
+        esac
+        
+        LLVM_PREFIX=/opt/llvm
+        export LIBCLANG_PATH="$LLVM_PREFIX/lib"
+        LLVM_TEMP=$(mktemp -d)
+        LLVM_ARCHIVE="LLVM-${LLVM_VERSION}-Linux-${LLVM_ARCH}.tar.xz"
+        LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/${LLVM_ARCHIVE}"
+        curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail \
+        "$LLVM_URL" -o "$LLVM_TEMP/llvm.tar.xz"
+        echo "$LLVM_SHA256  $LLVM_TEMP/llvm.tar.xz" | sha256sum --check --strict
+        mkdir -p "$LLVM_PREFIX"
+        tar -xJf "$LLVM_TEMP/llvm.tar.xz" -C "$LLVM_PREFIX" --strip-components=1
+        
+        for tool in clang clang++ clang-format clang-tidy clangd ld.lld lld llvm-ar llvm-config llvm-objcopy llvm-objdump llvm-readelf; do
+        ln -sfn "$LLVM_PREFIX/bin/$tool" "/usr/local/bin/$tool"
+        if [[ "$tool" != lld ]]; then
+            "$LLVM_PREFIX/bin/$tool" --version
+        fi
+        done  
+        rm -rf "$LLVM_TEMP
+   ```
+            
 
 ### WSL2
 
