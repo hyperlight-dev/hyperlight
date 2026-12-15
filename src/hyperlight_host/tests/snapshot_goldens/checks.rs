@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hyperlight_host::sandbox::snapshot::{OciTag, Snapshot};
-use hyperlight_host::{HostFunctions, Sandbox, SandboxBuilder};
+use hyperlight_host::{HostFunctions, HyperlightError, Sandbox, SandboxBuilder};
 
 use crate::fixtures::{CALL_COUNTER_BUMP, HEAP_PATTERN_LEN, register_host_echo_fns};
 
@@ -92,7 +92,31 @@ pub(crate) const CHECKS: &[Check] = &[
         since_abi_major: 1,
         run: chained_snapshot,
     },
+    Check {
+        name: "guest_status",
+        since_abi_major: 15,
+        run: guest_status,
+    },
 ];
+
+/// A task local to the restored guest gates capture through STATUS alone.
+fn guest_status(golden: &GoldenTest) -> Result<(), String> {
+    let mut sbox = golden.load_sandbox()?;
+    sbox.call::<()>("StartLocalTask", ())
+        .map_err(|e| format!("StartLocalTask: {e}"))?;
+
+    match sbox.snapshot() {
+        Err(HyperlightError::StreamsActive) => {}
+        Err(e) => return Err(format!("snapshot with a live task: {e}")),
+        Ok(_) => return Err("snapshot accepted a live guest task".into()),
+    }
+
+    sbox.call::<()>("StopLocalTask", ())
+        .map_err(|e| format!("StopLocalTask: {e}"))?;
+    sbox.snapshot()
+        .map_err(|e| format!("snapshot after the task stopped: {e}"))?;
+    Ok(())
+}
 
 /// Captured BSS restores exactly: `COUNTER == CALL_COUNTER_BUMP`.
 /// Covers the dispatch convention, sregs apply, page-table

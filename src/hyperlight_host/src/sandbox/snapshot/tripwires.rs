@@ -19,7 +19,7 @@ use super::file::{
     MT_CONFIG_CURRENT, MT_SNAPSHOT_CURRENT, OCI_LAYOUT_VERSION, SNAPSHOT_ABI_VERSION,
 };
 
-const EXPECTED_ABI_VERSION: u32 = 14;
+const EXPECTED_ABI_VERSION: u32 = 15;
 const EXPECTED_MT_CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v8+json";
 const EXPECTED_MT_SNAPSHOT: &str = "application/vnd.hyperlight.snapshot.memory.v2";
 const EXPECTED_OCI_LAYOUT_VERSION: &str = "1.0.0";
@@ -69,20 +69,21 @@ const _: () = {
 };
 
 const _: () = {
-    use hyperlight_common::transport::MsgKind;
+    use hyperlight_common::transport::{MsgKind, StatusFlags};
 
     abi_assert!(MsgKind::Request as u8 == 0x01);
     abi_assert!(MsgKind::Response as u8 == 0x02);
     abi_assert!(MsgKind::Stream as u8 == 0x03);
     abi_assert!(MsgKind::Log as u8 == 0x06);
     abi_assert!(MsgKind::Post as u8 == 0x07);
+    abi_assert!(MsgKind::Status as u8 == 0x08);
+    abi_assert!(StatusFlags::READY.bits() == 0x01);
+    abi_assert!(StatusFlags::ACTIVE.bits() == 0x02);
 };
 
 const _: () = {
-    use hyperlight_common::stream::{MAX_STREAMS, MAX_TRANSFERS, StatusFlags};
+    use hyperlight_common::stream::{MAX_STREAMS, MAX_TRANSFERS};
 
-    abi_assert!(StatusFlags::READY.bits() == 0x01);
-    abi_assert!(StatusFlags::ACTIVE.bits() == 0x02);
     abi_assert!(MAX_STREAMS == 16);
     abi_assert!(MAX_TRANSFERS == 16);
 };

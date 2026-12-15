@@ -10,24 +10,11 @@
 use alloc::vec::Vec;
 use core::mem;
 
-use bitflags::bitflags;
 use postcard as wire;
-use serde::de::{Error as _, Unexpected};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
+use super::StreamId;
 use super::error::ProtocolError;
-use super::{Side, StreamId};
-
-bitflags! {
-    /// Guest activity reported by STATUS.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub struct StatusFlags: u8 {
-        /// The guest has work for a progress turn.
-        const READY = 1 << 0;
-        /// The guest holds stream state, tasks, or callbacks.
-        const ACTIVE = 1 << 1;
-    }
-}
 
 /// A stream record.
 ///
@@ -44,8 +31,6 @@ pub enum Record {
     /// The writer of `sid` closed, or aborted when `aborted` is set. No DATA
     /// follows. Sent to the reader's side.
     End { sid: StreamId, aborted: bool },
-    /// Guest activity in `flags`. Sent to the host.
-    Status { flags: StatusFlags },
 }
 
 impl Record {
@@ -59,13 +44,12 @@ impl Record {
 
     /// Check the fields that decoding accepts unchecked.
     ///
-    /// CREDIT and DATA carry 1 to `window` bytes. Only the host receives
-    /// STATUS. Checks that need stream state run when the record is applied.
-    fn is_valid(&self, recv: Side, window: usize) -> bool {
+    /// CREDIT and DATA carry 1 to `window` bytes. Checks that need stream
+    /// state run when the record is applied.
+    fn is_valid(&self, window: usize) -> bool {
         match *self {
             Self::Credit { bytes, .. } => (1..=window).contains(&(bytes as usize)),
             Self::Data { len, .. } => (1..=window).contains(&(len as usize)),
-            Self::Status { .. } => recv == Side::Host,
             Self::CloseReader { .. } | Self::End { .. } => true,
         }
     }
@@ -111,27 +95,21 @@ impl<'a> BatchEncoder<'a> {
 /// - Records are flat `Copy` values, so decoding allocates nothing and its
 ///   stack depth is fixed.
 /// - Decoding rejects truncated records, unknown tags, sids with a zero index,
-///   CREDIT and DATA lengths outside 1 to `window`, END flags that are not
-///   booleans, unknown STATUS bits, and STATUS sent to the guest.
+///   CREDIT and DATA lengths outside 1 to `window`, and END flags that are
+///   not booleans.
 pub(crate) struct BatchDecoder<'a> {
     rest: &'a [u8],
-    recv: Side,
     window: usize,
 }
 
 impl<'a> BatchDecoder<'a> {
-    /// Decode `cntl` for the `recv` side, whose streams have a `window` byte
-    /// window.
-    pub(crate) fn new(cntl: &'a [u8], recv: Side, window: usize) -> Result<Self, ProtocolError> {
+    /// Decode `cntl` with the session's stream window.
+    pub(crate) fn new(cntl: &'a [u8], window: usize) -> Result<Self, ProtocolError> {
         if cntl.is_empty() {
             return Err(ProtocolError::EmptyBatch);
         }
 
-        Ok(Self {
-            rest: cntl,
-            recv,
-            window,
-        })
+        Ok(Self { rest: cntl, window })
     }
 
     /// Decode the next record and check its fields.
@@ -143,7 +121,7 @@ impl<'a> BatchDecoder<'a> {
         let bytes = mem::take(&mut self.rest);
         let (rec, rest): (Record, _) = wire::take_from_bytes(bytes)?;
 
-        if !rec.is_valid(self.recv, self.window) {
+        if !rec.is_valid(self.window) {
             let b = bytes.first().copied().unwrap_or_default();
             return Err(ProtocolError::Malformed(b));
         }
@@ -161,30 +139,13 @@ impl Iterator for BatchDecoder<'_> {
     }
 }
 
-impl Serialize for StatusFlags {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(self.bits())
-    }
-}
-
-impl<'de> Deserialize<'de> for StatusFlags {
-    /// Rejects unknown bits.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bits = u8::deserialize(deserializer)?;
-
-        Self::from_bits(bits).ok_or_else(|| {
-            D::Error::invalid_value(Unexpected::Unsigned(bits.into()), &"known STATUS flags")
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
     use core::assert_matches;
 
     use super::*;
-    use crate::stream::DEFAULT_WINDOW;
+    use crate::stream::{DEFAULT_WINDOW, Side};
 
     const WINDOW: usize = DEFAULT_WINDOW.get() as usize;
     const SID: StreamId = StreamId::new(Side::Guest, 1).unwrap();
@@ -202,22 +163,19 @@ mod tests {
     }
 
     /// Decode the first record of `cntl`.
-    fn decode(cntl: &[u8], recv: Side) -> Result<Record, ProtocolError> {
-        BatchDecoder::new(cntl, recv, WINDOW)?.decode()
+    fn decode(cntl: &[u8]) -> Result<Record, ProtocolError> {
+        BatchDecoder::new(cntl, WINDOW)?.decode()
     }
 
     #[test]
     fn records_round_trip() {
-        let records: [Record; 6] = [
+        let records = [
             Record::CloseReader { sid: SID },
             Record::Data { sid: SID, len: 300 },
             END,
             Record::End {
                 sid: SID,
                 aborted: true,
-            },
-            Record::Status {
-                flags: StatusFlags::READY | StatusFlags::ACTIVE,
             },
             Record::Credit {
                 sid: SID,
@@ -226,12 +184,11 @@ mod tests {
         ];
 
         // Changing these bytes changes the wire format and needs a snapshot ABI bump.
-        let wire_reps: [&[u8]; 6] = [
+        let wire_reps: [&[u8]; 5] = [
             &[1, 3],
             &[2, 3, 0xac, 2],
             &[3, 3, 0],
             &[3, 3, 1],
-            &[4, 3],
             &[0, 3, 0xac, 2],
         ];
 
@@ -250,9 +207,7 @@ mod tests {
         let control = batch.finish().unwrap();
         assert_eq!(control, wire);
 
-        let decoded: Vec<_> = BatchDecoder::new(control, Side::Host, WINDOW)
-            .unwrap()
-            .collect();
+        let decoded: Vec<_> = BatchDecoder::new(control, WINDOW).unwrap().collect();
 
         assert_eq!(decoded, records.map(Ok));
     }
@@ -262,13 +217,11 @@ mod tests {
         let mut cntl = encode(END);
         cntl.push(0);
 
-        let records: Vec<_> = BatchDecoder::new(&cntl, Side::Guest, WINDOW)
-            .unwrap()
-            .collect();
+        let records: Vec<_> = BatchDecoder::new(&cntl, WINDOW).unwrap().collect();
 
         assert_eq!(records, [Ok(END), Err(TRUNCATED)]);
         assert_eq!(
-            BatchDecoder::new(&[], Side::Guest, WINDOW).err(),
+            BatchDecoder::new(&[], WINDOW).err(),
             Some(ProtocolError::EmptyBatch)
         );
         // A new encoder starts empty in a reused buffer.
@@ -281,16 +234,14 @@ mod tests {
         let mut batch = BatchEncoder::new(&mut buf);
 
         batch.push(END);
-        batch.push(Record::Status {
-            flags: StatusFlags::READY,
-        });
+        batch.push(Record::Data { sid: SID, len: 0 });
         batch.push(END);
 
         let cntl = batch.finish().unwrap();
-        let mut records = BatchDecoder::new(cntl, Side::Guest, WINDOW).unwrap();
+        let mut records = BatchDecoder::new(cntl, WINDOW).unwrap();
 
         assert_eq!(records.next(), Some(Ok(END)));
-        assert_eq!(records.next(), Some(Err(ProtocolError::Malformed(4))));
+        assert_eq!(records.next(), Some(Err(ProtocolError::Malformed(2))));
         assert_eq!(records.next(), None);
     }
 
@@ -299,7 +250,7 @@ mod tests {
         let record = encode(Record::Data { sid: SID, len: 300 });
 
         for len in 1..record.len() {
-            assert_eq!(decode(&record[..len], Side::Host), Err(TRUNCATED));
+            assert_eq!(decode(&record[..len]), Err(TRUNCATED));
         }
     }
 
@@ -308,9 +259,9 @@ mod tests {
         use ProtocolError::{Malformed, SerdeError};
         use wire::Error::{DeserializeBadBool, DeserializeBadVarint, SerdeDeCustom};
 
-        let cases: [&[u8]; 12] = [
+        let cases: [&[u8]; 11] = [
             // Unknown tag.
-            &[5],
+            &[4, 3],
             // Stream IDs with a zero index.
             &[0, 0, 1],
             &[0, 1, 1],
@@ -326,8 +277,6 @@ mod tests {
             &[0, 3, 0xff, 0xff, 0xff, 0xff, 0x7f],
             // An END flag that is not a bool.
             &[3, 3, 2],
-            // An unknown STATUS bit.
-            &[4, 4],
         ];
 
         let errors = [
@@ -342,24 +291,10 @@ mod tests {
             Malformed(2),
             SerdeError(DeserializeBadVarint),
             SerdeError(DeserializeBadBool),
-            SerdeError(SerdeDeCustom),
         ];
 
         for (record, error) in cases.into_iter().zip(errors) {
-            assert_eq!(decode(record, Side::Host), Err(error), "{record:?}");
+            assert_eq!(decode(record), Err(error), "{record:?}");
         }
-    }
-
-    #[test]
-    fn host_only_records_reject_guest_receivers() {
-        let status = encode(Record::Status {
-            flags: StatusFlags::READY,
-        });
-
-        assert!(decode(&status, Side::Host).is_ok());
-        assert_eq!(
-            decode(&status, Side::Guest),
-            Err(ProtocolError::Malformed(4))
-        );
     }
 }

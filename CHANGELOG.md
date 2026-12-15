@@ -32,7 +32,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 * **Breaking:** Exhaustive matches on `hyperlight_common::transport::MsgKind`
-  must handle `Post`. Guests that post calls require a host that supports it.
+  must handle `Post` and `Status`. Guests that post calls require a host that
+  supports it.
+* **Breaking:** `MsgKind::Status` replaces `stream::Record::Status`. Import
+  `StatusFlags` from `hyperlight_common::transport`. The transport tracks
+  guest activity without `Mux::status` or `PendingMessage::new_status`.
 * Guest results and stream records can use the entire G2H queue. Activity
   reports no longer need a reserved descriptor or buffer.
 * **Breaking:** `hyperlight_common::outb::VmAction::Wait` replaces
@@ -66,7 +70,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Guest function calls with `VecBytes` or `ByteChunks` arguments can use every posted H2G buffer. The host no longer keeps one spare for a later call to release retained values, since the guest reposts its buffers after every turn.
 * **Breaking:** `VirtqConsumer::poll_batch` no longer takes `keep_avail`. Call `poll_batch(count, max_recv_len)`. To leave `n` chains available, check `avail_count() >= count + n` first.
 * Guest stream reads use H2G slots directly for DATA records larger than 128 bytes.
-* **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
+* **Breaking:** Snapshots use ABI 15 and config v8. Rebuild guests and
+  regenerate existing snapshots. Calls encode ordered return types, results
+  encode a value count, and guest activity uses a standalone message.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.

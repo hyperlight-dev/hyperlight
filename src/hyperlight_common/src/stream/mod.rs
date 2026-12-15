@@ -26,7 +26,7 @@ pub use error::{ProtocolError, StreamError};
 pub use id::StreamId;
 pub use mux::Mux;
 pub use producer::producer;
-pub use record::{BatchEncoder, Record, StatusFlags};
+pub use record::{BatchEncoder, Record};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 

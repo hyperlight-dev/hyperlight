@@ -8,7 +8,7 @@ pub use NoopMux as Mux;
 use bytes::Bytes;
 use smallvec::SmallVec;
 
-use super::{ProtocolError, Record, Side, StatusFlags, StreamReader, Transfer, Transfers};
+use super::{ProtocolError, Record, Side, StreamReader, Transfer, Transfers};
 use crate::flatbuffer_wrappers::ExternalValueSource;
 
 /// A call-only mux. It has no stream state and rejects transfers in either direction.
@@ -30,9 +30,9 @@ impl NoopMux {
         false
     }
 
-    /// A call-only peer has no activity to report.
-    pub fn status(&self) -> StatusFlags {
-        StatusFlags::empty()
+    /// A call-only peer never needs a stream flush.
+    pub fn needs_progress(&self) -> bool {
+        false
     }
 
     /// A call-only peer has no streams to end.
@@ -80,10 +80,6 @@ impl NoopMux {
         _: &mut SmallVec<[Record; 8]>,
         _: &mut SmallVec<[Bytes; 4]>,
     ) {
-    }
-
-    pub(crate) fn pending_status(&self, _: StatusFlags) -> Option<Record> {
-        None
     }
 
     pub(crate) fn commit_records(&mut self, _: SmallVec<[Record; 8]>) {}
@@ -186,19 +182,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_peer_status() {
+    fn rejects_stream_records() {
         let mut mux = NoopMux::new(Side::Host, DEFAULT_WINDOW);
-        // STATUS(ACTIVE) is valid for a host that supports streams.
+        // CLOSE_READER for host stream 1.
         assert_eq!(
-            mux.recv_records(&[4, 2], &mut Segments::default()),
+            mux.recv_records(&[1, 2], &mut Segments::default()),
             Err(ProtocolError::Disabled)
         );
     }
 
     #[test]
-    fn does_not_publish_guest_activity() {
+    fn has_no_stream_work() {
         let mut mux = NoopMux::new(Side::Guest, DEFAULT_WINDOW);
-        assert!(PendingMessage::new_status(&mut mux, StatusFlags::ACTIVE).is_none());
+        assert!(!mux.needs_progress());
         assert!(PendingMessage::next_stream(&mut mux, 4096).is_none());
     }
 }
