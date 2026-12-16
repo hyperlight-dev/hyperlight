@@ -8,14 +8,12 @@ use std::io::{IsTerminal, Write};
 use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::host_function_definition::HostFunctionDefinition;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
-use rand::TryRng;
-use rand::rngs::SysRng;
 use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
 use tracing::{Span, instrument};
 
 use crate::HyperlightError::HostFunctionNotFound;
+use crate::Result;
 use crate::func::host_functions::TypeErasedHostFunction;
-use crate::{Result, new_error};
 
 #[derive(Default)]
 /// A Wrapper around details of functions exposed by the Host
@@ -29,8 +27,7 @@ pub struct FunctionRegistry {
 ///
 /// [`HostFunctions::default`] registers `HostPrint`, matching
 /// [`crate::SandboxBuilder`]. [`HostFunctions::empty`] starts with an empty
-/// registry. Libc guests can add `HostGetEntropy` with
-/// [`Self::with_host_getentropy`].
+/// registry.
 ///
 /// Add additional host functions via the
 /// [`crate::func::Registerable`] trait.
@@ -60,12 +57,6 @@ impl HostFunctions {
         Self(FunctionRegistry::default())
     }
 
-    /// Register `HostGetEntropy` for libc guests that need host OS entropy.
-    pub fn with_host_getentropy(mut self) -> Self {
-        self.0.register_default_host_getentropy();
-        self
-    }
-
     pub(crate) fn into_iter(self) -> impl Iterator<Item = (String, FunctionEntry)> {
         self.0.functions_map.into_iter()
     }
@@ -89,8 +80,7 @@ impl Default for HostFunctions {
     /// with `SandboxBuilder::from_snapshot(snap).build()` without registering
     /// anything else.
     ///
-    /// Use [`Self::with_host_getentropy`] for libc host entropy, or
-    /// [`HostFunctions::empty`] for an empty registry.
+    /// Use [`HostFunctions::empty`] for an empty registry.
     fn default() -> Self {
         Self(FunctionRegistry::with_default_host_print())
     }
@@ -153,19 +143,6 @@ impl FunctionRegistry {
         registry
     }
 
-    fn register_default_host_getentropy(&mut self) {
-        use crate::func::ValueTuple;
-        use crate::func::host_functions::HostFunction;
-
-        let hf: HostFunction<Vec<u8>, (i32,)> = default_entropy_func.into();
-        let entry = FunctionEntry {
-            function: hf.into(),
-            parameter_types: <(i32,)>::TYPES,
-            return_types: <Vec<u8> as ValueTuple>::TYPES,
-        };
-        self.register_host_function("HostGetEntropy".to_string(), entry);
-    }
-
     /// Assuming a host function called `"HostPrint"` exists, and takes a
     /// single string parameter, call it with the given `msg` parameter.
     ///
@@ -207,19 +184,6 @@ impl FunctionRegistry {
     }
 }
 
-#[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
-fn default_entropy_func(len: i32) -> Result<Vec<u8>> {
-    let len = usize::try_from(len)
-        .ok()
-        .filter(|&len| len <= 256)
-        .ok_or_else(|| new_error!("HostGetEntropy length must be between 0 and 256"))?;
-    let mut bytes = vec![0; len];
-    SysRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|error| new_error!("Host OS entropy failed: {error}"))?;
-    Ok(bytes)
-}
-
 /// The default writer function is to write to stdout with green text.
 #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
 fn default_writer_func(s: String) -> Result<i32> {
@@ -236,39 +200,6 @@ fn default_writer_func(s: String) -> Result<i32> {
             stdout.write_all(s.as_bytes())?;
             stdout.reset()?;
             Ok(s.len() as i32)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::func::ValueTuple;
-
-    #[test]
-    fn host_entropy_rejects_out_of_range_lengths() {
-        let registry = FunctionRegistry::with_default_host_print();
-        let registry = HostFunctions(registry).with_host_getentropy().into_inner();
-        for len in [i32::MIN, -1, 257, i32::MAX] {
-            assert!(
-                registry
-                    .call_host_function("HostGetEntropy", smallvec![Value::Int(len)])
-                    .is_err(),
-                "accepted invalid entropy length {len}"
-            );
-        }
-    }
-
-    #[test]
-    fn host_entropy_fills_requested_lengths() {
-        let registry = FunctionRegistry::with_default_host_print();
-        let registry = HostFunctions(registry).with_host_getentropy().into_inner();
-        for len in [0, 1, 7, 8, 9, 255, 256] {
-            let result = registry
-                .call_host_function("HostGetEntropy", smallvec![Value::Int(len)])
-                .unwrap();
-            let bytes = Vec::<u8>::from_value(result).unwrap();
-            assert_eq!(bytes.len(), len as usize);
         }
     }
 }

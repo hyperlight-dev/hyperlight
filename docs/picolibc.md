@@ -44,20 +44,27 @@ component is always zero.
 `hyperlight-libc` provides `getentropy()` for requests up to 256 bytes.
 It uses `RDRAND` on x86-64 and `RNDR` on AArch64 after checking guest-visible
 CPU features. Each word gets at most ten attempts. Missing hardware or exhausted
-retries fall back to the host OS cryptographic RNG through `HostGetEntropy`.
-A consumer enables host fallback with `SandboxBuilder::host_getentropy()`.
-The host function is not registered by default. If hardware entropy fails and
-the fallback is absent, `getentropy()` returns `EIO`. `HostGetEntropy` accepts a
-byte count from 0 to 256. The host validates it before allocation, and no guest
-pointers cross the interface.
-`getentropy` keeps no entropy pool or PRNG state. Snapshots still capture
-randomness retained by guest applications.
+retries call the optional `HostGetEntropy` host function. Hyperlight provides no
+host implementation or registration helper. Consumers can register
+`HostGetEntropy` through `SandboxBuilder::host_function` with the signature
+`FnMut(i32) -> Result<Vec<u8>>`. Implementations must validate the requested count
+is between 0 and 256 and return exactly that many cryptographically secure bytes.
+No guest pointers cross the interface. The guest rejects responses with the
+wrong length. A missing function or failed host call returns `EIO`.
 
 Success fills the entire buffer, preserves errno, and returns 0.
 Host-call or host RNG failures return -1 with `EIO`.
 Requests over 256 bytes fail with `EIO`.
 A null buffer with nonzero length fails with `EFAULT`. Zero-length requests
 succeed. Errors leave the buffer unchanged.
+
+Picolibc's `arc4random()` and `arc4random_buf()` use `getentropy()` to seed their
+ChaCha generator. `hyperlight-guest-bin` supplies the `arc4random_abort` hook to
+abort with an entropy failure message if seeding fails. Its
+`arc4random_fork_detect` hook uses the existing libc reseed request to reseed
+before returning buffered bytes after snapshot restore, including persisted
+snapshots and cloned instances. The snapshot contains the generator state and
+any randomness already retained by the application.
 
 ## Build Configuration
 

@@ -34,6 +34,29 @@ int next_random(void) { return rand(); }
 
 long next_random_long(void) { return random(); }
 
+const char *next_arc4random(void) {
+  unsigned char bytes[32];
+  static char encoded[65];
+  const char *hex = "0123456789abcdef";
+  uint32_t word = arc4random();
+  memcpy(bytes, &word, sizeof(word));
+  arc4random_buf(bytes + sizeof(word), sizeof(bytes) - sizeof(word));
+  for (size_t i = 0; i < sizeof(bytes); ++i) {
+    encoded[2 * i] = hex[bytes[i] >> 4];
+    encoded[2 * i + 1] = hex[bytes[i] & 15];
+  }
+  encoded[64] = '\0';
+  return encoded;
+}
+
+extern void arc4random_abort(void);
+
+int check_arc4random_abort(void) {
+  arc4random_abort();
+  assert(0);
+  return 0;
+}
+
 hl_ReturnValue *set_byte_array_to_zero(const hl_FunctionCall* params) {
   hl_Vec input = params->parameters[0].value.VecBytes;
   uint8_t *x = malloc(input.len);
@@ -536,6 +559,8 @@ HYPERLIGHT_WRAP_FUNCTION(print_output, Int, 1, String)
 HYPERLIGHT_WRAP_FUNCTION(check_libc_stubs, Int, 0)
 HYPERLIGHT_WRAP_FUNCTION(has_hardware_entropy, Bool, 0)
 HYPERLIGHT_WRAP_FUNCTION(check_getentropy, Bool, 0)
+HYPERLIGHT_WRAP_FUNCTION(next_arc4random, String, 0)
+HYPERLIGHT_WRAP_FUNCTION(check_arc4random_abort, Int, 0)
 HYPERLIGHT_WRAP_FUNCTION(check_host_getentropy, Int, 1, Bool)
 HYPERLIGHT_WRAP_FUNCTION(stack_allocate, Int, 1, Int)
 HYPERLIGHT_WRAP_FUNCTION(stack_overflow, Int, 1, Int)
@@ -582,6 +607,8 @@ void hyperlight_main(void)
     HYPERLIGHT_REGISTER_FUNCTION("CheckLibcStubs", check_libc_stubs);
     HYPERLIGHT_REGISTER_FUNCTION("HasHardwareEntropy", has_hardware_entropy);
     HYPERLIGHT_REGISTER_FUNCTION("CheckGetentropy", check_getentropy);
+    HYPERLIGHT_REGISTER_FUNCTION("NextArc4random", next_arc4random);
+    HYPERLIGHT_REGISTER_FUNCTION("CheckArc4randomAbort", check_arc4random_abort);
     HYPERLIGHT_REGISTER_FUNCTION("CheckHostGetentropy", check_host_getentropy);
     HYPERLIGHT_REGISTER_FUNCTION("StackAllocate", stack_allocate);
     HYPERLIGHT_REGISTER_FUNCTION("StackOverflow", stack_overflow);

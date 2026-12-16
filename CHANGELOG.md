@@ -7,8 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 * Add an aarch64 devcontainer image. Both architectures run Hyperlight tests before publication.
 * Add guest libc `getentropy` backed by `RDRAND` on x86-64 and `RNDR` on
-  AArch64, with an opt-in host OS cryptographic RNG fallback through
-  `HostGetEntropy`.
+  AArch64, with an optional consumer-provided `HostGetEntropy` fallback.
+  Picolibc's `arc4random` aborts on entropy failure and reseeds after snapshot
+  restore.
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.

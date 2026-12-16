@@ -9,6 +9,8 @@ use hyperlight_host::sandbox::SandboxConfiguration;
 #[allow(deprecated)]
 use hyperlight_host::{GuestBinary, Sandbox, SandboxBuilder, UninitializedSandbox};
 use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
+use rand::TryRng;
+use rand::rngs::SysRng;
 
 /// Returns the path to the Rust simple guest binary.
 fn rust_guest_path() -> PathBuf {
@@ -26,6 +28,20 @@ fn c_guest_has_hardware_entropy() -> bool {
         sandbox.call("HasHardwareEntropy", ()).unwrap()
     });
     *HAS_HARDWARE_ENTROPY
+}
+
+pub fn with_test_entropy(builder: SandboxBuilder) -> SandboxBuilder {
+    builder.host_function("HostGetEntropy", |len: i32| {
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= 256)
+            .ok_or_else(|| hyperlight_host::new_error!("invalid entropy length"))?;
+        let mut bytes = vec![0; len];
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|error| hyperlight_host::new_error!("test entropy failed: {error}"))?;
+        Ok::<_, hyperlight_host::HyperlightError>(bytes)
+    })
 }
 
 // =============================================================================
@@ -97,7 +113,7 @@ where
     let builder = if c_guest_has_hardware_entropy() {
         builder
     } else {
-        builder.host_getentropy()
+        with_test_entropy(builder)
     };
     configure(builder).build().unwrap()
 }

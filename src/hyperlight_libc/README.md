@@ -53,6 +53,11 @@ Required stubs include:
 | `_exit` | Terminate the program |
 | `lseek` | Seek in file (can return `ENOSYS` for basic stdio support) |
 | `close` | Close file descriptor |
+| `hyperlight_getentropy` | Optional host entropy bridge. See [Entropy](../../docs/picolibc.md#entropy) |
+
+`hyperlight-guest-bin` also supplies picolibc's `arc4random_abort` and
+`arc4random_fork_detect` hooks. Independent runtimes must abort on entropy failure
+and detect cloned or restored PRNG state before returning random bytes.
 
 ### Example Stub Implementation
 

@@ -46,8 +46,7 @@ impl Source {
 /// chain the settings you need, then call [`SandboxBuilder::build`]. Every
 /// setting has a default, so a builder with no adjustments is valid.
 ///
-/// `HostPrint` is registered for guest stdout by default. Call
-/// [`Self::host_getentropy`] for libc guests that need host OS entropy.
+/// `HostPrint` is registered for guest stdout by default.
 ///
 /// # Examples
 ///
@@ -299,16 +298,6 @@ impl SandboxBuilder {
     /// and will be called when the guest wants to print output.
     pub fn host_print(self, print_func: impl Into<HostFunction<i32, (String,)>>) -> Self {
         self.host_function("HostPrint", print_func)
-    }
-
-    /// Registers the default `HostGetEntropy` function for libc guests.
-    ///
-    /// This is a fallback to the host OS cryptographic RNG for libc guests
-    /// when hardware entropy is unavailable and is only required if a guest requires
-    /// the libc function getentropy AND the guest does not have access to hardware entropy.
-    pub fn host_getentropy(mut self) -> Self {
-        self.host_funcs = self.host_funcs.with_host_getentropy();
-        self
     }
 
     /// Registers every host function in `host_funcs`.
