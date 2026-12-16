@@ -133,3 +133,11 @@ Run `just build` for the host and `just guests` for the guests. The guest recipe
 change directories so rustup selects the guest toolchain. A `cargo --manifest-path`
 argument alone does not select a toolchain. Run direct guest Cargo commands from
 the guest directory.
+
+### Devcontainer
+
+The devcontainer image supports x86_64 and aarch64 Linux.
+Changes to its configuration or Rust toolchain pins build the full image and run
+`just guests`, `just build`, and `just test` on native KVM runners for both
+architectures. The tests run as the container's default user.
+The `main` and `latest` image tags are published only after both architectures pass.

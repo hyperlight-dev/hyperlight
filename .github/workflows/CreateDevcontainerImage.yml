@@ -1,17 +1,28 @@
 name: Create and publish devcontainer Docker image
 
 on:
+  pull_request:
+    branches:
+      - "main"
+    paths:
+      - ".devcontainer/**"
+      - ".github/workflows/CreateDevcontainerImage.yml"
+      - "rust-toolchain.toml"
+      - "src/tests/rust_guests/rust-toolchain.toml"
+      - "src/hyperlight_guest_capi/rust-toolchain.toml"
   push:
     branches:
       - "main"
     paths:
-      - ".devcontainer/Dockerfile"
+      - ".devcontainer/**"
       - ".github/workflows/CreateDevcontainerImage.yml"
       - "rust-toolchain.toml"
       - "src/tests/rust_guests/rust-toolchain.toml"
       - "src/hyperlight_guest_capi/rust-toolchain.toml"
 
-# Defines two custom environment variables for the workflow. These are used for the Container registry domain, and a name for the Docker image that this workflow builds.
+permissions:
+  contents: read
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}-devcontainer
@@ -19,18 +30,30 @@ env:
   GROUP: vscode
   LLVM_VERSION: 23
 
-# There is a single job in this workflow. It's configured to run on the latest available version of Ubuntu.
 jobs:
-  build-and-push-image:
-    runs-on: ubuntu-latest
-    # Sets the permissions granted to the `GITHUB_TOKEN` for the actions in this job.
+  build-and-test:
+    name: Build and test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ fromJSON(matrix.arch == 'amd64'
+        && format('["self-hosted", "Linux", "X64", "1ES.Pool=hld-kvm-{0}", "JobId=devcontainer-{1}-{2}-{3}"]',
+            (endsWith(github.run_id, '0') || endsWith(github.run_id, '2') || endsWith(github.run_id, '4') || endsWith(github.run_id, '6') || endsWith(github.run_id, '8')) && 'amd' || 'intel',
+            github.run_id,
+            github.run_number,
+            github.run_attempt)
+        || '["self-hosted", "Linux", "arm64", "kvm"]') }}
     permissions:
       contents: read
       packages: write
-
+    env:
+      TEST_IMAGE: hyperlight-devcontainer:${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read Rust toolchain versions
         id: toolchain
@@ -51,13 +74,8 @@ jobs:
               print(f"GUEST_RUST_TOOLCHAIN={guest}", file=output)
           PY
         
-      # Uses the `docker/login-action` action to log in to the Container registry registry using the account and password that will publish the packages. Once published, the packages are scoped to the account defined here.
-      - name: Log in to the Container registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
@@ -65,19 +83,83 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
-      - name: Build and push Docker image
-        id: push
+      - name: Build Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: ./.devcontainer
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.tags }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: ${{ env.TEST_IMAGE }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=devcontainer-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=devcontainer-{0}', matrix.arch) || '' }}
           build-args: |
             USER=${{ env.USER }}
             GROUP=${{ env.GROUP }}
             LLVM_VERSION=${{ env.LLVM_VERSION }}
             RUST_TOOLCHAIN=${{ steps.toolchain.outputs.RUST_TOOLCHAIN }}
             GUEST_RUST_TOOLCHAIN=${{ steps.toolchain.outputs.GUEST_RUST_TOOLCHAIN }}
+
+      - name: Build and test Hyperlight in the container
+        run: |
+          docker run --rm \
+            --device /dev/kvm \
+            --group-add "$(stat -c '%g' /dev/kvm)" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
+            "$TEST_IMAGE" bash -euo pipefail -c '
+              test -r /dev/kvm && test -w /dev/kvm
+              cp -R /source "$HOME/hyperlight"
+              cd "$HOME/hyperlight"
+              just guests
+              just build
+              just test
+            '
+
+      - name: Log in to the Container registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push tested platform image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          PLATFORM_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}-${{ matrix.arch }}
+        run: |
+          docker tag "$TEST_IMAGE" "$PLATFORM_IMAGE"
+          trap 'docker image rm "$PLATFORM_IMAGE"' EXIT
+          docker push "$PLATFORM_IMAGE"
+
+      - name: Remove test image
+        if: always() && steps.build.outcome == 'success'
+        run: docker image rm "$TEST_IMAGE"
+
+  publish:
+    name: Publish multi-architecture image
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish tested images
+        run: |
+          image="$REGISTRY/$IMAGE_NAME"
+          docker buildx imagetools create \
+            --tag "$image:main" \
+            --tag "$image:latest" \
+            "$image:$GITHUB_SHA-amd64" \
+            "$image:$GITHUB_SHA-arm64"
