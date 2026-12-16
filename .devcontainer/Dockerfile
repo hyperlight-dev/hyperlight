@@ -20,7 +20,6 @@ RUN apt-get update \
         gnuplot \
         lsb-release \
         make \
-        software-properties-common \
         sudo \
         wget \
         musl-tools
@@ -51,12 +50,18 @@ USER $USER
 
 ARG RUST_TOOLCHAIN=1.99.1
 ARG GUEST_RUST_TOOLCHAIN=1.94.1
+ARG TARGETARCH
 
 # Install rust
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+RUN case "${TARGETARCH}" in \
+        amd64) RUST_ARCH=x86_64 ;; \
+        arm64) RUST_ARCH=aarch64 ;; \
+        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
     && rustup default ${RUST_TOOLCHAIN} \
-    && rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl --toolchain ${RUST_TOOLCHAIN} \
-    && rustup toolchain install ${GUEST_RUST_TOOLCHAIN} --component clippy,rust-src --target x86_64-unknown-none \
-    && rustup toolchain add nightly-2026-09-22-x86_64-unknown-linux-gnu \
+    && rustup target add ${RUST_ARCH}-unknown-linux-gnu ${RUST_ARCH}-unknown-linux-musl --toolchain ${RUST_TOOLCHAIN} \
+    && rustup toolchain install ${GUEST_RUST_TOOLCHAIN} --component clippy,rust-src --target ${RUST_ARCH}-unknown-none \
+    && rustup toolchain add nightly-2026-09-22 \
     && cargo install just \
     && cargo install cross --locked --version 0.2.5
