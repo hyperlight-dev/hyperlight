@@ -30,6 +30,9 @@ pub mod guest_function {
     pub mod register;
 }
 
+/// cbindgen:ignore
+#[cfg(feature = "libc")]
+mod entropy;
 pub mod error;
 pub mod guest_logger;
 pub mod host_comm;
@@ -201,6 +204,7 @@ pub(crate) fn refresh_libc_rng() {
     // lifetime and writes it only while the guest is stopped.
     let request = unsafe { seed_ptr.read_volatile() };
     if request >> 32 != 0 {
+        entropy::invalidate_arc4random();
         // SAFETY: The scratch slot has the validity and exclusivity described
         // above. The libc feature provides srand with a u32 seed.
         unsafe {

@@ -39,6 +39,33 @@ a synthetic monotonically-increasing timestamp: the first call returns Unix epoc
 (`1970-01-01 00:00:01`), the second returns epoch + 2 s, and so on. The nanosecond/microsecond
 component is always zero.
 
+## Entropy
+
+`hyperlight-libc` provides `getentropy()` for requests up to 256 bytes.
+It uses `RDRAND` on x86-64 and `RNDR` on AArch64 after checking guest-visible
+CPU features. Each word gets at most ten attempts. Missing hardware or exhausted
+retries call the optional `HostGetEntropy` host function. Hyperlight provides no
+host implementation or registration helper. Consumers can register
+`HostGetEntropy` through `SandboxBuilder::host_function` with the signature
+`FnMut(i32) -> Result<Vec<u8>>`. Implementations must validate the requested count
+is between 0 and 256 and return exactly that many cryptographically secure bytes.
+No guest pointers cross the interface. The guest rejects responses with the
+wrong length. A missing function or failed host call returns `EIO`.
+
+Success fills the entire buffer, preserves errno, and returns 0.
+Host-call or host RNG failures return -1 with `EIO`.
+Requests over 256 bytes fail with `EIO`.
+A null buffer with nonzero length fails with `EFAULT`. Zero-length requests
+succeed. Errors leave the buffer unchanged.
+
+Picolibc's `arc4random()` and `arc4random_buf()` use `getentropy()` to seed their
+ChaCha generator. `hyperlight-guest-bin` supplies the `arc4random_abort` hook to
+abort with an entropy failure message if seeding fails. Its
+`arc4random_fork_detect` hook uses the existing libc reseed request to reseed
+before returning buffered bytes after snapshot restore, including persisted
+snapshots and cloned instances. The snapshot contains the generator state and
+any randomness already retained by the application.
+
 ## Build Configuration
 
 The build script (`build.rs`) generates a `picolibc.h` configuration header that controls which

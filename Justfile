@@ -274,6 +274,7 @@ test-tools target=default-target:
 # runs unit tests
 test-unit target=default-target features="" runner="test":
     {{ cargo-cmd }} {{ runner }} {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} {{ if runner == "test" { "--profile=" } else { "--cargo-profile=" } }}{{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --lib
+    {{ if (if target-triple == "" { os() } else { target-triple }) =~ '(^linux$|-linux-)' { cargo-cmd + " " + runner + " -p hyperlight-libc " + (if runner == "test" { "--profile=" } else { "--cargo-profile=" }) + (if target == "debug" { "dev" } else { target }) + " " + target-triple-flag + " --lib" } else { "" } }}
 
 # runs loom concurrency tests
 test-loom:

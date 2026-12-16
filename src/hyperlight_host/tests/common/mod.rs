@@ -2,12 +2,15 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 #[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
 #[allow(deprecated)]
 use hyperlight_host::{GuestBinary, Sandbox, SandboxBuilder, UninitializedSandbox};
 use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
+use rand::TryRng;
+use rand::rngs::SysRng;
 
 /// Returns the path to the Rust simple guest binary.
 fn rust_guest_path() -> PathBuf {
@@ -17,6 +20,28 @@ fn rust_guest_path() -> PathBuf {
 /// Returns the path to the C simple guest binary.
 fn c_guest_path() -> PathBuf {
     c_simple_guest_as_pathbuf()
+}
+
+fn c_guest_has_hardware_entropy() -> bool {
+    static HAS_HARDWARE_ENTROPY: LazyLock<bool> = LazyLock::new(|| {
+        let mut sandbox = SandboxBuilder::from_file(c_guest_path()).build().unwrap();
+        sandbox.call("HasHardwareEntropy", ()).unwrap()
+    });
+    *HAS_HARDWARE_ENTROPY
+}
+
+pub fn with_test_entropy(builder: SandboxBuilder) -> SandboxBuilder {
+    builder.host_function("HostGetEntropy", |len: i32| {
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&len| len <= 256)
+            .ok_or_else(|| hyperlight_host::new_error!("invalid entropy length"))?;
+        let mut bytes = vec![0; len];
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|error| hyperlight_host::new_error!("test entropy failed: {error}"))?;
+        Ok::<_, hyperlight_host::HyperlightError>(bytes)
+    })
 }
 
 // =============================================================================
@@ -84,9 +109,13 @@ pub fn build_c_sandbox<C>(configure: C) -> Sandbox
 where
     C: FnOnce(SandboxBuilder) -> SandboxBuilder,
 {
-    configure(SandboxBuilder::from_file(c_guest_path()))
-        .build()
-        .unwrap()
+    let builder = SandboxBuilder::from_file(c_guest_path());
+    let builder = if c_guest_has_hardware_entropy() {
+        builder
+    } else {
+        with_test_entropy(builder)
+    };
+    configure(builder).build().unwrap()
 }
 
 /// Runs a test with a C guest Sandbox.

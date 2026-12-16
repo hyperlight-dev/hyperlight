@@ -25,10 +25,9 @@ pub struct FunctionRegistry {
 /// constructor (e.g. [`crate::Sandbox::from_snapshot`]) to
 /// expose host-side functionality to the guest.
 ///
-/// Use [`HostFunctions::default`] to start with the standard
-/// `HostPrint` function pre-registered (matching the registry a
-/// [`crate::SandboxBuilder`] starts with), or
-/// [`HostFunctions::empty`] to start with an empty registry.
+/// [`HostFunctions::default`] registers `HostPrint`, matching
+/// [`crate::SandboxBuilder`]. [`HostFunctions::empty`] starts with an empty
+/// registry.
 ///
 /// Add additional host functions via the
 /// [`crate::func::Registerable`] trait.
@@ -37,7 +36,7 @@ pub struct FunctionRegistry {
 /// # use hyperlight_host::{HostFunctions, Result};
 /// # use hyperlight_host::func::Registerable;
 /// # fn example() -> Result<()> {
-/// // Default: HostPrint already registered.
+/// // Default: HostPrint is registered.
 /// let mut funcs = HostFunctions::default();
 /// funcs.register_host_function("Add", |a: i32, b: i32| Ok(a + b))?;
 /// # Ok(())
@@ -50,10 +49,9 @@ impl HostFunctions {
     /// registered.
     ///
     /// Most callers want [`HostFunctions::default`] instead, which
-    /// pre-registers the standard `HostPrint` function. An empty
-    /// registry will fail snapshot validation against any snapshot
-    /// that captured `HostPrint`, and any guest code that tries to
-    /// `printf` into an empty registry will get an EIO from
+    /// pre-registers `HostPrint`. An empty registry will fail snapshot
+    /// validation against any snapshot that captured `HostPrint`, and any guest
+    /// code that tries to `printf` into an empty registry will get an EIO from
     /// `write(2)`.
     pub fn empty() -> Self {
         Self(FunctionRegistry::default())
@@ -75,15 +73,12 @@ impl HostFunctions {
 }
 
 impl Default for HostFunctions {
-    /// Create a `HostFunctions` pre-populated with the standard
-    /// `HostPrint` function (writes UTF-8 strings to the host's
-    /// stdout in green).
+    /// Register `HostPrint` for stdout.
     ///
-    /// This matches the default registry installed by the
-    /// `SandboxBuilder` constructors, so a snapshot taken from a
-    /// regular sandbox can be loaded with
-    /// `SandboxBuilder::from_snapshot(snap).build()`
-    /// without registering anything else.
+    /// This matches the default registry installed by the `SandboxBuilder`
+    /// constructors, so a snapshot taken from a regular sandbox can be loaded
+    /// with `SandboxBuilder::from_snapshot(snap).build()` without registering
+    /// anything else.
     ///
     /// Use [`HostFunctions::empty`] for an empty registry.
     fn default() -> Self {
@@ -132,8 +127,7 @@ impl FunctionRegistry {
             .map(|entry| (entry.parameter_types, entry.return_types))
     }
 
-    /// Create a `FunctionRegistry` pre-populated with the default
-    /// `HostPrint` function (writes to stdout with green text).
+    /// Create a registry with the default stdout function.
     pub(crate) fn with_default_host_print() -> Self {
         use crate::func::ValueTuple;
         use crate::func::host_functions::HostFunction;

@@ -46,8 +46,7 @@ impl Source {
 /// chain the settings you need, then call [`SandboxBuilder::build`]. Every
 /// setting has a default, so a builder with no adjustments is valid.
 ///
-/// By default only the `HostPrint` host function is registered, which writes
-/// guest output to the host's stdout. Replace it with [`Self::host_print`].
+/// `HostPrint` is registered for guest stdout by default.
 ///
 /// # Examples
 ///
