@@ -20,6 +20,11 @@ updates:
       - "C-deps"
     open-pull-requests-limit: 20
     groups:
+      metrics:
+        patterns:
+          - "metrics"
+          - "metrics-util"
+          - "metrics-exporter-prometheus"
       windows:
         patterns:
           - "windows-*"

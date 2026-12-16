@@ -26,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
   instead of `windows::Win32::Foundation::HANDLE`. Windows error variants use
   `windows-result` 0.101.
+* **Breaking:** Hyperlight metrics require a recorder compatible with `metrics` 0.25,
+  such as `metrics-exporter-prometheus` 0.19. Applications using only a `metrics`
+  0.24 recorder silently lose Hyperlight metrics.
 * **Breaking:** `SandboxBuilder` queue methods and constants use
   `host_to_guest` and `guest_to_host` direction names.
 * `SandboxBuilder` exposes sandbox configuration defaults.

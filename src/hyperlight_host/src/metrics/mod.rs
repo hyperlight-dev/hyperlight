@@ -117,7 +117,8 @@ mod tests {
             snapshotter.snapshot()
         });
 
-        // Convert snapshot into a hashmap for easier lookup
+        // Key hashes exclude the mutable label cache.
+        #[allow(clippy::mutable_key_type)]
         let snapshot = snapshot.into_hashmap();
 
         cfg_if::cfg_if! {
