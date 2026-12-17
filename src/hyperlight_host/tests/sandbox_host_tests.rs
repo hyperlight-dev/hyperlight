@@ -54,6 +54,26 @@ fn guest_host_entropy_fills_buffer() {
 }
 
 #[test]
+fn guest_host_entropy_checks_chunked_response_length() {
+    for len in [255, 256, 257] {
+        with_c_sandbox_from(
+            |builder| {
+                builder.host_function("HostGetEntropy", move |_requested: i32| {
+                    vec![
+                        Bytes::from(vec![0x42; len / 2]),
+                        Bytes::from(vec![0x43; len - len / 2]),
+                    ]
+                })
+            },
+            |mut sandbox| {
+                let result: i32 = sandbox.call("CheckHostGetentropy", len == 256).unwrap();
+                assert_eq!(result, 0);
+            },
+        );
+    }
+}
+
+#[test]
 fn guest_host_entropy_is_not_registered_by_default() {
     let mut sandbox = SandboxBuilder::from_file(c_simple_guest_as_pathbuf())
         .build()
@@ -66,7 +86,7 @@ fn guest_host_entropy_is_not_registered_by_default() {
 fn guest_host_entropy_failure_preserves_buffer() {
     with_c_sandbox_from(
         |builder| {
-            builder.host_function("HostGetEntropy", |_len: i32| -> Result<Vec<u8>> {
+            builder.host_function("HostGetEntropy", |_len: i32| -> Result<Vec<Bytes>> {
                 Err(new_error!("entropy source unavailable"))
             })
         },
@@ -82,7 +102,9 @@ fn guest_host_entropy_rejects_bad_response_lengths() {
     for len in [0, 255, 257] {
         with_c_sandbox_from(
             |builder| {
-                builder.host_function("HostGetEntropy", move |_requested: i32| vec![0x42u8; len])
+                builder.host_function("HostGetEntropy", move |_requested: i32| {
+                    vec![Bytes::from(vec![0x42; len])]
+                })
             },
             |mut sandbox| {
                 let result: i32 = sandbox.call("CheckHostGetentropy", false).unwrap();

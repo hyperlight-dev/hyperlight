@@ -83,9 +83,9 @@ fn function_call() {
 
 #[test]
 fn post_message() {
-    let call = FunctionCall::new(
-        "log".to_string(),
-        smallvec![Value::Int(-1)],
+    let call = OutgoingCall::new(
+        "log",
+        vec![ParameterValueRef::Int(-1)],
         FunctionCallType::Host,
         &[],
     );
