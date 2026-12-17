@@ -5,7 +5,9 @@ use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
 use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
-use hyperlight_common::transport::{Buf, EncodedMessage, MailboxValue, PendingMessage};
+use hyperlight_common::transport::{
+    Buf, EncodedMessage, MailboxValue, PendingMessage, StatusFlags,
+};
 use hyperlight_common::virtq::ReplyChain;
 use hyperlight_common::vmem::{self, PAGE_TABLE_SIZE};
 #[cfg(crashdump)]
@@ -385,6 +387,8 @@ pub(crate) struct SandboxMemoryManager<S: SharedMemory> {
     pub(crate) g2h_consumer: Option<G2hConsumer>,
     /// H2G consumer bound to the current scratch mapping.
     pub(crate) h2g_consumer: Option<H2gConsumer>,
+    /// Last activity reported by the guest on G2H.
+    pub(crate) guest_status: StatusFlags,
     /// The stream session's Mux. Function calls and results move readers through it.
     pub(crate) mux: Mux,
     /// Reusable control storage for outgoing messages.
@@ -405,6 +409,7 @@ impl<S: Clone + SharedMemory> Clone for SandboxMemoryManager<S> {
             snapshot_count: self.snapshot_count,
             g2h_consumer: None,
             h2g_consumer: None,
+            guest_status: StatusFlags::empty(),
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
             next_guest_cid: self.next_guest_cid,
@@ -552,6 +557,7 @@ where
             snapshot_count: 0,
             g2h_consumer: None,
             h2g_consumer: None,
+            guest_status: StatusFlags::empty(),
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
             next_guest_cid: 1,
@@ -612,6 +618,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             snapshot_count: self.snapshot_count,
             g2h_consumer: None,
             h2g_consumer: None,
+            guest_status: self.guest_status,
             mux: self.mux,
             encode_buffer: self.encode_buffer,
             next_guest_cid: self.next_guest_cid,
@@ -626,6 +633,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             snapshot_count: self.snapshot_count,
             g2h_consumer: None,
             h2g_consumer: None,
+            guest_status: StatusFlags::empty(),
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
             next_guest_cid: self.next_guest_cid,
@@ -1029,6 +1037,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
         self.g2h_consumer = None;
         self.h2g_consumer = None;
+        self.guest_status = StatusFlags::empty();
         self.mux = Mux::new(Side::Host, DEFAULT_WINDOW);
 
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;

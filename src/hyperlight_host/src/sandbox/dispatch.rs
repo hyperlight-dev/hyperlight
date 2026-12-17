@@ -10,14 +10,21 @@ use anyhow::{Context, anyhow};
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
+use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
-use hyperlight_common::transport::{MsgKind, PendingMessage};
+use hyperlight_common::transport::{MsgKind, PendingMessage, StatusFlags};
 
 use super::host_funcs::FunctionRegistry;
 use super::outb::emit_guest_log;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::HostSharedMemory;
 use crate::mem::virtq::{G2hConsumer, G2hReply, RecvMessage, try_write_response};
+
+/// Whether the guest can receive a reply to a synchronous request.
+pub(crate) enum ReplyPolicy {
+    Allow,
+    Forbid,
+}
 
 /// Tracks one outstanding guest call across queue polls.
 pub(crate) struct PendingCall {
@@ -68,12 +75,6 @@ pub(crate) enum DispatchError {
     Request(#[from] GuestRequestError),
 }
 
-/// Whether the guest can receive a reply to a synchronous request.
-pub(crate) enum ReplyPolicy {
-    Allow,
-    Forbid,
-}
-
 /// Process messages in order until we reply to a request or the queue is empty.
 /// Posts need no reply. `pending` accepts one matching response.
 pub(crate) fn dispatch_guest_requests(
@@ -89,7 +90,7 @@ pub(crate) fn dispatch_guest_requests(
         .ok_or(DispatchError::Detached)?;
 
     let mux = &mut mem_mgr.mux;
-    let encode_buffer = &mut mem_mgr.encode_buffer;
+    let scratch = &mut mem_mgr.encode_buffer;
 
     loop {
         let maybe_next = consumer.poll(max_recv_len).context("G2H poll failed")?;
@@ -97,11 +98,26 @@ pub(crate) fn dispatch_guest_requests(
             break;
         };
 
-        let message = RecvMessage::new(recv).context("Failed to read G2H message header")?;
-
+        let mut message = RecvMessage::new(recv).context("Failed to read G2H message header")?;
         match message.kind() {
-            MsgKind::Log | MsgKind::Stream => {
-                recv_one_way(consumer, mux, message, reply)?;
+            MsgKind::Stream => {
+                let control = recv_stream(&mut message, &reply)?;
+                let mut chain = message.into_chain();
+
+                mux.recv_records(&control, &mut chain)
+                    .map_err(anyhow::Error::from)?;
+
+                consumer
+                    .complete(chain, reply)
+                    .context("Failed to complete G2H message")?;
+            }
+            MsgKind::Log => {
+                let log = recv_log(consumer, message, reply)?;
+                emit_guest_log(&log);
+            }
+            MsgKind::Status => {
+                let status = recv_status(consumer, message, reply)?;
+                mem_mgr.guest_status = status;
             }
             MsgKind::Post => {
                 recv_post(consumer, mux, message, reply, host_funcs)?;
@@ -110,7 +126,7 @@ pub(crate) fn dispatch_guest_requests(
                 return Err(anyhow!("Unexpected G2H Request message").into());
             }
             MsgKind::Request => {
-                recv_request(consumer, mux, message, reply, encode_buffer, host_funcs)?;
+                recv_request(consumer, mux, message, reply, scratch, host_funcs)?;
                 break;
             }
             MsgKind::Response => {
@@ -122,39 +138,42 @@ pub(crate) fn dispatch_guest_requests(
     Ok(())
 }
 
-/// Process one G2H `Log` or `Stream` message and complete its chain.
-fn recv_one_way(
+/// Release the guest buffers before returning the log to the dispatcher.
+fn recv_log(
     consumer: &mut G2hConsumer,
-    mux: &mut Mux,
     mut message: RecvMessage,
     reply: G2hReply,
-) -> Result<(), DispatchError> {
-    let kind = message.kind();
-
-    if !matches!(kind, MsgKind::Log | MsgKind::Stream) {
-        return Err(anyhow!("Unexpected G2H {kind:?} message").into());
-    }
-
+) -> Result<GuestLogData, DispatchError> {
     check_one_way(&message, &reply)?;
-
-    let log = if kind == MsgKind::Log {
-        Some(message.decode_log().context("Invalid G2H log")?)
-    } else {
-        message
-            .recv_records(mux)
-            .context("Invalid G2H stream message")?;
-        None
-    };
+    let log = message.decode_log().context("Invalid G2H log")?;
 
     consumer
         .complete(message.into_chain(), reply)
         .context("Failed to complete G2H message")?;
 
-    if let Some(log) = log {
-        emit_guest_log(&log);
-    }
+    Ok(log)
+}
 
-    Ok(())
+/// Copy the control data and leave DATA payloads on the chain for the mux.
+fn recv_stream(message: &mut RecvMessage, reply: &G2hReply) -> Result<Vec<u8>, DispatchError> {
+    check_one_way(message, reply)?;
+    Ok(message.read_control()?)
+}
+
+/// Return the activity flags only after the chain completes.
+fn recv_status(
+    consumer: &mut G2hConsumer,
+    mut message: RecvMessage,
+    reply: G2hReply,
+) -> Result<StatusFlags, DispatchError> {
+    check_one_way(&message, &reply)?;
+    let status = message.decode_status()?;
+
+    consumer
+        .complete(message.into_chain(), reply)
+        .context("Failed to complete G2H message")?;
+
+    Ok(status)
 }
 
 /// Acknowledge the copied arguments before running the post. Discard the return values.
@@ -337,10 +356,7 @@ fn check_one_way(message: &RecvMessage, reply: &G2hReply) -> Result<(), Dispatch
 #[cfg(test)]
 mod tests {
     use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
-    use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
     use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
-    #[cfg(feature = "streams")]
-    use hyperlight_common::stream::StatusFlags;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::MsgHeader;
     use hyperlight_common::virtq::{BufferChainBuilder, MemOps, RingProducer};
@@ -409,6 +425,12 @@ mod tests {
         encode(PendingMessage::new_result(result, cid, &mut guest).unwrap())
     }
 
+    /// A complete activity report, including an explicit idle state.
+    fn status(flags: StatusFlags) -> Vec<u8> {
+        let header = MsgHeader::new(MsgKind::Status, 0, 1, 1);
+        [header.as_bytes(), &[flags.bits()]].concat()
+    }
+
     /// Check both the protocol violation and its effect on the sandbox.
     fn assert_transport_error<T>(result: crate::Result<T>, expected: &str) {
         let Err(error) = result else {
@@ -424,29 +446,74 @@ mod tests {
     fn one_way_error(kind: MsgKind, cid: u32, capacity: u32) -> DispatchError {
         let header = MsgHeader::new(kind, cid, 0, 0);
         let mut mgr = queued(&[(header.as_bytes().to_vec(), capacity)]);
-        let consumer = mgr.g2h_consumer.as_mut().unwrap();
-        let (recv, reply) = consumer.poll(MsgHeader::SIZE).unwrap().unwrap();
-        let message = RecvMessage::new(recv).unwrap();
 
-        recv_one_way(consumer, &mut mgr.mux, message, reply).unwrap_err()
+        dispatch_guest_requests(&mut mgr, &Mutex::default(), ReplyPolicy::Forbid, None).unwrap_err()
     }
 
     #[test]
-    fn one_way_rejects_a_request() {
+    fn halt_rejects_an_ack_only_request() {
         let error = one_way_error(MsgKind::Request, 0, 0);
         assert!(error.to_string().contains("Unexpected G2H Request"));
     }
 
     #[test]
-    fn one_way_rejects_a_stream_with_a_correlation_id() {
+    fn stream_rejects_a_correlation_id() {
         let error = one_way_error(MsgKind::Stream, 1, 0);
         assert!(error.to_string().contains("correlation ID"));
     }
 
     #[test]
-    fn one_way_rejects_a_log_with_writable_buffers() {
+    fn log_rejects_writable_buffers() {
         let error = one_way_error(MsgKind::Log, 0, MsgHeader::SIZE as u32);
         assert!(error.to_string().contains("writable buffers"));
+    }
+
+    #[test]
+    fn status_rejects_a_correlation_id() {
+        let error = one_way_error(MsgKind::Status, 1, 0);
+        assert!(error.to_string().contains("correlation ID"));
+    }
+
+    #[test]
+    fn status_rejects_writable_buffers() {
+        let error = one_way_error(MsgKind::Status, 0, 1);
+        assert!(error.to_string().contains("writable buffers"));
+    }
+
+    #[test]
+    fn status_requires_a_flags_byte() {
+        let header = MsgHeader::new(MsgKind::Status, 0, 0, 0);
+        let mut mgr = queued(&[(header.as_bytes().to_vec(), 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "one control byte");
+    }
+
+    #[test]
+    fn status_rejects_flags_outside_control_data() {
+        let header = MsgHeader::new(MsgKind::Status, 0, 1, 0);
+        let mut mgr = queued(&[([header.as_bytes(), &[1]].concat(), 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "one control byte");
+    }
+
+    #[test]
+    fn status_rejects_trailing_bytes() {
+        let header = MsgHeader::new(MsgKind::Status, 0, 2, 1);
+        let mut mgr = queued(&[([header.as_bytes(), &[1, 0]].concat(), 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "no external values");
+    }
+
+    #[test]
+    fn status_rejects_unknown_flags() {
+        let header = MsgHeader::new(MsgKind::Status, 0, 1, 1);
+        let mut mgr = queued(&[([header.as_bytes(), &[0x80]].concat(), 0)]);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
+
+        assert_transport_error(result, "Unknown G2H status flags");
     }
 
     #[test]
@@ -513,6 +580,19 @@ mod tests {
         .unwrap();
 
         assert!(call.result.is_none());
+    }
+
+    #[test]
+    fn status_leaves_a_call_pending() {
+        let mut mgr = queued(&[(status(StatusFlags::ACTIVE), 0)]);
+        let mut call = PendingCall::new(1);
+        let funcs = Mutex::default();
+
+        dispatch_guest_requests(&mut mgr, &funcs, ReplyPolicy::Allow, Some(&mut call)).unwrap();
+
+        assert!(call.result.is_none());
+        assert_eq!(mgr.guest_status, StatusFlags::ACTIVE);
+        assert_eq!(mgr.g2h_consumer.as_ref().unwrap().used_cursor().head(), 1);
     }
 
     #[test]
@@ -690,15 +770,15 @@ mod tests {
         let mut mgr = queued(&[(response(1), 0), (records, 0)]);
         let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1));
 
-        assert_transport_error(result, "Invalid G2H stream message");
+        #[cfg(feature = "streams")]
+        assert_transport_error(result, "serde error");
+        #[cfg(not(feature = "streams"))]
+        assert_transport_error(result, "streams are disabled");
     }
 
-    #[cfg(feature = "streams")]
     #[test]
     fn call_halt_applies_status_after_the_result() {
-        let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let status = encode(PendingMessage::new_status(&mut guest, StatusFlags::READY).unwrap());
-        let mut mgr = queued(&[(response(1), 0), (status, 0)]);
+        let mut mgr = queued(&[(response(1), 0), (status(StatusFlags::READY), 0)]);
 
         let result = on_call_halt(&mut mgr, &Mutex::default(), PendingCall::new(1))
             .unwrap()
@@ -706,7 +786,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(i32::from_value(result).unwrap(), 7);
-        assert_eq!(mgr.mux.status(), StatusFlags::READY);
+        assert_eq!(mgr.guest_status, StatusFlags::READY);
     }
 
     #[cfg(feature = "streams")]

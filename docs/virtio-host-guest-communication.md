@@ -28,9 +28,10 @@ transfer.
 Producer ownership describes who publishes descriptors. It does not always
 describe the direction in which payload bytes move.
 
-* **G2H** carries guest requests, posts, guest function results, logs and
-  stream records. Readable descriptors carry bytes to the host. A synchronous
-  host call also includes writable descriptors in the same chain for the reply.
+* **G2H** carries guest requests, posts, guest function results, logs,
+  stream records and guest activity. Readable descriptors carry bytes to
+  the host. A synchronous host call also includes writable descriptors
+  in the same chain for the reply.
 * **H2G** carries host requests to guest functions and internal control
   requests. The guest preposts writable buffers. The host fills and completes
   them before entering the VM.
@@ -79,9 +80,8 @@ when constructing rings and pools. Descriptor buffer addresses are GVAs.
   them available before it knows the next message size. Retained buffers
   grow the pool below the arena, as [Extra H2G slots](#extra-h2g-slots)
   describes.
-* **G2H** allocates buffers for guest requests, posts, results and logs. Small
-  control messages can use 256-byte buffers, leaving larger buffers free
-  for data.
+* **G2H** allocates buffers as the guest sends messages. Small control
+  messages can use 256-byte buffers, leaving larger buffers free for data.
 
 **Why do guest replies use G2H rather than H2G?** The guest publishes buffer
 descriptors for both queues. H2G is prefilled with writable buffers for host
@@ -196,7 +196,7 @@ Every logical message has this byte layout:
 
 ```text
  +----------------+-----------------------------+---------------------+
- | MsgHeader      | postcard control data       | external byte data  |
+ | MsgHeader      | control data                | external byte data  |
  | 16 bytes       | control_len bytes           | zero or more values |
  +----------------+-----------------------------+---------------------+
 ```
@@ -213,7 +213,7 @@ Every logical message has this byte layout:
 covers the control data and never exceeds `payload_len`. The host reads it
 first so it can copy exactly the control data out of guest memory in one read
 before parsing. Request IDs are nonzero. Responses echo the request ID.
-Posts, logs and stream records use ID zero.
+Posts, logs, stream records and `Status` messages use ID zero.
 
 The active message kinds are:
 
@@ -222,6 +222,7 @@ The active message kinds are:
 * `Post`
 * `Log`
 * `Stream` (requires the `streams` feature)
+* `Status`
 
 Enable the `streams` Cargo feature on both `hyperlight-host` and
 `hyperlight-guest-bin` to exchange stream or future readers. It is off by
@@ -230,8 +231,8 @@ builds with different feature settings. A peer without streams rejects stream
 records, reader values, and calls declaring a reader result. Both builds use
 the same wire tags.
 
-The control data holds the typed function call or result and the lengths of
-external byte values. It is one [postcard](https://docs.rs/postcard) value.
+For calls and results, the control data holds the typed values and the lengths
+of external byte values. It is one [postcard](https://docs.rs/postcard) value.
 Decoding rejects trailing bytes. External bytes follow it in the same logical
 message.
 A logical message may span several descriptors or several H2G receive buffers.
@@ -242,6 +243,21 @@ Returning a reader to its origin resumes at that position.
 The guest reads control data directly when it occupies one segment. It copies
 fragmented control data into one contiguous buffer. Host decoding always copies
 control data out of guest writable scratch.
+
+### Guest activity
+
+`Status` (`0x08`) is a G2H message with one control byte, no external
+values and no writable buffers. It works without the `streams` feature.
+
+* `READY` (`0x01`): a task can run or stream records need a flush.
+* `ACTIVE` (`0x02`): a task or stream is live, even if it is waiting for input.
+
+Both flags start clear. After flushing stream records, the guest sends
+`Status` only if the flags changed. The host replaces both flags on receipt
+and rejects unknown bits. Zero means idle.
+
+`Status` uses one descriptor and one buffer from the G2H pool. The guest
+reserves neither. Publishing `Status` does not notify the host.
 
 ### Choosing a value type
 
@@ -416,8 +432,8 @@ types. Its chain has no writable buffers.
 
 The guest queues the post without a VM exit. The sandbox runs posts in
 order at the next wait or halt, including during initialization and stream
-progress. If a post, result or STATUS record cannot fit while messages
-are in flight, the guest asks the host to drain the queue and retries once.
+progress. If a post, result or `Status` cannot fit while messages are in
+flight, the guest asks the host to drain the queue and retries once.
 
 Success means the post was queued. An abort or cancellation before the
 next drain can leave it unprocessed. The host discards return values.
@@ -512,8 +528,8 @@ the scratch map, so capture copies them as ordinary memory.
 
 Capture fails with `HyperlightError::StreamsActive` while cross-boundary
 streams or guest tasks are live, including pending reader closes. It checks
-the host Mux and the guest's last STATUS. Snapshots cannot preserve the Mux
-state needed to resume streams.
+the host Mux and the guest's last `ACTIVE` bit. Snapshots cannot preserve
+the Mux state needed to resume streams.
 
 Capture requires a stopped VM with no unfinished guest calls or live host
 chain handles. It runs entirely on the host. An unchanged sandbox can reuse

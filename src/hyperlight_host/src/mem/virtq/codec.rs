@@ -9,7 +9,7 @@ use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
-use hyperlight_common::transport::{EncodedMessage, MsgHeader, MsgKind};
+use hyperlight_common::transport::{EncodedMessage, MsgHeader, MsgKind, StatusFlags};
 use hyperlight_common::virtq::{RecvChain, WritableChain};
 
 use super::mem::HostMemOps;
@@ -68,20 +68,24 @@ impl RecvMessage {
         GuestLogData::try_from(control.as_slice())
     }
 
-    /// Apply a Stream message's records and DATA to `mux`.
-    pub(crate) fn recv_records(&mut self, mux: &mut Mux) -> anyhow::Result<()> {
-        let control = self.read_control()?;
-        mux.recv_records(&control, &mut self.chain)?;
-        Ok(())
+    /// A status report has one control byte and no external values.
+    pub(crate) fn decode_status(&mut self) -> anyhow::Result<StatusFlags> {
+        if self.header.control_len != 1 || self.header.payload_len != 1 {
+            bail!("G2H status requires exactly one control byte and no external values");
+        }
+
+        let mut flags = [0];
+        self.chain.read_exact(&mut flags)?;
+        StatusFlags::from_bits(flags[0]).context("Unknown G2H status flags")
     }
 
-    /// Return the chain for completion.
+    /// Return the chain at its current read position.
     pub(crate) fn into_chain(self) -> RecvChain<HostMemOps> {
         self.chain
     }
 
     /// Copy the control data and leave external values unread.
-    fn read_control(&mut self) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn read_control(&mut self) -> anyhow::Result<Vec<u8>> {
         let mut control = zeroed_vec(self.header.control_len as usize, "G2H control data")?;
         self.chain.read_exact(&mut control)?;
         Ok(control)

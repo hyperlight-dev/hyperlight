@@ -64,8 +64,7 @@ use super::pipe::{EndState, Pipe};
 use super::record::{BatchDecoder, Record};
 use super::sync::Doorbell;
 use super::{
-    MAX_STREAMS, MAX_TRANSFERS, ProtocolError, Side, StatusFlags, StreamId, StreamReader, Transfer,
-    Transfers,
+    MAX_STREAMS, MAX_TRANSFERS, ProtocolError, Side, StreamId, StreamReader, Transfer, Transfers,
 };
 use crate::flatbuffer_wrappers::ExternalValueSource;
 
@@ -80,8 +79,6 @@ pub struct Mux {
     window: NonZeroU32,
     /// The index of the next sid this side allocates.
     next_id: u64,
-    /// The last STATUS the guest sent or the host received.
-    status: StatusFlags,
     /// The [`SendStream`] that sent the last DATA. The next message starts after it.
     cursor: Option<StreamId>,
     /// Rung by handles that leave the Mux work.
@@ -199,7 +196,6 @@ impl Mux {
             window,
             next_id: 1,
             cursor: None,
-            status: StatusFlags::empty(),
             doorbell: Arc::new(Doorbell::new()),
             send: BTreeMap::new(),
             recv: BTreeMap::new(),
@@ -229,11 +225,6 @@ impl Mux {
         recv_pend || send_pend
     }
 
-    /// The last STATUS the guest sent or the host received.
-    pub fn status(&self) -> StatusFlags {
-        self.status
-    }
-
     /// `Ready` while a record is pending. Otherwise `Pending`, with `cx` registered for the next
     /// change a stream handle makes.
     ///
@@ -243,7 +234,7 @@ impl Mux {
         loop {
             let notified = self.doorbell.poll(cx).is_ready();
 
-            if self.is_pending() {
+            if self.needs_progress() {
                 return Poll::Ready(());
             }
 
@@ -398,9 +389,9 @@ impl Mux {
 
     /// Validate and apply one incoming stream-record batch and its DATA payloads.
     ///
-    /// DATA and END update readers. CREDIT and CLOSE_READER update writers. STATUS reports
-    /// guest activity. DATA and END for closed or returned readers are discarded. Their DATA
-    /// bytes are still consumed to preserve payload order.
+    /// DATA and END update readers. CREDIT and CLOSE_READER update writers. DATA and END for
+    /// closed or returned readers are discarded. Their DATA bytes are still consumed to preserve
+    /// payload order.
     ///
     /// Host control data must be copied from guest memory. Host payloads must use a copying
     /// source such as [`RecvChain`](crate::virtq::RecvChain).
@@ -413,51 +404,21 @@ impl Mux {
     ) -> Result<(), ProtocolError> {
         let window = self.window.get() as usize;
 
-        for record in BatchDecoder::new(cntl, self.side, window)? {
+        for record in BatchDecoder::new(cntl, window)? {
             match record? {
                 Record::Data { sid, len } => self.recv_data(sid, len, payloads)?,
                 Record::CloseReader { sid } => self.close_stream(sid)?,
                 Record::Credit { sid, bytes } => self.recv_credit(sid, bytes)?,
                 Record::End { sid, aborted } => self.recv_end(sid, aborted)?,
-                Record::Status { flags } => self.status = flags,
             }
         }
 
         payloads.finish().map_err(|_| ProtocolError::Payload)
     }
 
-    /// The STATUS record to publish, or `None` when STATUS is unchanged.
-    ///
-    /// `status` has the flags for tasks and callbacks. The Mux adds its own:
-    ///
-    /// - READY while a record is pending.
-    /// - ACTIVE while a [`SendStream`] or [`RecvStream`] exists.
-    ///
-    /// Call it after flushing stream records so READY covers those left pending.
-    /// The host sends no STATUS and always gets `None`.
-    pub(crate) fn pending_status(&self, mut status: StatusFlags) -> Option<Record> {
-        if self.side == Side::Host || self.failed {
-            return None;
-        }
-
-        if self.is_pending() {
-            status |= StatusFlags::READY;
-        }
-
-        if self.has_live_streams() {
-            status |= StatusFlags::ACTIVE;
-        }
-
-        if status == self.status {
-            return None;
-        }
-
-        Some(Record::Status { flags: status })
-    }
-
     /// Commit outgoing records after successful publication.
     ///
-    /// Updates counters, end/status flags, and send order. Releases closed receive entries.
+    /// Updates counters, end flags, and send order. Releases closed receive entries.
     pub(crate) fn commit_records(&mut self, records: SmallVec<[Record; 8]>) {
         for record in records {
             match record {
@@ -481,7 +442,6 @@ impl Mux {
                 Record::CloseReader { sid } => {
                     self.recv.remove(&sid);
                 }
-                Record::Status { flags } => self.status = flags,
             }
         }
     }
@@ -571,8 +531,8 @@ impl Mux {
         Some(sid)
     }
 
-    /// Whether a record is pending.
-    fn is_pending(&self) -> bool {
+    /// Whether records warrant a flush. Small CREDIT updates can wait unless the window is full.
+    pub fn needs_progress(&self) -> bool {
         let window = self.window.get() as usize;
         let credit_thresh = self.window.get().div_ceil(2);
 
@@ -824,7 +784,7 @@ mod tests {
     fn publish(out: PendingMessage<'_>, to: &mut Mux) -> Vec<Record> {
         let mut buffer = Vec::new();
         let message = out.encode(&mut buffer).unwrap();
-        let records = BatchDecoder::new(message.control(), to.side, to.window.get() as usize)
+        let records = BatchDecoder::new(message.control(), to.window.get() as usize)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -1250,7 +1210,7 @@ mod tests {
             Err(VirtqError::MemoryWriteError)
         );
         assert!(PendingMessage::next_stream(&mut guest, MAX_LEN).is_none());
-        assert!(PendingMessage::new_status(&mut guest, StatusFlags::empty()).is_none());
+        assert!(!guest.needs_progress());
         assert_matches!(
             guest.prepare_transfers([&local(b"").1]),
             Err(TransferError::Failed)
@@ -1356,29 +1316,15 @@ mod tests {
     }
 
     #[test]
-    fn guest_publishes_status_changes() {
+    fn a_live_stream_can_wait_after_sending_its_data() {
         let (mut host, mut guest) = pair();
-
-        assert!(PendingMessage::new_status(&mut host, StatusFlags::READY).is_none());
-        assert!(PendingMessage::new_status(&mut guest, StatusFlags::empty()).is_none());
-
         let _reader = transfer(&mut guest, &mut host, local(b"abc").1);
 
-        // A dropped message sends nothing.
-        drop(PendingMessage::new_status(&mut guest, StatusFlags::empty()));
-
-        let flags = StatusFlags::READY | StatusFlags::ACTIVE;
-        let out = PendingMessage::new_status(&mut guest, StatusFlags::empty()).unwrap();
-
-        assert_eq!(publish(out, &mut host), [Record::Status { flags }]);
-        assert_eq!(host.status, flags);
-        assert!(PendingMessage::new_status(&mut guest, StatusFlags::empty()).is_none());
+        assert!(guest.needs_progress());
         assert!(transmit(&mut guest, &mut host, MAX_LEN).is_some());
 
-        let out = PendingMessage::new_status(&mut guest, StatusFlags::empty()).unwrap();
-        let flags = StatusFlags::ACTIVE;
-
-        assert_eq!(publish(out, &mut host), [Record::Status { flags }]);
+        assert!(!guest.needs_progress());
+        assert!(guest.has_live_streams());
     }
 
     #[test]
