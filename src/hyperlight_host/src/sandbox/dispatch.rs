@@ -355,14 +355,15 @@ fn check_one_way(message: &RecvMessage, reply: &G2hReply) -> Result<(), Dispatch
 
 #[cfg(test)]
 mod tests {
-    use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+    use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
+    use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
     use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::MsgHeader;
     use hyperlight_common::virtq::{BufferChainBuilder, MemOps, RingProducer};
 
     use super::*;
-    use crate::func::{Registerable, ValueTuple};
+    use crate::func::{Arguments, Registerable, ValueTuple};
     use crate::mem::mgr::tests::manager;
     use crate::mem::virtq::tests::TestCase;
     use crate::sandbox::initialized::{drain_after_halt, on_call_halt, on_wait};
@@ -409,12 +410,7 @@ mod tests {
     /// Pass the correlation ID to the callback so it can record call order.
     fn request(cid: u32) -> Vec<u8> {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            cid.into_value(),
-            FunctionCallType::Host,
-            &[],
-        );
+        let call = OutgoingCall::new("record", cid.into_parameters(), FunctionCallType::Host, &[]);
         encode(PendingMessage::new_call(call, cid, &mut guest).unwrap())
     }
 
@@ -537,9 +533,9 @@ mod tests {
     #[test]
     fn post_rejects_a_guest_target() {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            ().into_value(),
+        let call = OutgoingCall::new(
+            "record",
+            ().into_parameters(),
             FunctionCallType::Guest,
             &[],
         );
@@ -553,9 +549,9 @@ mod tests {
     #[test]
     fn post_rejects_declared_return_types() {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            ().into_value(),
+        let call = OutgoingCall::new(
+            "record",
+            ().into_parameters(),
             FunctionCallType::Host,
             i32::TYPES,
         );
