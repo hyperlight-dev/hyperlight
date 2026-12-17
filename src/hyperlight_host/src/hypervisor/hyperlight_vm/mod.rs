@@ -41,7 +41,7 @@ use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionTyp
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory, SharedMemory};
 use crate::metrics::{METRIC_ERRONEOUS_VCPU_KICKS, METRIC_GUEST_CANCELLATION};
-use crate::sandbox::dispatch::GuestRequestError;
+use crate::sandbox::dispatch::DispatchError;
 use crate::sandbox::outb::{HandleOutbError, handle_outb};
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 #[cfg(feature = "mem_profile")]
@@ -118,7 +118,7 @@ pub enum DispatchGuestCallError {
     #[error("Failed to run vm: {0}")]
     Run(#[from] RunVmError),
     #[error("Failed to handle guest request: {0}")]
-    GuestRequest(#[from] GuestRequestError),
+    GuestRequest(#[from] DispatchError),
     #[error("Failed to setup registers: {0}")]
     SetupRegs(RegisterError),
     #[error("VM was uninitialized")]
@@ -126,7 +126,8 @@ pub enum DispatchGuestCallError {
 }
 
 impl DispatchGuestCallError {
-    /// Returns true if this error should poison the sandbox
+    /// Returns true if this error alone should poison the sandbox. `Sandbox::dispatch_turn`
+    /// knows whether the guest was entered and decides for its own failures.
     pub(crate) fn is_poison_error(&self) -> bool {
         match self {
             // These errors poison the sandbox because they can leave it in an inconsistent state
@@ -137,16 +138,11 @@ impl DispatchGuestCallError {
     }
 
     /// Converts a `DispatchGuestCallError` to a `HyperlightError`. Used for backwards compatibility.
-    /// Also determines if the sandbox should be poisoned.
-    ///
-    /// Returns a tuple of (error, should_poison) where should_poison indicates whether
-    /// the sandbox should be marked as poisoned due to incomplete guest execution.
-    pub(crate) fn promote(self) -> (HyperlightError, bool) {
-        let should_poison = self.is_poison_error();
-        let promoted_error = match self {
-            DispatchGuestCallError::Run(
-                RunVmError::CancelledBeforeEntry | RunVmError::ExecutionCancelledByHost,
-            ) => HyperlightError::ExecutionCanceledByHost(),
+    pub(crate) fn promote(self) -> HyperlightError {
+        match self {
+            DispatchGuestCallError::Run(RunVmError::ExecutionCancelledByHost) => {
+                HyperlightError::ExecutionCanceledByHost()
+            }
 
             DispatchGuestCallError::Run(RunVmError::HandleIo(HandleIoError::Outb(
                 HandleOutbError::GuestAborted { code, message },
@@ -160,8 +156,7 @@ impl DispatchGuestCallError {
 
             // Leave others as is
             other => HyperlightVmError::DispatchGuestCall(other).into(),
-        };
-        (promoted_error, should_poison)
+        }
     }
 }
 
@@ -173,7 +168,7 @@ pub enum InitializeError {
     #[error("Failed to run vm: {0}")]
     Run(#[from] RunVmError),
     #[error("Failed to handle guest request: {0}")]
-    GuestRequest(#[from] GuestRequestError),
+    GuestRequest(#[from] DispatchError),
     #[error("Failed to setup registers: {0}")]
     SetupRegs(#[from] RegisterError),
     #[error("Guest initialised stack pointer to architecturally invalid value: {0}")]
@@ -183,9 +178,6 @@ pub enum InitializeError {
 /// Errors that can occur during VM execution in the run loop
 #[derive(Debug, thiserror::Error)]
 pub enum RunVmError {
-    /// Cancellation was observed before the first vCPU entry of this dispatch.
-    #[error("Execution was cancelled before guest entry")]
-    CancelledBeforeEntry,
     #[cfg(crashdump)]
     #[error("Crashdump generation error: {0}")]
     CrashdumpGeneration(Box<HyperlightError>),
@@ -375,7 +367,8 @@ pub(crate) enum DispatchExit {
 /// State shared by all vCPU entries until the guest halts.
 /// Keep it on the caller's stack because entered trace spans are not `Send`.
 pub(crate) struct GuestDispatchContext {
-    entered: bool,
+    /// Set before the first vCPU entry, after which the guest may have consumed its H2G batch.
+    pub(crate) entered: bool,
     #[cfg(feature = "trace_guest")]
     trace: TraceContext,
 }
@@ -887,11 +880,6 @@ impl HyperlightVm {
                     }
 
                     metrics::counter!(METRIC_GUEST_CANCELLATION).increment(1);
-
-                    if !ctx.entered && !debug_interrupted {
-                        break Err(RunVmError::CancelledBeforeEntry);
-                    }
-
                     break Err(RunVmError::ExecutionCancelledByHost);
                 }
                 Ok(VmExit::Unknown(reason)) => {
@@ -906,9 +894,7 @@ impl HyperlightVm {
 
         match result {
             Ok(exit) => Ok(exit),
-            Err(e @ (RunVmError::CancelledBeforeEntry | RunVmError::ExecutionCancelledByHost)) => {
-                Err(e)
-            }
+            Err(e @ RunVmError::ExecutionCancelledByHost) => Err(e),
             Err(e) => {
                 #[cfg(crashdump)]
                 if self.guest_core_dump {

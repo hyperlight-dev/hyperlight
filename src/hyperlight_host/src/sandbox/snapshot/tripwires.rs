@@ -77,6 +77,7 @@ const _: () = {
     abi_assert!(MsgKind::Log as u8 == 0x06);
     abi_assert!(MsgKind::Post as u8 == 0x07);
     abi_assert!(MsgKind::Status as u8 == 0x08);
+    abi_assert!(MsgKind::AsyncRequest as u8 == 0x09);
     abi_assert!(StatusFlags::READY.bits() == 0x01);
     abi_assert!(StatusFlags::ACTIVE.bits() == 0x02);
 };

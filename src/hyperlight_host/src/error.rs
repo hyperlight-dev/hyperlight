@@ -222,8 +222,8 @@ pub enum HyperlightError {
         signature_mismatches: Vec<String>,
     },
 
-    /// Snapshot capture found live streams or guest tasks, including pending reader closes.
-    #[error("Streams or guest tasks are active")]
+    /// Snapshot capture found live streams, guest tasks or outstanding async calls.
+    #[error("Streams, guest tasks or async calls are active")]
     StreamsActive,
 
     /// SystemTimeError
@@ -414,12 +414,12 @@ mod tests {
     #[test]
     fn test_promote_execution_cancelled_by_host() {
         let err = DispatchGuestCallError::Run(RunVmError::ExecutionCancelledByHost);
-        let (promoted, should_poison) = err.promote();
-
         assert!(
-            should_poison,
+            err.is_poison_error(),
             "ExecutionCancelledByHost should poison the sandbox"
         );
+
+        let promoted = err.promote();
         assert!(
             matches!(promoted, HyperlightError::ExecutionCanceledByHost()),
             "Expected HyperlightError::ExecutionCanceledByHost, got {:?}",
@@ -436,9 +436,12 @@ mod tests {
                 message: "test abort".to_string(),
             },
         )));
-        let (promoted, should_poison) = err.promote();
+        assert!(
+            err.is_poison_error(),
+            "GuestAborted should poison the sandbox"
+        );
 
-        assert!(should_poison, "GuestAborted should poison the sandbox");
+        let promoted = err.promote();
         match promoted {
             HyperlightError::GuestAborted(code, msg) => {
                 assert_eq!(code, 42);
@@ -456,12 +459,12 @@ mod tests {
             access_type: MemoryRegionFlags::WRITE,
             region_flags: MemoryRegionFlags::READ,
         });
-        let (promoted, should_poison) = err.promote();
-
         assert!(
-            should_poison,
+            err.is_poison_error(),
             "MemoryAccessViolation should poison the sandbox"
         );
+
+        let promoted = err.promote();
         match promoted {
             HyperlightError::MemoryAccessViolation(addr, access_type, region_flags) => {
                 assert_eq!(addr, 0xDEADBEEF);
@@ -479,9 +482,12 @@ mod tests {
     #[test]
     fn test_promote_other_run_errors_wrapped() {
         let err = DispatchGuestCallError::Run(RunVmError::MmioReadUnmapped(0x1000));
-        let (promoted, should_poison) = err.promote();
+        assert!(
+            err.is_poison_error(),
+            "Run errors should poison the sandbox"
+        );
 
-        assert!(should_poison, "Run errors should poison the sandbox");
+        let promoted = err.promote();
         assert!(
             matches!(
                 promoted,

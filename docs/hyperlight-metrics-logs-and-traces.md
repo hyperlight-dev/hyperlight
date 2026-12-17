@@ -19,7 +19,7 @@ The following metrics are provided and are enabled by default:
 
 The following metrics are provided but are disabled by default:
 
-* `guest_call_duration_seconds` - Histogram that tracks the execution time of guest functions in seconds by function name. The histogram also tracks the number of calls to each function.
+* `guest_call_duration_seconds` - Histogram that tracks the execution time of guest functions in seconds by function name. The histogram also tracks the number of calls to each function. An async call is timed from when the host starts it until it ends, including the time it waits.
 * `host_call_duration_seconds` - Histogram that tracks the execution time of host functions in seconds by function name. The histogram also tracks the number of calls to each function.
 
 The rationale for disabling the function call metrics by default is that:

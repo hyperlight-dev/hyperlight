@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use crate::flatbuffer_wrappers::function_call::FunctionCall;
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
-use crate::stream::{BatchEncoder, Mux, Record, Transfer};
+use crate::stream::{BatchEncoder, Mux, Record, Transfers};
 use crate::virtq::{MemOps, RecvChain, Segments, VirtqError, zeroed_vec};
 
 /// Message types for the virtqueue wire protocol. Codes 0x04 and 0x05 are reserved.
@@ -36,6 +36,8 @@ pub enum MsgKind {
     Post = 0x07,
     /// Guest activity, encoded as one byte of [`StatusFlags`].
     Status = 0x08,
+    /// A function call whose response may arrive in a later turn.
+    AsyncRequest = 0x09,
 }
 
 impl TryFrom<u8> for MsgKind {
@@ -49,6 +51,7 @@ impl TryFrom<u8> for MsgKind {
             0x06 => Ok(Self::Log),
             0x07 => Ok(Self::Post),
             0x08 => Ok(Self::Status),
+            0x09 => Ok(Self::AsyncRequest),
             other => Err(other),
         }
     }
@@ -365,6 +368,31 @@ impl<'a> ExternalValueSink<'a> for ExternalValues<'a> {
     }
 }
 
+/// A function call or result to publish. Calls that expect a reply carry a correlation ID, and
+/// their result echoes it.
+pub enum Message {
+    /// A host call with no reply. The call declares no return types.
+    Post(FunctionCall),
+    /// A call that the callee answers in the same turn.
+    Request(u32, FunctionCall),
+    /// A call that the callee may answer in a later turn.
+    AsyncRequest(u32, FunctionCall),
+    /// The result of the call with the same correlation ID.
+    Response(u32, FunctionCallResult),
+}
+
+impl Message {
+    /// The kind and correlation ID for the message header. Posts carry ID zero.
+    fn header(&self) -> (MsgKind, u32) {
+        match self {
+            Self::Post(_) => (MsgKind::Post, 0),
+            Self::Request(cid, _) => (MsgKind::Request, *cid),
+            Self::AsyncRequest(cid, _) => (MsgKind::AsyncRequest, *cid),
+            Self::Response(cid, _) => (MsgKind::Response, *cid),
+        }
+    }
+}
+
 /// Owned values and prepared stream changes held until publication settles.
 ///
 /// Publish [`Self::encode`], retrying on backpressure, then pass the publication result to
@@ -378,15 +406,9 @@ pub struct PendingMessage<'a> {
 
 /// Message contents and the stream changes their publication commits.
 enum PendingBody {
-    Call {
-        cid: Option<u32>,
-        call: FunctionCall,
-        xfers: SmallVec<[Transfer; 4]>,
-    },
-    Result {
-        cid: u32,
-        result: FunctionCallResult,
-        xfers: SmallVec<[Transfer; 4]>,
+    Message {
+        message: Message,
+        xfers: Transfers,
     },
     Stream {
         records: SmallVec<[Record; 8]>,
@@ -395,37 +417,40 @@ enum PendingBody {
 }
 
 impl<'a> PendingMessage<'a> {
+    /// Own `message` and prepare its reader transfers for publication.
+    ///
+    /// Fails when a call declares unsupported return types or a reader cannot transfer.
+    pub fn new(message: Message, streams: &'a mut Mux) -> Result<Self> {
+        let xfers = match &message {
+            Message::Post(call) | Message::Request(_, call) | Message::AsyncRequest(_, call) => {
+                FunctionCall::check_return_types(&call.return_types)?;
+                streams.prepare_transfers(call.readers())?
+            }
+            Message::Response(_, result) => streams.prepare_transfers(result.readers())?,
+        };
+
+        let body = PendingBody::Message { message, xfers };
+        Ok(Self { streams, body })
+    }
+
     /// Own `call` and prepare its reader transfers for publication as `cid`.
     pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        FunctionCall::check_return_types(&call.return_types)?;
-        let xfers = streams.prepare_transfers(call.readers())?;
+        Self::new(Message::Request(cid, call), streams)
+    }
 
-        let body = PendingBody::Call {
-            cid: Some(cid),
-            call,
-            xfers,
-        };
-        Ok(Self { streams, body })
+    /// Allow the callee to complete `cid` after the request's turn.
+    pub fn new_async_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        Self::new(Message::AsyncRequest(cid, call), streams)
     }
 
     /// Prepare a host call with no reply. `call` must declare no return types.
     pub fn new_post(call: FunctionCall, streams: &'a mut Mux) -> Result<Self> {
-        let xfers = streams.prepare_transfers(call.readers())?;
-
-        let body = PendingBody::Call {
-            cid: None,
-            call,
-            xfers,
-        };
-        Ok(Self { streams, body })
+        Self::new(Message::Post(call), streams)
     }
 
     /// Own `result` and prepare its reader transfers for publication as `cid`.
     pub fn new_result(result: FunctionCallResult, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        let xfers = streams.prepare_transfers(result.readers())?;
-
-        let body = PendingBody::Result { result, cid, xfers };
-        Ok(Self { streams, body })
+        Self::new(Message::Response(cid, result), streams)
     }
 
     /// Prepare the next `Stream` message, at most `max_len` bytes with its header.
@@ -459,17 +484,23 @@ impl<'a> PendingMessage<'a> {
         let mut externals = ExternalValues::new();
 
         let (kind, cid, control) = match &self.body {
-            PendingBody::Call { call, cid, xfers } => {
-                let control = call.encode(buffer, &mut externals, xfers)?;
+            PendingBody::Message { message, xfers } => {
+                let (kind, cid) = message.header();
 
-                match cid {
-                    Some(cid) => (MsgKind::Request, *cid, control),
-                    None => (MsgKind::Post, 0, control),
-                }
-            }
-            PendingBody::Result { result, cid, xfers } => {
-                let control = result.encode(buffer, &mut externals, xfers)?;
-                (MsgKind::Response, *cid, control)
+                let control = match message {
+                    Message::Post(call)
+                    | Message::Request(_, call)
+                    | Message::AsyncRequest(_, call) => {
+                        // encoded control data for the call
+                        call.encode(buffer, &mut externals, xfers)?
+                    }
+                    Message::Response(_, result) => {
+                        // encoded control data for the result
+                        result.encode(buffer, &mut externals, xfers)?
+                    }
+                };
+
+                (kind, cid, control)
             }
             PendingBody::Stream { records, payloads } => {
                 let mut batch = BatchEncoder::new(buffer);
@@ -498,14 +529,18 @@ impl<'a> PendingMessage<'a> {
         match res {
             Ok(value) => {
                 match self.body {
-                    PendingBody::Call { call, xfers, .. } => {
-                        let readers = call.into_readers();
-                        self.streams.commit_transfers(readers.zip(xfers));
-                    }
-                    PendingBody::Result { result, xfers, .. } => {
-                        let readers = result.into_readers();
-                        self.streams.commit_transfers(readers.zip(xfers));
-                    }
+                    PendingBody::Message { message, xfers } => match message {
+                        Message::Post(call)
+                        | Message::Request(_, call)
+                        | Message::AsyncRequest(_, call) => {
+                            let readers = call.into_readers();
+                            self.streams.commit_transfers(readers.zip(xfers));
+                        }
+                        Message::Response(_, result) => {
+                            let readers = result.into_readers();
+                            self.streams.commit_transfers(readers.zip(xfers));
+                        }
+                    },
                     PendingBody::Stream { records, .. } => {
                         self.streams.commit_records(records);
                     }
