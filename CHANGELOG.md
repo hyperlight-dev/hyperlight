@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
+* The `async-calls` feature lets Rust guests export `async fn` with
+  `#[guest_function]`. Hosts can use `Sandbox::call_handle` and
+  `Sandbox::block_on` to run overlapping calls that finish in any order.
+  This feature does not require `streams`.
 * Rust guests can queue host calls without waiting for replies using
   `host_comm::post_host` or `host_comm::post_host_function`. C guests use
   `hl_post_host_function`. The host runs posts in queue order at the next
@@ -32,8 +36,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 * **Breaking:** Exhaustive matches on `hyperlight_common::transport::MsgKind`
-  must handle `Post` and `Status`. Guests that post calls require a host that
-  supports it.
+  must handle `Post`, `Status` and `AsyncRequest`. Guests that post calls
+  require a host that supports posts. Async calls require a guest that
+  understands `AsyncRequest`.
+* **Breaking:** Exhaustive matches on `hyperlight_guest::transport::DispatchAction`
+  must handle `AsyncCall`.
+* **Breaking:** `GuestContext::send_h2g_result` and `finish_progress_turn`
+  are removed. Call `publish_h2g_result` for each result and `finish_turn`
+  once per turn, even when there are no results.
 * **Breaking:** `MsgKind::Status` replaces `stream::Record::Status`. Import
   `StatusFlags` from `hyperlight_common::transport`. The transport tracks
   guest activity without `Mux::status` or `PendingMessage::new_status`.

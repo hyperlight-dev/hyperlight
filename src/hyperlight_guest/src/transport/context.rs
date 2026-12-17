@@ -61,6 +61,8 @@ type H2gProducer = VirtqProducer<GuestMemOps, NoopNotifier>;
 pub enum DispatchAction {
     /// Invoke one guest function and return its correlation ID.
     Call(u32, FunctionCall),
+    /// The guest may send this call's result from a task.
+    AsyncCall(u32, FunctionCall),
     /// Run ready tasks and flush stream records.
     Progress,
 }
@@ -307,6 +309,11 @@ impl GuestContext {
                 let call = codec::decode_request(header.control_len, payload, &mut self.mux)?;
                 DispatchAction::Call(header.cid, call)
             }
+            MsgKind::AsyncRequest => {
+                ensure!(header.cid != 0, "Invalid async request framing");
+                let call = codec::decode_request(header.control_len, payload, &mut self.mux)?;
+                DispatchAction::AsyncCall(header.cid, call)
+            }
             MsgKind::Stream => {
                 // ensure cid downstream
                 self.recv_stream(header, payload)?;
@@ -389,9 +396,12 @@ impl GuestContext {
         Ok(Some((header, payload)))
     }
 
-    /// Publish the result before any records for the readers it transfers.
-    pub fn send_h2g_result(&mut self, cid: u32, result: FunctionCallResult) -> Result<()> {
-        self.g2h_producer.reclaim()?;
+    /// Publish a result before any records for the readers it transfers.
+    pub fn publish_h2g_result(&mut self, cid: u32, result: FunctionCallResult) -> Result<()> {
+        // Reuse acknowledged log buffers without forcing a wait.
+        if self.g2h_producer.num_inflight() != 0 {
+            self.g2h_producer.reclaim()?;
+        }
 
         if let Some(message) = self.send_result(cid, result)? {
             let error =
@@ -402,7 +412,7 @@ impl GuestContext {
             }
         }
 
-        self.finish_turn()
+        Ok(())
     }
 
     /// Publish a result, or return the admission error to send to the host.
@@ -445,14 +455,10 @@ impl GuestContext {
         Ok(())
     }
 
-    /// Report work left by polling guest tasks, even on a turn with no output.
-    pub fn finish_progress_turn(&mut self) -> Result<()> {
+    /// Flush streams, report activity and refill H2G once per turn.
+    /// Call after polling ready tasks and publishing any results.
+    pub fn finish_turn(&mut self) -> Result<()> {
         self.g2h_producer.reclaim()?;
-        self.finish_turn()
-    }
-
-    /// Report activity after reader transfers and stream records have settled.
-    fn finish_turn(&mut self) -> Result<()> {
         self.flush_streams()?;
         self.publish_status()?;
         self.prefill_h2g()

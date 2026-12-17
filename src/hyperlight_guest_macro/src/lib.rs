@@ -38,6 +38,7 @@ impl Parse for NameArg {
 /// The function arguments must be supported parameter types, and the return type must be
 /// a supported return type or a `Result<T, HyperlightGuestError>` with T being a supported
 /// return type. Guest functions take at most 32 parameters, the limit `ValueTuple` sets.
+/// With `async-calls` on `hyperlight-guest-bin`, an `async fn` runs as a guest task.
 ///
 /// # Note
 /// The function will be registered with the host at program initialization regardless of
@@ -114,15 +115,11 @@ pub fn guest_function(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     }
 
-    // Check that the function is not async.
-    if fn_declaration.sig.asyncness.is_some() {
-        return Error::new(
-            fn_declaration.sig.asyncness.span(),
-            "Async functions are not allowed in guest functions",
-        )
-        .to_compile_error()
-        .into();
-    }
+    let register = if fn_declaration.sig.asyncness.is_some() {
+        quote!(register_async_fn)
+    } else {
+        quote!(register_fn)
+    };
 
     // The generated code will replace the decorated code, so we need to
     // include the original function declaration in the output.
@@ -135,7 +132,7 @@ pub fn guest_function(attr: TokenStream, item: TokenStream) -> TokenStream {
             #[#crate_name::__private::linkme::distributed_slice(#crate_name::__private::GUEST_FUNCTION_INIT)]
             #[linkme(crate = #crate_name::__private::linkme)]
             static REGISTRATION: fn() = || {
-                #crate_name::guest_function::register::register_fn(#exported_name, #ident);
+                #crate_name::guest_function::register::#register(#exported_name, #ident);
             };
         };
     };

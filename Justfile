@@ -355,9 +355,10 @@ test-rust-gdb-debugging target=default-target features="":
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --example guest-debugging {{ if features =="" {'--features gdb'} else { "--features gdb," + features } }}
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} -p hyperlight-host --lib {{ if features =="" {'--features gdb'} else { "--features gdb," + features } }} -- hypervisor::gdb:: hypervisor::hyperlight_vm::debug::tests:: gdb_recovery_tests::
 
-# Stream unit and integration tests use the Rust simple guest.
+# Streams and async calls share the guest executor and the host driver.
 test-streams target=default-target:
-    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams --lib --test stream_tests --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
+    {{ cargo-cmd }} test -p hyperlight-host --features streams --test stream_tests --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
+    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams,async-calls --lib --test stream_tests --test async_calls --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
 
 # rust test for crashdump
 test-rust-crashdump target=default-target features="":

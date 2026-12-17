@@ -3,7 +3,7 @@
 
 use hyperlight_common::transport::StatusFlags;
 
-/// Dispatch has no tasks to poll without streams.
+/// Dispatch has no tasks to poll without streams or async calls.
 #[inline]
 pub fn run_ready() {}
 

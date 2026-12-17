@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use crate::flatbuffer_wrappers::function_call::FunctionCall;
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
-use crate::stream::{BatchEncoder, Mux, Record, Transfer};
+use crate::stream::{BatchEncoder, Mux, Record, Transfers};
 use crate::virtq::{MemOps, RecvChain, Segments, VirtqError, zeroed_vec};
 
 /// Message types for the virtqueue wire protocol. Codes 0x04 and 0x05 are reserved.
@@ -36,6 +36,8 @@ pub enum MsgKind {
     Post = 0x07,
     /// Guest activity, encoded as one byte of [`StatusFlags`].
     Status = 0x08,
+    /// A function call whose response may arrive in a later turn.
+    AsyncRequest = 0x09,
 }
 
 impl TryFrom<u8> for MsgKind {
@@ -49,6 +51,7 @@ impl TryFrom<u8> for MsgKind {
             0x06 => Ok(Self::Log),
             0x07 => Ok(Self::Post),
             0x08 => Ok(Self::Status),
+            0x09 => Ok(Self::AsyncRequest),
             other => Err(other),
         }
     }
@@ -379,14 +382,14 @@ pub struct PendingMessage<'a> {
 /// Message contents and the stream changes their publication commits.
 enum PendingBody {
     Call {
-        cid: Option<u32>,
+        kind: CallKind,
         call: FunctionCall,
-        xfers: SmallVec<[Transfer; 4]>,
+        xfers: Transfers,
     },
     Result {
         cid: u32,
         result: FunctionCallResult,
-        xfers: SmallVec<[Transfer; 4]>,
+        xfers: Transfers,
     },
     Stream {
         records: SmallVec<[Record; 8]>,
@@ -394,30 +397,36 @@ enum PendingBody {
     },
 }
 
+/// Only calls that expect a reply carry a correlation ID.
+enum CallKind {
+    Post,
+    Sync(u32),
+    Async(u32),
+}
+
 impl<'a> PendingMessage<'a> {
-    /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+    /// Check return types before preparing the argument readers for transfer.
+    fn new(call: FunctionCall, kind: CallKind, streams: &'a mut Mux) -> Result<Self> {
         FunctionCall::check_return_types(&call.return_types)?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
-        let body = PendingBody::Call {
-            cid: Some(cid),
-            call,
-            xfers,
-        };
+        let body = PendingBody::Call { kind, call, xfers };
         Ok(Self { streams, body })
+    }
+
+    /// Own `call` and prepare its reader transfers for publication as `cid`.
+    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        Self::new(call, CallKind::Sync(cid), streams)
+    }
+
+    /// Allow the callee to complete `cid` after the request's turn.
+    pub fn new_async_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+        Self::new(call, CallKind::Async(cid), streams)
     }
 
     /// Prepare a host call with no reply. `call` must declare no return types.
     pub fn new_post(call: FunctionCall, streams: &'a mut Mux) -> Result<Self> {
-        let xfers = streams.prepare_transfers(call.readers())?;
-
-        let body = PendingBody::Call {
-            cid: None,
-            call,
-            xfers,
-        };
-        Ok(Self { streams, body })
+        Self::new(call, CallKind::Post, streams)
     }
 
     /// Own `result` and prepare its reader transfers for publication as `cid`.
@@ -459,17 +468,14 @@ impl<'a> PendingMessage<'a> {
         let mut externals = ExternalValues::new();
 
         let (kind, cid, control) = match &self.body {
-            PendingBody::Call { call, cid, xfers } => {
+            PendingBody::Call { kind, call, xfers } => {
                 let control = call.encode(buffer, &mut externals, xfers)?;
 
-                match cid {
-                    Some(cid) => (MsgKind::Request, *cid, control),
-                    None => (MsgKind::Post, 0, control),
+                match kind {
+                    CallKind::Post => (MsgKind::Post, 0, control),
+                    CallKind::Sync(cid) => (MsgKind::Request, *cid, control),
+                    CallKind::Async(cid) => (MsgKind::AsyncRequest, *cid, control),
                 }
-            }
-            PendingBody::Result { result, cid, xfers } => {
-                let control = result.encode(buffer, &mut externals, xfers)?;
-                (MsgKind::Response, *cid, control)
             }
             PendingBody::Stream { records, payloads } => {
                 let mut batch = BatchEncoder::new(buffer);
@@ -483,6 +489,10 @@ impl<'a> PendingMessage<'a> {
 
                 // Stream messages do not carry a correlation ID.
                 (MsgKind::Stream, 0, control)
+            }
+            PendingBody::Result { result, cid, xfers } => {
+                let control = result.encode(buffer, &mut externals, xfers)?;
+                (MsgKind::Response, *cid, control)
             }
         };
 

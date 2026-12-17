@@ -41,7 +41,7 @@ use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionTyp
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory, SharedMemory};
 use crate::metrics::{METRIC_ERRONEOUS_VCPU_KICKS, METRIC_GUEST_CANCELLATION};
-use crate::sandbox::dispatch::GuestRequestError;
+use crate::sandbox::dispatch::DispatchError;
 use crate::sandbox::outb::{HandleOutbError, handle_outb};
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 #[cfg(feature = "mem_profile")]
@@ -118,7 +118,7 @@ pub enum DispatchGuestCallError {
     #[error("Failed to run vm: {0}")]
     Run(#[from] RunVmError),
     #[error("Failed to handle guest request: {0}")]
-    GuestRequest(#[from] GuestRequestError),
+    GuestRequest(#[from] DispatchError),
     #[error("Failed to setup registers: {0}")]
     SetupRegs(RegisterError),
     #[error("VM was uninitialized")]
@@ -173,7 +173,7 @@ pub enum InitializeError {
     #[error("Failed to run vm: {0}")]
     Run(#[from] RunVmError),
     #[error("Failed to handle guest request: {0}")]
-    GuestRequest(#[from] GuestRequestError),
+    GuestRequest(#[from] DispatchError),
     #[error("Failed to setup registers: {0}")]
     SetupRegs(#[from] RegisterError),
     #[error("Guest initialised stack pointer to architecturally invalid value: {0}")]

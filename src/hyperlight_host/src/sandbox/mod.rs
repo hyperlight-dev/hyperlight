@@ -33,6 +33,8 @@ pub mod snapshot;
 
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 mod callable;
+#[cfg(feature = "async-calls")]
+mod guest_calls;
 
 /// Module for tracing guest execution
 #[cfg(feature = "trace_guest")]
@@ -47,6 +49,8 @@ pub use config::QueueConfig;
 /// Re-export for `SandboxConfiguration` type
 #[allow(deprecated)]
 pub use config::SandboxConfiguration;
+#[cfg(feature = "async-calls")]
+pub use guest_calls::CallHandle;
 /// Re-export for the deprecated `MultiUseSandbox` name
 #[allow(deprecated)]
 pub use initialized::MultiUseSandbox;
