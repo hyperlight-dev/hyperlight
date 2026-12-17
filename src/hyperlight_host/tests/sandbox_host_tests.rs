@@ -1158,6 +1158,80 @@ fn oversized_fixed_host_error_returns_transport_error() {
     });
 }
 
+/// Return the call count so a synchronous caller observes the preceding posts.
+fn host_record(builder: SandboxBuilder, records: &Arc<Mutex<Vec<i32>>>) -> SandboxBuilder {
+    let records = records.clone();
+
+    builder.host_function("HostRecord", move |value: i32| {
+        let mut records = records.lock().unwrap();
+        records.push(value);
+        records.len() as i32
+    })
+}
+
+#[test]
+fn posts_run_before_the_guest_call_returns() {
+    with_all_guests(|path| {
+        let records = Arc::default();
+        let mut sandbox = host_record(SandboxBuilder::from_file(path), &records)
+            .build()
+            .unwrap();
+
+        sandbox.call::<()>("PostHostCalls", 3_i32).unwrap();
+
+        assert_eq!(*records.lock().unwrap(), [0, 1, 2]);
+    });
+}
+
+#[test]
+fn posts_run_before_a_synchronous_host_call() {
+    with_all_guests(|path| {
+        let records = Arc::default();
+        let mut sandbox = host_record(SandboxBuilder::from_file(path), &records)
+            .build()
+            .unwrap();
+
+        let count: i32 = sandbox.call("PostHostCallsThenCallHost", 3_i32).unwrap();
+
+        assert_eq!(count, 4);
+        assert_eq!(*records.lock().unwrap(), [0, 1, 2, 3]);
+    });
+}
+
+#[test]
+fn unknown_post_poisons_the_sandbox() {
+    with_all_sandboxes(|mut sandbox| {
+        let err = sandbox.call::<()>("PostHostCalls", 1_i32).unwrap_err();
+        let HyperlightError::HyperlightVmError(inner) = err else {
+            panic!("Unexpected error: {err:?}");
+        };
+
+        let msg = inner.to_string();
+        assert!(
+            msg.contains("Posted host function HostRecord failed"),
+            "{msg}"
+        );
+        assert!(sandbox.status().is_poisoned());
+    });
+}
+
+/// Both the next post and the final result must be able to drain a full ring.
+#[test]
+fn posts_fill_and_reuse_the_queue() {
+    let records = Arc::default();
+    let configure = |builder: SandboxBuilder| {
+        host_record(builder, &records)
+            .guest_to_host_queue_size(4)
+            .guest_log_level(tracing_core::LevelFilter::OFF)
+    };
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        sandbox.call::<()>("PostHostCalls", 64_i32).unwrap();
+    });
+
+    assert_eq!(*records.lock().unwrap(), (0..64).collect::<Vec<_>>());
+}
+
 #[test]
 fn callback_test_parallel() {
     #[cfg(all(target_arch = "aarch64", target_os = "windows"))]

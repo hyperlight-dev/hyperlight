@@ -433,9 +433,8 @@ impl Mux {
     /// - READY while a record is pending.
     /// - ACTIVE while a [`SendStream`] or [`RecvStream`] exists.
     ///
-    /// Call it after a turn's last stream batch, so READY covers the records left
-    /// pending. A call turn's flush leaves G2H room for it. The host sends no
-    /// STATUS and always gets `None`.
+    /// Call it after flushing stream records so READY covers those left pending.
+    /// The host sends no STATUS and always gets `None`.
     pub(crate) fn pending_status(&self, mut status: StatusFlags) -> Option<Record> {
         if self.side == Side::Host || self.failed {
             return None;

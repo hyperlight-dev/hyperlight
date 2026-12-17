@@ -31,6 +31,8 @@ pub enum MsgKind {
     Stream = 0x03,
     /// A guest log message (GuestLogData payload follows).
     Log = 0x06,
+    /// A host function call with no reply (FunctionCall payload follows).
+    Post = 0x07,
 }
 
 impl TryFrom<u8> for MsgKind {
@@ -42,6 +44,7 @@ impl TryFrom<u8> for MsgKind {
             0x02 => Ok(Self::Response),
             0x03 => Ok(Self::Stream),
             0x06 => Ok(Self::Log),
+            0x07 => Ok(Self::Post),
             other => Err(other),
         }
     }
@@ -361,7 +364,7 @@ pub struct PendingMessage<'a> {
 /// Message contents and the stream changes their publication commits.
 enum PendingBody {
     Call {
-        cid: u32,
+        cid: Option<u32>,
         call: FunctionCall,
         xfers: SmallVec<[Transfer; 4]>,
     },
@@ -382,7 +385,23 @@ impl<'a> PendingMessage<'a> {
         FunctionCall::check_return_types(&call.return_types)?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
-        let body = PendingBody::Call { call, cid, xfers };
+        let body = PendingBody::Call {
+            cid: Some(cid),
+            call,
+            xfers,
+        };
+        Ok(Self { streams, body })
+    }
+
+    /// Prepare a host call with no reply. `call` must declare no return types.
+    pub fn new_post(call: FunctionCall, streams: &'a mut Mux) -> Result<Self> {
+        let xfers = streams.prepare_transfers(call.readers())?;
+
+        let body = PendingBody::Call {
+            cid: None,
+            call,
+            xfers,
+        };
         Ok(Self { streams, body })
     }
 
@@ -445,7 +464,11 @@ impl<'a> PendingMessage<'a> {
         let (kind, cid, control) = match &self.body {
             PendingBody::Call { call, cid, xfers } => {
                 let control = call.encode(buffer, &mut externals, xfers)?;
-                (MsgKind::Request, *cid, control)
+
+                match cid {
+                    Some(cid) => (MsgKind::Request, *cid, control),
+                    None => (MsgKind::Post, 0, control),
+                }
             }
             PendingBody::Result { result, cid, xfers } => {
                 let control = result.encode(buffer, &mut externals, xfers)?;

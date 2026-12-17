@@ -548,6 +548,34 @@ int read_stashed_host_return(void) {
   return hl_get_host_return_value_as_Int();
 }
 
+static void post_host_records(int32_t count) {
+  for (int32_t i = 0; i < count; i++) {
+    hl_Parameter param = {.tag = hl_ValueType_Int, .value = {.Int = i}};
+    const hl_FunctionCall call = {.function_name = "HostRecord",
+                                  .parameters = &param,
+                                  .parameters_len = 1,
+                                  .return_type = hl_ValueType_Void};
+    hl_post_host_function(&call);
+  }
+}
+
+hl_ReturnValue *post_host_calls(const hl_FunctionCall *function_call) {
+  post_host_records(function_call->parameters[0].value.Int);
+  return hl_result_from_Void();
+}
+
+int post_host_calls_then_call_host(int count) {
+  post_host_records(count);
+
+  hl_Parameter param = {.tag = hl_ValueType_Int, .value = {.Int = count}};
+  const hl_FunctionCall call = {.function_name = "HostRecord",
+                                .parameters = &param,
+                                .parameters_len = 1,
+                                .return_type = hl_ValueType_Int};
+  hl_call_host_function(&call);
+  return hl_get_host_return_value_as_Int();
+}
+
 HYPERLIGHT_WRAP_FUNCTION(guest_fn_checks_if_host_returns_float_value, Float, 2, Float, Float)
 HYPERLIGHT_WRAP_FUNCTION(guest_fn_checks_if_host_returns_double_value, Double, 2, Double, Double)
 HYPERLIGHT_WRAP_FUNCTION(guest_fn_checks_if_host_returns_string_value, String, 0)
@@ -591,6 +619,7 @@ HYPERLIGHT_WRAP_FUNCTION(execute_on_stack, Int, 0)
 HYPERLIGHT_WRAP_FUNCTION(log_message, Int, 2, String, Long)
 // HYPERLIGHT_WRAP_FUNCTION(twenty_four_k_in_eight_k_out, VecBytes, 1, VecBytes) is not valid for functions that return VecBytes
 HYPERLIGHT_WRAP_FUNCTION(read_stashed_host_return, Int, 0)
+HYPERLIGHT_WRAP_FUNCTION(post_host_calls_then_call_host, Int, 1, Int)
 
 void hyperlight_main(void)
 {
@@ -651,6 +680,8 @@ void hyperlight_main(void)
     hl_register_function_definition("ReturnValueWithError", return_value_with_error, 0, (hl_ValueType[]){0}, hl_ValueType_VecBytes);
     hl_register_function_definition("StashHostReturnAndError", stash_host_return_and_error, 0, (hl_ValueType[]){0}, hl_ValueType_Void);
     HYPERLIGHT_REGISTER_FUNCTION("ReadStashedHostReturn", read_stashed_host_return);
+    hl_register_function_definition("PostHostCalls", post_host_calls, 1, (hl_ValueType[]){hl_ValueType_Int}, hl_ValueType_Void);
+    HYPERLIGHT_REGISTER_FUNCTION("PostHostCallsThenCallHost", post_host_calls_then_call_host);
 }
 
 // This dispatch function is only used when the host dispatches a guest function
