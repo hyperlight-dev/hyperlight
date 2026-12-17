@@ -3712,6 +3712,38 @@ mod tests {
         assert!(sandbox.status().is_poisoned());
     }
 
+    #[cfg(feature = "async-calls")]
+    #[test]
+    fn a_post_cannot_start_an_async_host_function() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .host_function_async("HostRecord", move |_: i32| {
+                flag.store(true, Ordering::Relaxed);
+                async {}
+            })
+            .build()
+            .unwrap();
+
+        let err = sandbox.call::<()>("PostHostCalls", 1_i32).unwrap_err();
+
+        let HyperlightError::HyperlightVmError(HyperlightVmError::DispatchGuestCall(
+            DispatchGuestCallError::GuestRequest(inner),
+        )) = err
+        else {
+            panic!("Unexpected error: {err:?}");
+        };
+
+        assert_matches!(
+            inner,
+            DispatchError::PostFailed(name, reason)
+                if name == "HostRecord" && reason.contains("requires an async call")
+        );
+        assert!(!started.load(Ordering::Relaxed));
+        assert!(sandbox.status().is_poisoned());
+    }
+
     /// An immediate notification would stop the guest before it queued its result.
     #[test]
     fn failed_c_post_leaves_the_guest_result_queued_at_halt() {

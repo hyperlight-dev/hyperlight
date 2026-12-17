@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+#[cfg(feature = "async-calls")]
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use hyperlight_common::flatbuffer_wrappers::function_types::Values;
@@ -22,6 +24,18 @@ pub trait Registerable {
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> Result<()>;
+
+    /// Register an async host function.
+    ///
+    /// See [`SandboxBuilder::host_function_async`](crate::SandboxBuilder::host_function_async).
+    #[cfg(feature = "async-calls")]
+    fn register_host_function_async<Args: ValueTuple, Output: ValueTuple>(
+        &mut self,
+        name: &str,
+        hf: impl AsyncHostFunction<Output, Args>,
+    ) -> Result<()> {
+        self.register_host_function(name, HostFunction::new_async(hf))
+    }
 }
 #[allow(deprecated)]
 impl Registerable for UninitializedSandbox {
@@ -138,15 +152,38 @@ where
     // because the concrete type F might implement `Function<..>` for multiple
     // arguments and return types, and that would means implementing `SomeTrait`
     // multiple times for the same type F.
-
-    // Use Arc in here instead of Box because it's useful in tests and
-    // presumably in other places to be able to clone a HostFunction and
-    // use it across different sandboxes.
-    func: Arc<dyn Function<Output, Args, HyperlightError> + Send + Sync + 'static>,
+    func: Callback<Output, Args>,
 }
 
-pub(crate) struct TypeErasedHostFunction {
-    func: Box<dyn Fn(Values) -> Result<Values> + Send + Sync + 'static>,
+/// A synchronous or async host function.
+///
+/// The variants hold an `Arc` so a cloned [`HostFunction`] can be used
+/// across different sandboxes.
+#[derive(Clone)]
+enum Callback<Output, Args>
+where
+    Args: ValueTuple,
+    Output: ValueTuple,
+{
+    Sync(Arc<dyn Function<Output, Args, HyperlightError> + Send + Sync + 'static>),
+    #[cfg(feature = "async-calls")]
+    Async(Arc<dyn Fn(Args) -> Result<HostFuture> + Send + Sync + 'static>),
+}
+
+/// A started async host call with its result erased to [`Values`].
+#[cfg(feature = "async-calls")]
+pub(crate) type HostFuture = Pin<Box<dyn Future<Output = Result<Values>> + Send + 'static>>;
+
+/// The error for a synchronous call or post to an async host function.
+#[cfg(feature = "async-calls")]
+const ASYNC_CALL_REQUIRED: &str = "Host function requires an async call";
+
+/// A host function with its argument and result types erased.
+pub(crate) enum TypeErasedHostFunction {
+    Sync(Box<dyn Fn(Values) -> Result<Values> + Send + Sync + 'static>),
+    #[cfg(feature = "async-calls")]
+    #[expect(dead_code, reason = "the dispatcher does not start async host calls")]
+    Async(Box<dyn Fn(Values) -> Result<HostFuture> + Send + Sync + 'static>),
 }
 
 impl<Args, Output> HostFunction<Output, Args>
@@ -154,15 +191,47 @@ where
     Args: ValueTuple,
     Output: ValueTuple,
 {
+    /// Create a host function from an async closure.
+    ///
+    /// See [`SandboxBuilder::host_function_async`](crate::SandboxBuilder::host_function_async).
+    #[cfg(feature = "async-calls")]
+    pub fn new_async(func: impl AsyncHostFunction<Output, Args>) -> Self {
+        let func = Mutex::new(func);
+
+        let start = move |args: Args| -> Result<HostFuture> {
+            let mut func = func
+                .lock()
+                .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?;
+
+            Ok(func.start(args))
+        };
+
+        HostFunction {
+            func: Callback::Async(Arc::new(start)),
+        }
+    }
+
     /// Call the host function with the given arguments.
+    ///
+    /// An async function returns an error without running.
     pub fn call(&self, args: Args) -> Result<Output> {
-        self.func.call(args)
+        match &self.func {
+            Callback::Sync(func) => func.call(args),
+
+            #[cfg(feature = "async-calls")]
+            Callback::Async(_) => Err(HyperlightError::Error(ASYNC_CALL_REQUIRED.into())),
+        }
     }
 }
 
 impl TypeErasedHostFunction {
     pub(crate) fn call(&self, args: Values) -> Result<Values> {
-        (self.func)(args)
+        match self {
+            Self::Sync(func) => func(args),
+
+            #[cfg(feature = "async-calls")]
+            Self::Async(_) => Err(HyperlightError::Error(ASYNC_CALL_REQUIRED.into())),
+        }
     }
 }
 
@@ -185,11 +254,18 @@ where
     Output: ValueTuple,
 {
     fn from(func: HostFunction<Output, Args>) -> TypeErasedHostFunction {
-        TypeErasedHostFunction {
-            func: Box::new(move |args: Values| {
+        match func.func {
+            Callback::Sync(func) => TypeErasedHostFunction::Sync(Box::new(move |args: Values| {
                 let args = Args::from_value(args)?;
                 Ok(func.call(args)?.into_value())
-            }),
+            })),
+
+            #[cfg(feature = "async-calls")]
+            Callback::Async(start) => {
+                TypeErasedHostFunction::Async(Box::new(move |args: Values| {
+                    start(Args::from_value(args)?)
+                }))
+            }
         }
     }
 }
@@ -216,13 +292,48 @@ macro_rules! impl_host_function {
                     (func)($($p),*).into_result()
                 };
                 let func = Arc::new(func);
-                HostFunction { func }
+                HostFunction { func: Callback::Sync(func) }
             }
         }
     };
 }
 
 for_each_tuple!(impl_host_function);
+
+/// An async closure that can be registered as a host function.
+///
+/// It is implemented for `FnMut` closures with supported argument types that
+/// return a `Send + 'static` future. The future outputs a supported value or a
+/// [`Result`] of one. The future cannot borrow from the closure, so clone
+/// captured state into it.
+#[cfg(feature = "async-calls")]
+pub trait AsyncHostFunction<Output, Args>: Send + 'static {
+    /// Run the closure and erase the result type of its future.
+    #[doc(hidden)]
+    fn start(&mut self, args: Args) -> HostFuture;
+}
+
+#[cfg(feature = "async-calls")]
+macro_rules! impl_async_host_function {
+    ([$N:expr] ($($p:ident: $P:ident),*)) => {
+        impl<F, Fut, R, $($P),*> AsyncHostFunction<R::ReturnType, ($($P,)*)> for F
+        where
+            F: FnMut($($P),*) -> Fut + Send + 'static,
+            Fut: Future<Output = R> + Send + 'static,
+            ($($P,)*): ValueTuple,
+            R: ResultType<HyperlightError>,
+        {
+            fn start(&mut self, ($($p,)*): ($($P,)*)) -> HostFuture {
+                let future = (self)($($p),*);
+
+                Box::pin(async move { future.await.into_result().map(|output| output.into_value()) })
+            }
+        }
+    };
+}
+
+#[cfg(feature = "async-calls")]
+for_each_tuple!(impl_async_host_function);
 
 #[allow(deprecated)]
 pub(crate) fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
@@ -245,4 +356,31 @@ pub(crate) fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
         .register_host_function(name.to_string(), entry);
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "async-calls"))]
+mod tests {
+    use std::assert_matches;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{ASYNC_CALL_REQUIRED, HostFunction};
+    use crate::HyperlightError;
+
+    #[test]
+    fn a_synchronous_call_does_not_start_an_async_function() {
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = started.clone();
+
+        let func = HostFunction::new_async(move |value: i32| {
+            flag.store(true, Ordering::Relaxed);
+            async move { Ok(value) }
+        });
+
+        assert_matches!(
+            func.call((1,)),
+            Err(HyperlightError::Error(message)) if message == ASYNC_CALL_REQUIRED
+        );
+        assert!(!started.load(Ordering::Relaxed));
+    }
 }

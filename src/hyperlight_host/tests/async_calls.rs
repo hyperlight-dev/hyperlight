@@ -6,7 +6,8 @@
 #![cfg(feature = "async-calls")]
 
 use std::pin::pin;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::task::Poll;
 use std::{assert_matches, thread};
 
@@ -108,6 +109,26 @@ fn a_synchronous_request_cannot_start_an_async_task() {
     assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::GuestError, message))
         if message.contains("requires an async call"));
     sandbox.snapshot().unwrap();
+}
+
+#[test]
+fn a_synchronous_host_call_cannot_start_an_async_host_function() {
+    let started = Arc::new(AtomicBool::new(false));
+    let flag = started.clone();
+
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder.host_function_async("HostEchoI32", move |value: i32| {
+            flag.store(true, Ordering::Relaxed);
+            async move { Ok(value) }
+        })
+    });
+
+    let result = sandbox.call::<i32>("RoundTripHostI32", 1i32);
+
+    assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+        if message.contains("requires an async call"));
+    assert!(!started.load(Ordering::Relaxed));
+    assert!(!sandbox.status().is_poisoned());
 }
 
 /// A guest without an executor can reply to an async request in the same turn.

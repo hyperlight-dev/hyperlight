@@ -14,6 +14,8 @@
 ///   host function
 pub(crate) mod host_functions;
 
+#[cfg(feature = "async-calls")]
+pub use host_functions::AsyncHostFunction;
 /// Re-export for `HostFunction` trait
 pub use host_functions::{HostFunction, Registerable};
 /// Re-export for chunk-preserving byte values
