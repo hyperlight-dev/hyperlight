@@ -14,9 +14,10 @@ mod debug;
 pub(crate) mod test_support;
 
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hyperlight_common::log_level::GuestLogFilter;
+use hyperlight_common::outb::VmAction;
 use tracing_core::LevelFilter;
 
 #[cfg(gdb)]
@@ -40,11 +41,13 @@ use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionTyp
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory, SharedMemory};
 use crate::metrics::{METRIC_ERRONEOUS_VCPU_KICKS, METRIC_GUEST_CANCELLATION};
-use crate::sandbox::host_funcs::FunctionRegistry;
+use crate::sandbox::dispatch::GuestRequestError;
 use crate::sandbox::outb::{HandleOutbError, handle_outb};
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
 #[cfg(feature = "mem_profile")]
 use crate::sandbox::trace::MemTraceInfo;
+#[cfg(feature = "trace_guest")]
+use crate::sandbox::trace::TraceContext;
 
 /// Get the logging level filter to pass to the guest entrypoint
 ///
@@ -114,6 +117,8 @@ pub(super) fn get_guest_log_filter(guest_max_log_level: Option<LevelFilter>) -> 
 pub enum DispatchGuestCallError {
     #[error("Failed to run vm: {0}")]
     Run(#[from] RunVmError),
+    #[error("Failed to handle guest request: {0}")]
+    GuestRequest(#[from] GuestRequestError),
     #[error("Failed to setup registers: {0}")]
     SetupRegs(RegisterError),
     #[error("VM was uninitialized")]
@@ -126,7 +131,7 @@ impl DispatchGuestCallError {
         match self {
             // These errors poison the sandbox because they can leave it in an inconsistent state
             // by returning before the guest can unwind properly
-            DispatchGuestCallError::Run(_) => true,
+            DispatchGuestCallError::Run(_) | DispatchGuestCallError::GuestRequest(_) => true,
             DispatchGuestCallError::SetupRegs(_) | DispatchGuestCallError::Uninitialized => false,
         }
     }
@@ -167,6 +172,8 @@ pub enum InitializeError {
     ConvertPointer(String),
     #[error("Failed to run vm: {0}")]
     Run(#[from] RunVmError),
+    #[error("Failed to handle guest request: {0}")]
+    GuestRequest(#[from] GuestRequestError),
     #[error("Failed to setup registers: {0}")]
     SetupRegs(#[from] RegisterError),
     #[error("Guest initialised stack pointer to architecturally invalid value: {0}")]
@@ -354,6 +361,34 @@ pub enum HyperlightVmError {
     UpdateRegion(#[from] UpdateRegionError),
     #[error("Access page table error: {0}")]
     AccessPageTable(#[from] AccessPageTableError),
+}
+
+/// Why the VM returned control to the sandbox.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DispatchExit {
+    /// Service the guest-to-host queue and resume with the current registers.
+    Wait,
+    /// The guest finished this dispatch.
+    Halt,
+}
+
+/// State shared by all vCPU entries until the guest halts.
+/// Keep it on the caller's stack because entered trace spans are not `Send`.
+pub(crate) struct GuestDispatchContext {
+    entered: bool,
+    #[cfg(feature = "trace_guest")]
+    trace: TraceContext,
+}
+
+impl GuestDispatchContext {
+    /// Start a guest call, a progress turn or guest initialization.
+    pub(crate) fn new() -> Self {
+        Self {
+            entered: false,
+            #[cfg(feature = "trace_guest")]
+            trace: TraceContext::new(),
+        }
+    }
 }
 
 /// Represents a Hyperlight Virtual Machine instance.
@@ -635,22 +670,30 @@ impl HyperlightVm {
         self.interrupt_handle.state().clear_cancel();
     }
 
-    pub(super) fn run(
+    /// Continue after a wait without resetting registers or cancellation.
+    pub(crate) fn resume(
         &mut self,
+        ctx: &mut GuestDispatchContext,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
-    ) -> std::result::Result<(), RunVmError> {
+    ) -> Result<DispatchExit, RunVmError> {
+        debug_assert!(!self.pending_tlb_flush);
+        self.run(ctx, mem_mgr)
+    }
+
+    /// Run from the current register state until the guest waits or halts.
+    pub(crate) fn run(
+        &mut self,
+        ctx: &mut GuestDispatchContext,
+        mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
+    ) -> Result<DispatchExit, RunVmError> {
         #[cfg(all(gdb, target_arch = "aarch64"))]
         if self.initial_debug_stop_pending {
             self.initial_debug_stop_pending = false;
             self.handle_debug(mem_mgr, VcpuStopReason::Initial)?;
         }
 
-        // Keeps the trace context and open spans
         #[cfg(feature = "trace_guest")]
-        let mut tc = crate::sandbox::trace::TraceContext::new();
-
-        let mut entered = false;
+        let tc = &mut ctx.trace;
 
         let result = loop {
             // ===== KILL() TIMING POINT 2: Before set_tid() =====
@@ -671,10 +714,10 @@ impl HyperlightVm {
                 // ==== KILL() TIMING POINT 3: Before calling run() ====
                 // If kill() is called and ran to completion BEFORE this line executes:
                 //    - Will still do a VM entry, but signals will be sent until VM exits
-                entered = true;
+                ctx.entered = true;
                 let result = self.vm.run_vcpu(
                     #[cfg(feature = "trace_guest")]
-                    &mut tc,
+                    tc,
                 );
 
                 // End current host trace by closing the current span that captures traces
@@ -763,10 +806,18 @@ impl HyperlightVm {
                 Ok(VmExit::Halt()) => {
                     #[cfg(all(gdb, target_arch = "aarch64"))]
                     self.clear_single_step().map_err(HandleDebugError::from)?;
-                    break Ok(());
+                    break Ok(DispatchExit::Halt);
                 }
                 Ok(VmExit::IoOut(port, data)) => {
-                    self.handle_io(mem_mgr, host_funcs, port, data)?;
+                    if data.is_empty() {
+                        return Err(HandleIoError::NoData.into());
+                    }
+
+                    if port == VmAction::Wait as u16 {
+                        break Ok(DispatchExit::Wait);
+                    }
+
+                    self.handle_io(mem_mgr, port, data)?;
                 }
                 Ok(VmExit::MmioRead(addr)) => {
                     let all_regions = self.get_mapped_regions();
@@ -837,7 +888,7 @@ impl HyperlightVm {
 
                     metrics::counter!(METRIC_GUEST_CANCELLATION).increment(1);
 
-                    if !entered && !debug_interrupted {
+                    if !ctx.entered && !debug_interrupted {
                         break Err(RunVmError::CancelledBeforeEntry);
                     }
 
@@ -854,7 +905,7 @@ impl HyperlightVm {
         };
 
         match result {
-            Ok(_) => Ok(()),
+            Ok(exit) => Ok(exit),
             Err(e @ (RunVmError::CancelledBeforeEntry | RunVmError::ExecutionCancelledByHost)) => {
                 Err(e)
             }
@@ -880,14 +931,9 @@ impl HyperlightVm {
     fn handle_io(
         &mut self,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
         port: u16,
         data: Vec<u8>,
     ) -> std::result::Result<(), HandleIoError> {
-        if data.is_empty() {
-            return Err(HandleIoError::NoData);
-        }
-
         #[allow(clippy::get_first)]
         let val = u32::from_le_bytes([
             data.get(0).copied().unwrap_or(0),
@@ -899,12 +945,12 @@ impl HyperlightVm {
         #[cfg(feature = "mem_profile")]
         {
             let regs = self.vm.regs().map_err(HandleIoError::GetRegs)?;
-            handle_outb(mem_mgr, host_funcs, port, val, &regs, &mut self.trace_info)?;
+            handle_outb(mem_mgr, port, val, &regs, &mut self.trace_info)?;
         }
 
         #[cfg(not(feature = "mem_profile"))]
         {
-            handle_outb(mem_mgr, host_funcs, port, val)?;
+            handle_outb(mem_mgr, port, val)?;
         }
 
         Ok(())

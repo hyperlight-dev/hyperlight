@@ -16,22 +16,28 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{ValueType, Values};
+use hyperlight_common::flatbuffer_wrappers::function_types::{
+    FunctionCallResult, ValueType, Values,
+};
 use hyperlight_common::stream::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
 use super::Callable;
+use super::dispatch::{DispatchError, GuestRequestError, PendingCall, dispatch_guest_requests};
 use super::file_mapping::prepare_file_cow;
 use super::host_funcs::FunctionRegistry;
-use super::snapshot::{Snapshot, SnapshotOptions};
+use super::snapshot::{NextAction, Snapshot, SnapshotOptions};
 use crate::func::ValueTuple;
 #[cfg(feature = "streams")]
 use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
 #[cfg(feature = "streams")]
-use crate::hypervisor::hyperlight_vm::{DispatchGuestCallError, RunVmError};
-use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
+use crate::hypervisor::hyperlight_vm::DispatchGuestCallError;
+use crate::hypervisor::hyperlight_vm::{
+    DispatchExit, GuestDispatchContext, HyperlightVm, HyperlightVmError, InitializeError,
+    RunVmError,
+};
 use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 use crate::mem::mgr::SandboxMemoryManager;
@@ -151,6 +157,7 @@ enum DispatchKind {
 }
 
 /// The same public cancellation error can leave the sandbox ready or poisoned.
+#[derive(Debug)]
 struct GuestExecutionError {
     error: HyperlightError,
     poison: bool,
@@ -161,6 +168,42 @@ impl From<HyperlightError> for GuestExecutionError {
         let poison = error.is_poison_error();
         Self { error, poison }
     }
+}
+
+/// Reply to one synchronous request. A wait for queue space can find no request.
+#[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
+pub(crate) fn on_wait(
+    mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
+    host_funcs: &Mutex<FunctionRegistry>,
+) -> std::result::Result<(), GuestRequestError> {
+    dispatch_guest_requests(mem_mgr, Some(host_funcs), None).map_err(|err| match err {
+        DispatchError::Request(err) => err,
+        err => GuestRequestError::ReadHostFunctionCall(err.to_string()),
+    })
+}
+
+/// A synchronous call must have its result by the time the guest halts.
+pub(crate) fn on_call_halt(
+    mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
+    cid: u32,
+) -> Result<FunctionCallResult> {
+    let mut call = PendingCall::new(cid);
+    drain_after_halt(mem_mgr, Some(&mut call))?;
+    call.result.ok_or_else(|| {
+        HyperlightError::TransportError("G2H has no guest function result after halt".into())
+    })
+}
+
+/// Stream records can follow a result. A halted guest cannot receive a reply.
+#[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
+pub(crate) fn drain_after_halt(
+    mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
+    pending: Option<&mut PendingCall>,
+) -> Result<()> {
+    dispatch_guest_requests(mem_mgr, None, pending).map_err(|err| match err {
+        DispatchError::Detached => crate::new_error!("virtqueue consumer is not attached"),
+        err => HyperlightError::TransportError(err.to_string()),
+    })
 }
 
 /// Wakes the thread that runs a [`Sandbox::block_on`] drive.
@@ -207,30 +250,57 @@ impl Sandbox {
         }
     }
 
-    /// Move an `UninitializedSandbox` into a new `Sandbox` instance.
-    ///
-    /// This function is not equivalent to doing an `evolve` from uninitialized
-    /// to initialized, and is purposely not exposed publicly outside the crate
-    /// (as a `From` implementation would be)
+    /// Finish sandbox setup. Only a fresh guest needs to run its entrypoint
+    /// and signal completion through the mailbox.
     #[allow(deprecated)]
     #[instrument(skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn from_uninit(
         host_funcs: Arc<Mutex<FunctionRegistry>>,
-        mgr: SandboxMemoryManager<HostSharedMemory>,
+        mem_mgr: SandboxMemoryManager<HostSharedMemory>,
         vm: HyperlightVm,
         config: crate::sandbox::SandboxConfiguration,
-    ) -> Sandbox {
-        Self {
+    ) -> Result<Self> {
+        let mut sandbox = Self {
             status: SandboxStatus::Ready,
-            #[cfg(feature = "streams")]
-            progress_pending: false,
             host_funcs,
-            mem_mgr: mgr,
+            mem_mgr,
             vm,
             snapshot: None,
             pt_root_finder: None,
             config,
+            #[cfg(feature = "streams")]
+            progress_pending: false,
+        };
+
+        let max_guest_log_level = config.get_max_guest_log_level();
+        if let NextAction::Initialise(entry) = sandbox.vm.get_next_action() {
+            sandbox
+                .initialize_guest(entry, max_guest_log_level)
+                .map_err(HyperlightVmError::Initialize)?;
+            sandbox.mem_mgr.require_initialization_complete()?;
         }
+
+        if let Some(log_level) = max_guest_log_level {
+            sandbox.log_level(log_level)?;
+        }
+
+        Ok(sandbox)
+    }
+
+    /// The guest returns its stack and dispatch address at the final halt.
+    #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
+    fn initialize_guest(
+        &mut self,
+        entry: u64,
+        max_guest_log_level: Option<LevelFilter>,
+    ) -> std::result::Result<(), InitializeError> {
+        self.vm
+            .prepare_initialization(entry, rand::random(), max_guest_log_level)?;
+
+        let mut ctx = GuestDispatchContext::new();
+        let exit = self.vm.run(&mut ctx, &mut self.mem_mgr)?;
+        self.resume_until_halt::<InitializeError>(&mut ctx, exit)?;
+        self.vm.finish_initialization()
     }
 
     /// Sets the maximum log level used by future guest calls.
@@ -349,8 +419,6 @@ impl Sandbox {
         host_funcs: Arc<Mutex<FunctionRegistry>>,
         mut config: crate::sandbox::SandboxConfiguration,
     ) -> Result<Self> {
-        use rand::RngExt;
-
         use crate::sandbox::uninitialized_evolve::set_up_hypervisor_partition;
 
         // Validate that the provided host functions are a superset of
@@ -371,12 +439,10 @@ impl Sandbox {
         config.set_h2g_buffer_size(snapshot.layout().get_h2g_buffer_size());
         config.set_g2h_pool_pages(snapshot.layout().get_g2h_pool_pages());
         config.set_h2g_pool_pages(snapshot.layout().get_h2g_pool_pages());
-        let max_guest_log_level = config.get_max_guest_log_level();
         let load_info = snapshot.load_info();
 
         let mgr = crate::mem::mgr::SandboxMemoryManager::from_snapshot(&snapshot)?;
         let (mut hshm, gshm) = mgr.build()?;
-        let restore_virtq = matches!(snapshot.next_action(), super::snapshot::NextAction::Call(_));
 
         let page_size = u32::try_from(page_size::get())? as usize;
 
@@ -386,30 +452,9 @@ impl Sandbox {
         let mut vm =
             set_up_hypervisor_partition(gshm, &config, stack_top_gva, page_size, load_info)?;
 
-        let seed = {
-            let mut rng = rand::rng();
-            rng.random::<u64>()
-        };
+        if matches!(snapshot.next_action(), NextAction::Call(_)) {
+            hshm.request_libc_rng_reseed(rand::random())?;
 
-        // For NextAction::Call, initialise is a no-op. Runtime overrides are
-        // delivered through the scratch-memory request below.
-        vm.initialise(seed, &mut hshm, &host_funcs, max_guest_log_level)
-            .map_err(crate::hypervisor::hyperlight_vm::HyperlightVmError::Initialize)?;
-        if matches!(
-            snapshot.next_action(),
-            super::snapshot::NextAction::Initialise(_)
-        ) {
-            hshm.require_initialization_complete()?;
-        }
-
-        if matches!(snapshot.next_action(), super::snapshot::NextAction::Call(_)) {
-            hshm.request_libc_rng_reseed(seed as u32)?;
-        }
-
-        // If the snapshot was taken from an already-initialized guest
-        // (NextAction::Call), apply the captured special registers so
-        // the guest resumes in the correct CPU state.
-        if matches!(snapshot.next_action(), super::snapshot::NextAction::Call(_)) {
             let sregs = snapshot.sregs().ok_or_else(|| {
                 crate::new_error!("snapshot with NextAction::Call must have captured sregs")
             })?;
@@ -431,22 +476,14 @@ impl Sandbox {
                     crate::hypervisor::hyperlight_vm::HyperlightVmError::Restore(e),
                 )
             })?;
-        }
 
-        if restore_virtq {
             let virtq = snapshot.virtq().ok_or_else(|| {
                 crate::new_error!("running snapshot has no canonical transport state")
             })?;
             hshm.restore_virtq(virtq)?;
         }
 
-        let mut sbox = Sandbox::from_uninit(host_funcs, hshm, vm, config);
-
-        if let Some(log_level) = max_guest_log_level {
-            sbox.log_level(log_level)?;
-        }
-
-        Ok(sbox)
+        Self::from_uninit(host_funcs, hshm, vm, config)
     }
 
     /// Creates a snapshot of the sandbox's current memory state.
@@ -1346,9 +1383,7 @@ impl Sandbox {
 
             let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
             sbox.dispatch_turn(DispatchKind::Call)?;
-            sbox.mem_mgr
-                .read_h2g_result_from_g2h(cid)
-                .map_err(Into::into)
+            on_call_halt(&mut sbox.mem_mgr, cid).map_err(Into::into)
         })?;
 
         result.into_inner().map_err(|guest_error| {
@@ -1374,7 +1409,7 @@ impl Sandbox {
             sbox.progress_pending = true;
             sbox.dispatch_turn(DispatchKind::Progress)?;
             sbox.progress_pending = false;
-            sbox.mem_mgr.read_progress_from_g2h().map_err(Into::into)
+            drain_after_halt(&mut sbox.mem_mgr, None).map_err(Into::into)
         })
     }
 
@@ -1397,12 +1432,16 @@ impl Sandbox {
     }
 
     /// A progress turn cancelled before entry can resume. A posted function call cannot.
+    #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     fn dispatch_turn(
         &mut self,
         kind: DispatchKind,
     ) -> std::result::Result<(), GuestExecutionError> {
+        let mut ctx = GuestDispatchContext::new();
+
         self.vm
-            .dispatch_call_from_host(&mut self.mem_mgr, &self.host_funcs)
+            .dispatch_call_from_host(&mut ctx, &mut self.mem_mgr)
+            .and_then(|exit| self.resume_until_halt(&mut ctx, exit))
             .map_err(|error| {
                 let (error, poison) = match (kind, error) {
                     #[cfg(feature = "streams")]
@@ -1415,6 +1454,23 @@ impl Sandbox {
 
                 GuestExecutionError { error, poison }
             })
+    }
+
+    /// Serve each wait in the same dispatch, including during initialization.
+    fn resume_until_halt<E>(
+        &mut self,
+        ctx: &mut GuestDispatchContext,
+        mut exit: DispatchExit,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<RunVmError> + From<GuestRequestError>,
+    {
+        while exit == DispatchExit::Wait {
+            on_wait(&mut self.mem_mgr, &self.host_funcs)?;
+            exit = self.vm.resume(ctx, &mut self.mem_mgr)?;
+        }
+
+        Ok(())
     }
 
     /// Returns a handle for interrupting guest execution.
@@ -1797,10 +1853,10 @@ mod tests {
             .unwrap();
             #[cfg(target_arch = "aarch64")]
             let vectors = guest.load_info.debug_vectors;
-            let (mut host, memory) = guest.mgr.build().unwrap();
+            let (host, memory) = guest.mgr.build().unwrap();
             let (debugger, connection) = DebugCommChannel::unbounded();
             debugger.send(DebugMsg::Continue).unwrap();
-            let mut vm = HyperlightVm::new(
+            let vm = HyperlightVm::new(
                 memory.shared_mem,
                 memory.scratch_mem,
                 memory.layout.get_pt_base_gpa(),
@@ -1814,10 +1870,13 @@ mod tests {
             )
             .unwrap();
             #[cfg(target_arch = "aarch64")]
-            vm.initialize_debug_vectors(vectors).unwrap();
-            vm.initialise(0, &mut host, &guest.host_funcs, None)
-                .unwrap();
-            host.require_initialization_complete().unwrap();
+            let vm = {
+                let mut vm = vm;
+                vm.initialize_debug_vectors(vectors).unwrap();
+                vm
+            };
+
+            let sandbox = Sandbox::from_uninit(guest.host_funcs, host, vm, guest.config).unwrap();
             assert!(matches!(
                 debugger.try_recv().unwrap(),
                 DebugResponse::InterruptHandle(_)
@@ -1846,13 +1905,8 @@ mod tests {
                 .find(|symbol| elf.strtab.get_at(symbol.st_name) == Some("hyperlight_main"))
                 .unwrap()
                 .st_value
-                + host.layout.get_guest_code_gva() as u64;
-            (
-                Sandbox::from_uninit(guest.host_funcs, host, vm, guest.config),
-                debugger,
-                entry,
-                snapshot,
-            )
+                + sandbox.mem_mgr.layout.get_guest_code_gva() as u64;
+            (sandbox, debugger, entry, snapshot)
         }
 
         fn request(sandbox: &mut Sandbox, message: DebugMsg) -> DebugResponse {
@@ -1942,15 +1996,14 @@ mod tests {
             .unwrap();
             vm.apply_sregs(host.layout.get_pt_base_gpa(), snapshot.sregs().unwrap())
                 .unwrap();
-            vm.initialise(0, &mut host, &sandbox.host_funcs, None)
-                .unwrap();
+            let mut restored =
+                Sandbox::from_uninit(sandbox.host_funcs.clone(), host, vm, sandbox.config).unwrap();
+
             assert!(matches!(
                 debugger.try_recv().unwrap(),
                 DebugResponse::InterruptHandle(_)
             ));
             assert!(debugger.try_recv().is_err());
-            let mut restored =
-                Sandbox::from_uninit(sandbox.host_funcs.clone(), host, vm, sandbox.config);
             debugger.send(DebugMsg::Continue).unwrap();
             restored.call::<()>("NoOp", ()).unwrap();
             assert!(matches!(
@@ -3251,6 +3304,56 @@ mod tests {
         assert_matches!(error, HyperlightError::ExecutionCanceledByHost());
         assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
         assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+    }
+
+    #[test]
+    fn busy_registry_during_wait_poisons_the_sandbox() {
+        use crate::hypervisor::hyperlight_vm::{DispatchGuestCallError, HyperlightVmError};
+        use crate::sandbox::dispatch::GuestRequestError;
+
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .host_function("HostNoOp", || {})
+            .build()
+            .unwrap();
+
+        let registry = sandbox.host_funcs.clone();
+        let _guard = registry.lock().unwrap();
+
+        assert_matches!(
+            sandbox.call::<()>("RoundTripHostNoOp", ()),
+            Err(HyperlightError::HyperlightVmError(
+                HyperlightVmError::DispatchGuestCall(DispatchGuestCallError::GuestRequest(
+                    GuestRequestError::LockFailed(..)
+                ))
+            ))
+        );
+        assert!(sandbox.status().is_poisoned());
+    }
+
+    #[cfg(feature = "streams")]
+    #[test]
+    fn kill_during_a_progress_host_call_poisons_the_sandbox() {
+        use crate::hypervisor::InterruptHandle;
+
+        let (send, recv) = std::sync::mpsc::channel::<Arc<dyn InterruptHandle>>();
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .host_function("HostNoOp", move || {
+                assert!(!recv.try_recv().unwrap().kill());
+            })
+            .build()
+            .unwrap();
+
+        let (start, writer) = crate::future::new::<()>();
+        sandbox.call::<()>("CallHostOnProgress", start).unwrap();
+
+        send.send(sandbox.interrupt_handle()).unwrap();
+        writer.write(()).unwrap();
+
+        assert_matches!(
+            sandbox.run_progress_turn(),
+            Err(HyperlightError::ExecutionCanceledByHost())
+        );
+        assert!(sandbox.status().is_poisoned());
     }
 
     #[cfg(feature = "streams")]

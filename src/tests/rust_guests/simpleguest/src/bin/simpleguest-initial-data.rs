@@ -25,6 +25,8 @@ fn main() {
 
     // SAFETY: The guest is single threaded.
     unsafe { INITIAL_DATA = data };
+
+    log::info!("initial data loaded");
 }
 
 /// Read startup data without releasing its transport owners.

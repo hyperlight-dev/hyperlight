@@ -378,13 +378,14 @@ The complete flow is:
    regions and reserves writable response capacity.
 2. The guest submits one G2H chain. Its readable region contains the request.
    Its writable region reserves the response.
-3. The guest notifies the host through `OutBAction::VirtqNotify`.
-4. The host polls G2H and copies all request data out of guest writable scratch.
+3. The guest writes to `VmAction::Wait` (port 109).
+4. The sandbox handles earlier G2H messages in order, then copies the
+   request out of guest writable scratch.
 5. The host invokes the registered host function.
 6. The host writes a `Response` into the writable region and completes the
    same chain.
-7. The VM resumes. The guest polls the completion and checks its correlation
-   ID.
+7. The VM resumes at the instruction after the wait. The guest polls the
+   completion and checks its correlation ID.
 
 Variable-sized replies reserve one configured-size G2H buffer before taking
 the remaining capacity within the descriptor budget. If reply capacity stays
@@ -395,8 +396,10 @@ The host never retains references into guest scratch. It verifies framing,
 copies control and external data into host owned values, then invokes host
 code.
 
-Logs use readable G2H chains without writable response capacity. The host
-drains and acknowledges them during the same VM exit.
+Logs use readable G2H chains without writable response capacity. Each log
+triggers a wait. The host acknowledges it before resuming the guest.
+A wait for queue space can find an empty queue and still resume the guest.
+Only `VmAction::Halt` ends the dispatch.
 
 ## Buffer ownership
 

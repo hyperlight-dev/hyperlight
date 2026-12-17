@@ -54,13 +54,13 @@ const _: () = {
     abi_assert!(OutBAction::TraceMemoryAlloc as u16 == 105);
     #[cfg(feature = "mem_profile")]
     abi_assert!(OutBAction::TraceMemoryFree as u16 == 106);
-    abi_assert!(OutBAction::VirtqNotify as u16 == 109);
 };
 
 const _: () = {
     use hyperlight_common::outb::VmAction;
     abi_assert!(VmAction::PvTimerConfig as u16 == 107);
     abi_assert!(VmAction::Halt as u16 == 108);
+    abi_assert!(VmAction::Wait as u16 == 109);
 };
 
 const _: () = {

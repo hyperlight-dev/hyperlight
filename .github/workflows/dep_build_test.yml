@@ -242,6 +242,10 @@ jobs:
           RUST_LOG: debug
         run: just test-rust-tracing ${{ inputs.config }}
 
+      - name: Check guest span parents across waits
+        if: inputs.arch == 'X64' && runner.os == 'Linux' && inputs.config == 'debug'
+        run: just test-guest-spans
+
       # The X64 runner images have the .NET SDK.
       - name: Test generated C# bindings
         if: inputs.arch == 'X64'

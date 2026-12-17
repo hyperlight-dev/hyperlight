@@ -5,6 +5,7 @@
 pub mod builder;
 /// Configuration needed to establish a sandbox.
 pub mod config;
+pub(crate) mod dispatch;
 /// Host-side file mapping preparation for `map_file_cow`.
 pub(crate) mod file_mapping;
 /// Functionality for reading, but not modifying host functions

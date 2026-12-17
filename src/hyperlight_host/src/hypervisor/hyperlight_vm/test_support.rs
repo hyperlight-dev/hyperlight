@@ -2,6 +2,7 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 
 use super::*;
 #[cfg(target_arch = "x86_64")]

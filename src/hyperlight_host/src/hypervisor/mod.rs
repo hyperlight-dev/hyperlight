@@ -571,10 +571,10 @@ impl HvfInterruptHandle {
 #[cfg(all(test, any(target_os = "windows", kvm)))]
 #[allow(deprecated)]
 pub(crate) mod tests {
-    use std::sync::{Arc, Mutex};
-
     use hyperlight_testing::dummy_guest_as_pathbuf;
 
+    use crate::hypervisor::hyperlight_vm::{DispatchExit, GuestDispatchContext};
+    use crate::sandbox::snapshot::NextAction;
     use crate::sandbox::uninitialized::GuestBinary;
     use crate::sandbox::uninitialized_evolve::set_up_hypervisor_partition;
     use crate::sandbox::{SandboxConfiguration, UninitializedSandbox};
@@ -586,8 +586,6 @@ pub(crate) mod tests {
         if !is_hypervisor_present() {
             return Ok(());
         }
-
-        use crate::sandbox::host_funcs::FunctionRegistry;
 
         let filename = dummy_guest_as_pathbuf();
 
@@ -606,15 +604,21 @@ pub(crate) mod tests {
             sandbox.load_info,
         )?;
 
-        // Set up required parameters for initialise
+        let NextAction::Initialise(entry) = vm.get_next_action() else {
+            panic!("expected an uninitialized guest");
+        };
+
         // The dummy guest halts only when it receives these values.
         let seed = 1234567890u64;
-        let host_funcs = Arc::new(Mutex::new(FunctionRegistry::default()));
         let guest_max_log_level = Some(tracing_core::LevelFilter::ERROR);
 
-        // Test the initialise method
-        vm.initialise(seed, &mut mem_mgr, &host_funcs, guest_max_log_level)
+        vm.prepare_initialization(entry, seed, guest_max_log_level)
             .unwrap();
+        let exit = vm
+            .run(&mut GuestDispatchContext::new(), &mut mem_mgr)
+            .unwrap();
+        assert_eq!(exit, DispatchExit::Halt);
+        vm.finish_initialization().unwrap();
 
         Ok(())
     }

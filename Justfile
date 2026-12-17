@@ -67,6 +67,11 @@ build-rust-guests target=default-target features="": (ensure-cargo-hyperlight)
     @# on libc's build.rs host deps and force a libc rebuild. simple/dummyguest don't hit this.
     cd src/tests/rust_guests && cargo hyperlight build --workspace {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }}
 
+# Keep the tracing fixture separate from the simpleguest used by other tests.
+build-tracing-guest: (ensure-cargo-hyperlight)
+    cd src/tests/rust_guests && cargo hyperlight build -p simpleguest --bin simpleguest -F trace_guest --profile=dev
+    cp {{ simpleguest_source }}/debug/simpleguest {{ rust_guests_bin_dir }}/debug/simpleguest-trace
+
 @move-rust-guests target=default-target:
     cp {{ simpleguest_source }}/{{ target }}/simpleguest* {{ rust_guests_bin_dir }}/{{ target }}/
     cp {{ dummyguest_source }}/{{ target }}/dummyguest* {{ rust_guests_bin_dir }}/{{ target }}/
@@ -365,6 +370,10 @@ test-rust-tracing target=default-target features="":
     {{ cargo-cmd }} test -p hyperlight-guest-tracing -F trace --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
     {{ cargo-cmd }} test -p hyperlight-common -F trace_guest --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
     {{ cargo-cmd }} test -p hyperlight-host --profile={{ if target == "debug" { "dev" } else { target } }} {{ if features =="" {'--features trace_guest'} else { "--features trace_guest," + features } }} {{ target-triple-flag }}
+
+# The process-wide tracer needs an isolated test with the build-tracing-guest fixture.
+test-guest-spans:
+    {{ cargo-cmd }} test -p hyperlight-host --features trace_guest {{ target-triple-flag }} --test integration_test -- guest_spans_keep_their_parent_across_waits --exact --ignored
 
 test-doc target=default-target features="":
     {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} {{ if features =="" {''} else { "--features " + features } }} --doc
