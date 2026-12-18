@@ -130,7 +130,12 @@ impl HyperlightVm {
         };
 
         ret.update_snapshot_mapping(snapshot_mem)?;
+        #[cfg(target_os = "windows")]
+        let scratch_size = scratch_mem.mem_size();
         ret.update_scratch_mapping(scratch_mem)?;
+        #[cfg(target_os = "windows")]
+        ret.prefault_scratch(scratch_size, config.get_whp_prefault_bytes())
+            .map_err(VmError::MapMemory)?;
 
         // Send the interrupt handle to the GDB thread if debugging is enabled
         // This is used to allow the GDB thread to stop the vCPU
