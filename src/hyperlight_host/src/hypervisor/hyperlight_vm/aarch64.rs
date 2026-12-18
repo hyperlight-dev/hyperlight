@@ -149,6 +149,9 @@ impl HyperlightVm {
         };
         ret.update_snapshot_mapping(snapshot_mem)?;
         ret.update_scratch_mapping(scratch_mem)?;
+        #[cfg(target_os = "windows")]
+        ret.prefault_scratch(config.get_whp_prefault_bytes())
+            .map_err(VmError::MapMemory)?;
 
         #[cfg(gdb)]
         if ret.gdb_conn.is_some() {

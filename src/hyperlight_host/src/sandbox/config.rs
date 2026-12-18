@@ -154,6 +154,8 @@ pub struct SandboxConfiguration {
     interrupt_vcpu_sigrtmin_offset: u8,
     /// How much writable memory to offer the guest
     scratch_size: usize,
+    #[cfg(target_os = "windows")]
+    whp_prefault_bytes: usize,
     memory_reset_strategy: MemoryResetStrategy,
     /// The maximum log level enabled for guest code execution.
     ///
@@ -231,6 +233,8 @@ impl SandboxConfiguration {
     ) -> Self {
         Self {
             scratch_size,
+            #[cfg(target_os = "windows")]
+            whp_prefault_bytes: 0,
             memory_reset_strategy: MemoryResetStrategy::default(),
             max_guest_log_level: Self::MAX_GUEST_LOG_LEVEL_UNSET,
             g2h_queue_size: Self::DEFAULT_G2H_QUEUE_SIZE,
@@ -373,6 +377,16 @@ impl SandboxConfiguration {
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
     pub fn set_scratch_size(&mut self, scratch_size: usize) {
         self.scratch_size = scratch_size;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_whp_prefault_bytes(&mut self, bytes: usize) {
+        self.whp_prefault_bytes = bytes;
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn get_whp_prefault_bytes(&self) -> usize {
+        self.whp_prefault_bytes
     }
 
     /// Tunes snapshot restore performance with [`MemoryResetStrategy`].
