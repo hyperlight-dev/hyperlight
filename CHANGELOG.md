@@ -104,6 +104,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Compacting without a base clears ancestry.
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
+* The `Host response exceeds virtqueue capacity` and `Guest response exceeds virtqueue capacity` errors give the encoded size and how to fix it. The host error also gives the reply capacity the guest reserved.
 
 ### Removed
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
