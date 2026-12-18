@@ -15,6 +15,18 @@ use hyperlight_guest::error::{HyperlightGuestError, Result};
 /// The function pointer type for Rust guest functions.
 pub type GuestFunc = fn(FunctionCall) -> Result<Values>;
 
+/// A guest function that starts a task to reply to the given correlation ID.
+#[cfg(feature = "async-calls")]
+pub type AsyncGuestFunc = fn(u32, FunctionCall) -> Result<()>;
+
+/// Functions share one namespace, including when a registration replaces an earlier one.
+#[derive(Clone, Copy)]
+pub(crate) enum GuestHandler {
+    Sync(GuestFunc),
+    #[cfg(feature = "async-calls")]
+    Async(AsyncGuestFunc),
+}
+
 /// The definition of a function exposed from the guest to the host.
 ///
 /// The type parameter `F` is the function pointer type. For Rust guests this
@@ -45,6 +57,14 @@ where
 
     /// Convert the function into a [`GuestFunc`].
     fn into_guest_function(self) -> GuestFunc;
+}
+
+/// Adapts a typed async function to the guest registry.
+#[cfg(feature = "async-calls")]
+#[doc(hidden)]
+pub trait IntoAsyncGuestFunction<Output, Args> {
+    /// Decode the arguments before scheduling the future.
+    fn into_async_guest_function(self) -> AsyncGuestFunc;
 }
 
 /// Trait for functions that can be converted to a `GuestFunctionDefinition<GuestFunc>`
@@ -112,6 +132,27 @@ macro_rules! impl_host_function {
                     let params = <($($P,)*) as ValueTuple>::from_value(fc.parameters)?;
                     let result = Function::<R::ReturnType, ($($P,)*), HyperlightGuestError>::call(&this, params)?;
                     Ok(result.into_value())
+                }
+            }
+        }
+
+        #[cfg(feature = "async-calls")]
+        impl<F, Fut, R, $($P),*> IntoAsyncGuestFunction<R::ReturnType, ($($P,)*)> for F
+        where
+            F: Fn($($P),*) -> Fut + Copy + 'static,
+            Fut: Future<Output = R> + 'static,
+            R: ResultType<HyperlightGuestError>,
+            ($($P,)*): ValueTuple,
+        {
+            fn into_async_guest_function(self) -> AsyncGuestFunc {
+                const { assert!(core::mem::size_of::<F>() == 0) };
+
+                |cid, call| {
+                    // SAFETY: `self` proves F is inhabited. It is a zero-sized Copy type.
+                    let function = unsafe { core::mem::zeroed::<F>() };
+                    let ($($p,)*) = <($($P,)*) as ValueTuple>::from_value(call.parameters)?;
+                    super::call::spawn_call(cid, function($($p),*));
+                    Ok(())
                 }
             }
         }

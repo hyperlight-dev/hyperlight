@@ -222,7 +222,7 @@ pub enum HyperlightError {
         signature_mismatches: Vec<String>,
     },
 
-    /// Snapshot capture found live streams or guest tasks, including pending reader closes.
+    /// Snapshot capture found live streams, guest tasks or outstanding async calls.
     #[error("Streams or guest tasks are active")]
     StreamsActive,
 

@@ -153,6 +153,7 @@ fn main() -> Result<()> {
         mshv3: { all(feature = "mshv3", target_os = "linux") },
         hvf: { all(feature = "hvf", target_os = "macos") },
         crashdump: { all(feature = "crashdump", target_arch = "x86_64") },
+        async_driver: { any(feature = "streams", feature = "async-calls") },
         // the gdb feature (only temporarily!) needs to use
         // writable/un-shared snapshot memories.
         unshared_snapshot_mem: { gdb },

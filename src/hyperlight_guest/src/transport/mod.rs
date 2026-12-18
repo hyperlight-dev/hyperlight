@@ -15,6 +15,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 pub use context::{DispatchAction, GuestContext, QueueConfig};
+use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 pub(crate) use mem::GuestMemOps;
 
 use crate::error::Result;
@@ -79,4 +80,29 @@ pub fn maybe_refresh() {
 #[inline]
 pub fn complete_initialization() -> Result<()> {
     with_ctx(GuestContext::complete_initialization)
+}
+
+/// Receive one dispatch action without holding the transport borrow during guest execution.
+#[inline]
+pub fn recv_h2g_dispatch() -> Result<DispatchAction> {
+    with_ctx(GuestContext::recv_h2g_dispatch)
+}
+
+/// Publish a task's reply without ending the turn.
+#[inline]
+pub fn publish_h2g_result(cid: u32, result: FunctionCallResult) -> Result<()> {
+    with_ctx(|ctx| ctx.publish_h2g_result(cid, result))
+}
+
+/// Publish the immediate reply before any records for the readers it transfers.
+/// Flush streams, report activity and refill H2G even on turns without a reply.
+#[inline]
+pub fn finish_turn(resp: Option<(u32, FunctionCallResult)>) -> Result<()> {
+    with_ctx(|ctx| {
+        if let Some((cid, result)) = resp {
+            ctx.publish_h2g_result(cid, result)?;
+        }
+
+        ctx.finish_turn()
+    })
 }

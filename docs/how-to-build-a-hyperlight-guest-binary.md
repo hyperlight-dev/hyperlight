@@ -118,6 +118,24 @@ what the host loads with `GuestBinary::FilePath(...)`.
 * `#![no_main]` because the entry point is `hyperlight_main`, not `main`.
 * `extern crate alloc` to use `Vec`, `String`, and other heap types.
 
+### Async guest functions
+
+Enable `async-calls` on `hyperlight-guest-bin` to register an `async fn` with
+`#[guest_function]`. The guest polls it as a task. A synchronous `Sandbox::call`
+to an async function returns a guest error without starting the task.
+
+On the host, enable `async-calls` on `hyperlight-host`. A `CallHandle` can
+call both async and synchronous functions, including `SayHello` above:
+
+```rust
+let calls = sandbox.call_handle();
+let greeting = sandbox.block_on(calls.call::<String>("SayHello", String::from("Bob")))?;
+```
+
+Clones of the handle share one queue. `block_on` drives the queued calls
+until its future completes. Other calls can finish on a later drive.
+Only calls that exchange stream or future readers also need `streams`.
+
 ### Advanced: manual entry point and dispatch
 
 The macros are optional. A guest can define the underlying symbols directly,

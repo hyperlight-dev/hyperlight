@@ -165,7 +165,7 @@ mod tests {
 
     use super::initialize_sandbox;
     use crate::hypervisor::hyperlight_vm::{HyperlightVmError, InitializeError};
-    use crate::sandbox::dispatch::GuestRequestError;
+    use crate::sandbox::dispatch::DispatchError;
     use crate::sandbox::snapshot::Snapshot;
     use crate::sandbox::uninitialized::GuestBinary;
     use crate::{HyperlightError, Result, SandboxBuilder, UninitializedSandbox};
@@ -259,7 +259,7 @@ mod tests {
             result,
             Err(HyperlightError::HyperlightVmError(
                 HyperlightVmError::Initialize(InitializeError::GuestRequest(
-                    GuestRequestError::PostFailed(name, reason)
+                    DispatchError::PostFailed(name, reason)
                 ))
             )) if name == "HostRecord" && reason.contains("record failed")
         );
@@ -276,7 +276,7 @@ mod tests {
             sandbox.evolve(),
             Err(HyperlightError::HyperlightVmError(
                 HyperlightVmError::Initialize(InitializeError::GuestRequest(
-                    GuestRequestError::LockFailed(..)
+                    DispatchError::LockFailed(..)
                 ))
             ))
         );

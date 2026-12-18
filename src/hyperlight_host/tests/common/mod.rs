@@ -2,7 +2,9 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::LazyLock;
+use std::task::{Context, Poll, Waker};
 
 #[allow(deprecated)]
 use hyperlight_host::sandbox::SandboxConfiguration;
@@ -11,6 +13,11 @@ use hyperlight_host::{GuestBinary, Sandbox, SandboxBuilder, UninitializedSandbox
 use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
 use rand::TryRng;
 use rand::rngs::SysRng;
+
+/// Poll `future` once without driving the sandbox.
+pub fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+}
 
 /// Returns the path to the Rust simple guest binary.
 fn rust_guest_path() -> PathBuf {

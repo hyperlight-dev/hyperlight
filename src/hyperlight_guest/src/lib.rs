@@ -24,5 +24,9 @@ pub mod types;
 pub mod future;
 #[cfg(feature = "streams")]
 pub mod stream;
-#[cfg_attr(not(feature = "streams"), path = "task_noop.rs", doc(hidden))]
+#[cfg_attr(
+    not(any(feature = "streams", feature = "async-calls")),
+    path = "task_noop.rs",
+    doc(hidden)
+)]
 pub mod task;
