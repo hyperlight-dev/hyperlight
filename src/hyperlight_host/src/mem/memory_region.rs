@@ -127,6 +127,9 @@ pub enum MemoryRegionType {
     Scratch,
     /// The snapshot region
     Snapshot,
+    /// An immutable snapshot mapping that HVF prepares for execution on first fetch.
+    #[cfg(hvf)]
+    FileBackedSnapshot,
     /// An externally-mapped file (via [`Sandbox::map_file_cow`]).
     /// These regions are backed by file handles (Windows) or mmap
     /// (Linux) and are read-only + executable. They are cleaned up

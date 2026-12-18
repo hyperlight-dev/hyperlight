@@ -76,7 +76,7 @@ use crate::hypervisor::regs::{
     CommonDebugRegs, CommonFpu, CommonRegisters, CommonSpecialRegisters,
 };
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
-use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError};
+use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError, sys_icache_invalidate};
 
 #[allow(
     dead_code,
@@ -607,26 +607,38 @@ impl HvfCpu {
         Ok(())
     }
 
-    fn run(&mut self) -> Result<VmExit, HypervisorError> {
-        let ret = unsafe { bindings::hv_vcpu_run(self.id) };
-        if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
-            *epoch += 1;
-        }
-        ret.is_success()?;
-        let exit = unsafe { self.exit.read() };
+    /// Retry first instruction fetches without saving and restoring the vCPU registers.
+    fn run(
+        &mut self,
+        space: &mut MemorySpaceInstalledGuard<'_>,
+    ) -> Result<VmExit, HypervisorError> {
+        use bindings::hv_exit_reason_t as ExitReason;
+        use hyperlight_common::arch::exn::{
+            DataFault, DataFaultInstructionSyndrome, DataFaultKind, Exception, InsnFault,
+            InsnFaultKind, decode_syndrome,
+        };
 
-        use bindings::hv_exit_reason_t;
-        let hl_exit = match exit.reason {
-            hv_exit_reason_t::HV_EXIT_REASON_CANCELED => VmExit::Cancelled(),
-            hv_exit_reason_t::HV_EXIT_REASON_EXCEPTION => {
-                let esr = exit.exception.syndrome.0;
-                let ipa = exit.exception.physical_address.0;
+        loop {
+            // SAFETY: This thread owns the vCPU and the guard keeps its address space installed.
+            let ret = unsafe { bindings::hv_vcpu_run(self.id) };
 
-                use hyperlight_common::arch::exn::{
-                    DataFault, DataFaultInstructionSyndrome, DataFaultKind, Exception,
-                    decode_syndrome,
-                };
-                match decode_syndrome(esr) {
+            if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
+                *epoch += 1;
+            }
+            ret.is_success()?;
+            // SAFETY: The exit record belongs to this live vCPU and the run has returned.
+            let exit = unsafe { self.exit.read() };
+            let ex = &exit.exception;
+
+            return Ok(match exit.reason {
+                ExitReason::HV_EXIT_REASON_CANCELED => VmExit::Cancelled(),
+                ExitReason::HV_EXIT_REASON_EXCEPTION => match decode_syndrome(ex.syndrome.0) {
+                    // A first fetch can also fault on an unpopulated stage-2 entry.
+                    Exception::InsnFault(InsnFault {
+                        from_lower_el: true,
+                        is_s1ptw: false,
+                        kind: InsnFaultKind::TranslationFault(_) | InsnFaultKind::PermissionFault(_),
+                    }) if space.prepare_snapshot_page(ex.physical_address.0 as usize)? => continue,
                     Exception::DataFault(DataFault {
                         is_write,
                         is_s1ptw: false,
@@ -634,6 +646,7 @@ impl HvfCpu {
                         insn,
                         ..
                     }) => {
+                        let ipa = ex.physical_address.0;
                         // For MMIO exits, always resume after the
                         // faulting instruction to match kvm behaviour
                         self.advance_pc()?;
@@ -671,13 +684,12 @@ impl HvfCpu {
                     }
                     _ => VmExit::Unknown(format!(
                         "Unknown HVF vcpu exit ESR_EL2: {:16x} IPA {:16x}",
-                        esr, ipa,
+                        ex.syndrome.0, ex.physical_address.0,
                     )),
-                }
-            }
-            reason => VmExit::Unknown(format!("Unknown HVF vcpu exit reason: {}", reason.0)),
-        };
-        Ok(hl_exit)
+                },
+                reason => VmExit::Unknown(format!("Unknown HVF vcpu exit reason: {}", reason.0)),
+            });
+        }
     }
 }
 
@@ -831,12 +843,19 @@ impl LoadedMemorySpace {
         }
     }
     fn do_map(region: &MemoryRegion) -> Result<(), HypervisorError> {
+        let mut flags = region.flags;
+
+        if region.region_type == MemoryRegionType::FileBackedSnapshot {
+            flags.remove(MemoryRegionFlags::EXECUTE);
+        }
+
+        // SAFETY: map_memory requires a live host range and an aligned, disjoint IPA range.
         unsafe {
             bindings::hv_vm_map(
                 region.host_region.start as *mut core::ffi::c_void,
                 bindings::hv_ipa_t(region.guest_region.start as u64),
                 region.guest_region.end - region.guest_region.start,
-                region.flags.into(),
+                flags.into(),
             )
         }
         .is_success()
@@ -983,10 +1002,13 @@ impl LoadedMemorySpace {
         self.mappings = Vec::new();
         self.tlbi_vmalle1(cpu)?;
         for mapping in &space.mappings {
-            if let Some(region) = mapping {
-                Self::do_map(region).itme()?
-            }
-            self.mappings.push(mapping.clone());
+            let Some(mapping) = mapping else {
+                self.mappings.push(None);
+                continue;
+            };
+            Self::do_map(&mapping.region).itme()?;
+            self.mappings.push(Some(mapping.region.clone()));
+            mapping.restore_execute_permissions().itme()?;
         }
         self.valid_vcpu = Some(cpu.id);
         self.space_id = Some(space.id);
@@ -998,13 +1020,73 @@ impl LoadedMemorySpace {
 // anyone else is using it.
 static CURRENT_LOADED_MEMORY_SPACE: RwLock<LoadedMemorySpace> =
     RwLock::new(LoadedMemorySpace::new());
+
+/// Execute grants belong to this mapping, even while another address space is installed.
+#[derive(Debug)]
+struct HvfMapping {
+    region: MemoryRegion,
+    /// Sorted GPAs of synchronized host pages.
+    executable_pages: Vec<usize>,
+}
+
+impl HvfMapping {
+    /// Grant the mapping's original permissions to synchronized pages.
+    fn grant_execute(&self, gpa: usize, len: usize) -> Result<(), HypervisorError> {
+        let ipa = bindings::hv_ipa_t(gpa as u64);
+        // SAFETY: The installed space is locked. The aligned range belongs to this mapping.
+        unsafe { bindings::hv_vm_protect(ipa, len, self.region.flags.into()) }.is_success()
+    }
+
+    /// Reinstall adjacent executable pages together when HVF switches address spaces.
+    fn restore_execute_permissions(&self) -> Result<(), HypervisorError> {
+        let size = page_size::get();
+
+        for run in self.executable_pages.chunk_by(|a, b| b - a == size) {
+            self.grant_execute(run[0], run.len() * size)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct MemorySpace {
     id: u64,
-    mappings: Vec<Option<MemoryRegion>>,
+    mappings: Vec<Option<HvfMapping>>,
 }
 struct MemorySpaceInstalledGuard<'a> {
     _loaded_mutex_guard: RwLockWriteGuard<'a, LoadedMemorySpace>,
+    space: &'a mut MemorySpace,
+}
+
+impl MemorySpaceInstalledGuard<'_> {
+    /// Sync the faulting file-backed page before granting execute permission.
+    /// Leave unrelated faults and faults on already executable pages to the caller.
+    fn prepare_snapshot_page(&mut self, ipa: usize) -> Result<bool, HypervisorError> {
+        let Some(mapping) = self.space.mappings.iter_mut().flatten().find(|mapping| {
+            mapping.region.region_type == MemoryRegionType::FileBackedSnapshot
+                && mapping.region.flags.contains(MemoryRegionFlags::EXECUTE)
+                && mapping.region.guest_region.contains(&ipa)
+        }) else {
+            return Ok(false);
+        };
+
+        let size = page_size::get();
+        let page = ipa - ipa % size;
+
+        let Err(index) = mapping.executable_pages.binary_search(&page) else {
+            return Ok(false);
+        };
+
+        let offset = page - mapping.region.guest_region.start;
+        let host_page = mapping.region.host_region.start + offset;
+
+        // SAFETY: HVF mappings cover whole host pages. The fault is inside this live,
+        // immutable mapping and the installed-space guard prevents its replacement.
+        unsafe { sys_icache_invalidate(host_page as *mut ffi::c_void, size) };
+        mapping.grant_execute(page, size)?;
+        mapping.executable_pages.insert(index, page);
+        Ok(true)
+    }
 }
 impl MemorySpace {
     fn new() -> Self {
@@ -1062,14 +1144,17 @@ impl MemorySpace {
             // to need to have a timeout.
             current.with_upgraded(|current| current.update_mapping(slot, mapping.clone()))?;
         }
-        self.mappings[slot] = mapping;
+        self.mappings[slot] = mapping.map(|region| HvfMapping {
+            region,
+            executable_pages: Vec::new(),
+        });
         Ok(())
     }
 
     fn map_memory(&mut self, region: (u32, &MemoryRegion)) -> Result<(), HypervisorError> {
         let slot = region.0 as usize;
         if self.mappings.len() <= slot {
-            self.mappings.resize(slot + 1, None);
+            self.mappings.resize_with(slot + 1, || None);
         }
         self.update_slot_and_opportunistically_sync(slot, Some(region.1.clone()))
     }
@@ -1077,7 +1162,7 @@ impl MemorySpace {
     fn unmap_memory(&mut self, region: (u32, &MemoryRegion)) -> Result<(), HypervisorError> {
         let slot = region.0 as usize;
         if self.mappings.len() <= slot {
-            self.mappings.resize(slot + 1, None);
+            self.mappings.resize_with(slot + 1, || None);
         }
         self.update_slot_and_opportunistically_sync(slot, None)
     }
@@ -1092,6 +1177,7 @@ impl MemorySpace {
         guard.sync_space(self, cpu)?;
         Ok(MemorySpaceInstalledGuard {
             _loaded_mutex_guard: guard,
+            space: self,
         })
     }
 }
@@ -1157,12 +1243,14 @@ impl VirtualMachine for HvfVm {
                 // tlbi can invoke the cpu, so make sure the interrupt
                 // handle is set up before it
                 self.interrupt_handle.set_vcpu(Some(vcpu.id));
-                let space_installed_guard =
+                let mut space_installed_guard =
                     retry_until_timeout!(self.memory_space.install_in_cpu(vcpu))
                         .map_err(HvfSyncError::MemorySpace)
                         .map_err(RunVcpuError::HvfSync)?;
 
-                let exit = vcpu.run().map_err(RunVcpuError::Unknown);
+                let exit = vcpu
+                    .run(&mut space_installed_guard)
+                    .map_err(RunVcpuError::Unknown);
                 drop(space_installed_guard);
                 // Do a little dance to make sure that we call
                 // sync_state_to_vm even if vcpu.run() has reported an
@@ -1247,6 +1335,57 @@ mod tests {
     use super::*;
     use crate::hypervisor::HvfInterruptHandle;
     use crate::sandbox::SandboxConfiguration;
+
+    #[test]
+    fn file_snapshot_only_prepares_fetched_pages() {
+        use std::os::unix::fs::FileExt;
+
+        use crate::hypervisor::regs::{SCTLR_EL1_I, SCTLR_EL1_RES1};
+
+        const BASE: usize = 0x40_0000;
+        const WORD: u64 = 0x1234_5678;
+        let size = page_size::get();
+        let file = tempfile::tempfile().unwrap();
+        file.set_len((2 * size) as u64).unwrap();
+        file.write_all_at(&WORD.to_le_bytes(), 0).unwrap();
+        let code = [
+            0x20, 0x00, 0x40, 0xf9, // ldr x0, [x1]
+            0x40, 0x00, 0x00, 0xf9, // str x0, [x2]
+        ];
+        file.write_all_at(&code, (size + 4) as u64).unwrap();
+
+        let memory = ReadonlySharedMemory::from_file(&file, 2 * size).unwrap();
+        let region = memory.mapping_at(BASE as u64, MemoryRegionType::Snapshot);
+        let delay = SandboxConfiguration::default().get_interrupt_retry_delay();
+        let mut vm = HvfVm::new(Arc::new(HvfInterruptHandle::new(delay))).unwrap();
+        let mut regs = CommonRegisters {
+            pc: (BASE + size + 4) as u64,
+            pstate: 0x3c5, // EL1h with interrupts masked
+            ..Default::default()
+        };
+        regs.x[1] = BASE as u64;
+        regs.x[2] = hyperlight_common::layout::io_page().unwrap().0 + 8 * VmAction::Halt as u64;
+        vm.set_regs(&regs).unwrap();
+        vm.set_sregs(&CommonSpecialRegisters {
+            sctlr_el1: SCTLR_EL1_RES1 | SCTLR_EL1_I,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // SAFETY: Slot 0 is free and the aligned file mapping outlives the VM.
+        unsafe { vm.map_memory((0, &region)).unwrap() };
+        let exit = vm.run_vcpu(
+            #[cfg(feature = "trace_guest")]
+            &mut crate::sandbox::trace::TraceContext::new(),
+        );
+        let mapping = vm.memory_space.mappings[0].as_ref().unwrap();
+        let pages = mapping.executable_pages.clone();
+        vm.unmap_memory((0, &region)).unwrap();
+
+        assert!(matches!(exit.unwrap(), VmExit::Halt()));
+        assert_eq!(vm.regs().unwrap().x[0], WORD);
+        assert_eq!(pages, [BASE + size]);
+    }
 
     #[test]
     fn tlbi_does_not_invoke_apple_hypercalls() {
