@@ -192,15 +192,11 @@ pub(crate) fn recv_request(
     let resp_capacity = resp.capacity();
 
     // A reader that cannot transfer fails the call. Dropping the result closes it.
-    let mut pending = match PendingMessage::new_result(result, cid, mux) {
-        Ok(pending) => pending,
-        Err(err) => {
-            let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
-            let error = FunctionCallResult::new(Err(inner));
-
-            PendingMessage::new_result(error, cid, mux).map_err(DispatchError::write)?
-        }
-    };
+    let mut pending = PendingMessage::new_result_or_else(result, cid, mux, |err| {
+        let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
+        Ok(FunctionCallResult::new(Err(inner)))
+    })
+    .map_err(DispatchError::write)?;
 
     // Capacity is checked before writing, so an oversized result leaves the chain untouched.
     let published = {
@@ -508,12 +504,7 @@ mod tests {
     #[test]
     fn post_rejects_a_guest_target() {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = OutgoingCall::new(
-            "record",
-            ().into_parameters(),
-            FunctionCallType::Guest,
-            &[],
-        );
+        let call = OutgoingCall::new("record", ().into_parameters(), FunctionCallType::Guest, &[]);
         let post = encode(PendingMessage::new_post(call, &mut guest).unwrap());
         let mut mgr = queued(&[(post, 0)]);
         let result = halt_without_call(&mut mgr);

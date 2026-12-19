@@ -2,8 +2,9 @@
 // Copyright 2026 The Hyperlight Authors.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
+
+use smallvec::{SmallVec, smallvec};
 
 use super::utils::for_each_tuple;
 use crate::flatbuffer_wrappers::function_types::Bytes;
@@ -48,7 +49,7 @@ pub trait Argument<'a>: sealed::Argument<'a> {
 #[diagnostic::on_unimplemented(note = "pass strings as `&str` and bytes as `&[u8]` or `&[Bytes]`")]
 pub trait Arguments<'a>: sealed::Arguments<'a> {
     /// The arguments in call order.
-    fn into_parameters(self) -> Vec<ParameterValueRef<'a>>;
+    fn into_parameters(self) -> Parameters<'a>;
 }
 
 /// A sender's argument value.
@@ -72,6 +73,9 @@ pub enum ParameterValueRef<'a> {
     ByteSlices(&'a [&'a [u8]]),
     StreamReader(StreamReader<u8>),
 }
+
+/// Call arguments in order. Up to two are stored without allocating.
+pub type Parameters<'a> = SmallVec<[ParameterValueRef<'a>; 2]>;
 
 macro_rules! impl_argument {
     ($($type:ty => $variant:ident),* $(,)?) => {
@@ -123,8 +127,8 @@ impl<'a, const N: usize> Argument<'a> for &'a [u8; N] {
 impl<'a, T: Argument<'a>> sealed::Arguments<'a> for T {}
 
 impl<'a, T: Argument<'a>> Arguments<'a> for T {
-    fn into_parameters(self) -> Vec<ParameterValueRef<'a>> {
-        vec![self.into_parameter()]
+    fn into_parameters(self) -> Parameters<'a> {
+        smallvec![self.into_parameter()]
     }
 }
 
@@ -133,9 +137,9 @@ macro_rules! impl_arguments {
         impl<'a, $($param: Argument<'a>),*> sealed::Arguments<'a> for ($($param,)*) {}
 
         impl<'a, $($param: Argument<'a>),*> Arguments<'a> for ($($param,)*) {
-            fn into_parameters(self) -> Vec<ParameterValueRef<'a>> {
+            fn into_parameters(self) -> Parameters<'a> {
                 let ($($name,)*) = self;
-                vec![$($name.into_parameter()),*]
+                smallvec![$($name.into_parameter()),*]
             }
         }
     };
