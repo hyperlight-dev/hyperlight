@@ -15,7 +15,7 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueType, Values, max_result_len,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
-use hyperlight_common::func::ParameterValueRef;
+use hyperlight_common::func::Parameters;
 use hyperlight_common::layout::scratch_transport_end_gva;
 use hyperlight_common::outb::VmAction;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -214,7 +214,7 @@ impl GuestContext {
     pub fn call_host(
         &mut self,
         function_name: &str,
-        parameters: Vec<ParameterValueRef<'_>>,
+        parameters: Parameters<'_>,
         return_types: &[ValueType],
     ) -> Result<Values> {
         self.send_call(OutgoingCall::new(
@@ -436,7 +436,10 @@ impl GuestContext {
                     Self::submit_deferred(prod, chain)
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                drop(pending);
+                Err(error)
+            }
         };
 
         match res {

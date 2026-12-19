@@ -10,7 +10,7 @@ use super::codec::{ExternalValueSink, ExternalValueSource, control_cap};
 use super::function_types::{Value, ValueType, ValueTypes, Values};
 use super::util::try_byte_chunks_len;
 use super::wire::{CallHead, ParamsOut, check_return_count, decode_call, encode_capped};
-use crate::func::ParameterValueRef;
+use crate::func::{ParameterValueRef, Parameters};
 use crate::stream::{Mux, StreamReader, Transfer};
 
 /// The type of function call.
@@ -77,18 +77,30 @@ impl FunctionCall {
 /// A call that borrows its name, strings, and byte arguments until publication.
 pub struct OutgoingCall<'a> {
     function_name: &'a str,
-    parameters: Vec<ParameterValueRef<'a>>,
+    parameters: Parameters<'a>,
     function_call_type: FunctionCallType,
     return_types: &'a [ValueType],
 }
 
 impl<'a> OutgoingCall<'a> {
-    pub fn new(
+    pub fn new<'p: 'a>(
         function_name: &'a str,
-        parameters: Vec<ParameterValueRef<'a>>,
+        parameters: impl Into<Parameters<'p>>,
         function_call_type: FunctionCallType,
         return_types: &'a [ValueType],
     ) -> Self {
+        let parameters = parameters.into();
+        // SmallVec is invariant. Shorten borrows without reallocating spilled storage.
+        let parameters = if parameters.spilled() {
+            let parameters: Vec<ParameterValueRef<'a>> = parameters.into_vec();
+            Parameters::from_vec(parameters)
+        } else {
+            let mut shortened: Parameters<'a> = Parameters::new();
+            for parameter in parameters {
+                shortened.push(parameter);
+            }
+            shortened
+        };
         Self {
             function_name,
             parameters,
@@ -101,6 +113,18 @@ impl<'a> OutgoingCall<'a> {
         self.return_types
     }
 
+    pub(crate) fn shorten<'b>(self) -> OutgoingCall<'b>
+    where
+        'a: 'b,
+    {
+        OutgoingCall::new(
+            self.function_name,
+            self.parameters,
+            self.function_call_type,
+            self.return_types,
+        )
+    }
+
     /// Borrow prebuilt values. Readers move into the call and leave a `Bool(false)` placeholder.
     #[doc(hidden)]
     pub fn from_values(
@@ -109,7 +133,7 @@ impl<'a> OutgoingCall<'a> {
         function_call_type: FunctionCallType,
         return_types: &'a [ValueType],
     ) -> Self {
-        let parameters = parameters
+        let parameters: Parameters<'a> = parameters
             .iter_mut()
             .map(|value| match value {
                 Value::Int(v) => ParameterValueRef::Int(*v),
@@ -136,14 +160,14 @@ impl<'a> OutgoingCall<'a> {
     /// Encode control data and supply borrowed byte parameters to `external_values`.
     ///
     /// `transfers` describes the reader parameters in their value order.
-    pub(crate) fn encode<'b, S>(
-        &self,
-        buffer: &'b mut Vec<u8>,
+    pub(crate) fn encode<'b, 'c, S>(
+        &'b self,
+        buffer: &'c mut Vec<u8>,
         external_values: &mut S,
         transfers: &[Transfer],
-    ) -> Result<&'b [u8]>
+    ) -> Result<&'c [u8]>
     where
-        S: ExternalValueSink<'a> + ?Sized,
+        S: ExternalValueSink<'b> + ?Sized,
     {
         let parameters = self.parameters.as_slice();
         let mut external_len = 0usize;
@@ -344,6 +368,7 @@ mod tests {
         );
 
         let (encoded, mut external_values) = encode(&call).unwrap();
+        drop(call);
 
         assert!(encoded.len() < 4096);
         assert_eq!(external_values.len(), 4096 + 17);
@@ -376,6 +401,43 @@ mod tests {
         assert!(external_values.is_empty());
         let decoded = decode(&encoded, &mut external_values).unwrap();
         assert_eq!(decoded.function_name, "scalars");
+    }
+
+    #[test]
+    fn small_typed_calls_keep_parameters_inline() {
+        for parameters in [
+            ().into_parameters(),
+            42i32.into_parameters(),
+            (42i32, true).into_parameters(),
+            ("text", b"bytes").into_parameters(),
+        ] {
+            assert!(!parameters.spilled());
+            let call = OutgoingCall::new("inline", parameters, FunctionCallType::Guest, &[]);
+            assert!(!call.parameters.spilled());
+        }
+    }
+
+    #[test]
+    fn large_typed_calls_reuse_parameter_allocation() {
+        let parameters: Parameters<'static> = (1i32, 2i32, 3i32).into_parameters();
+        assert!(parameters.spilled());
+        let storage = parameters.as_ptr();
+        let name = "call".to_string();
+        let call = OutgoingCall::new(&name, parameters, FunctionCallType::Guest, &[]);
+        assert_eq!(call.parameters.as_ptr(), storage);
+    }
+
+    #[test]
+    fn borrowing_small_owned_calls_keeps_parameters_inline() {
+        let mut parameters: Values = smallvec![Value::Int(42), Value::Bool(true)];
+        let call =
+            OutgoingCall::from_values("inline", &mut parameters, FunctionCallType::Guest, &[]);
+        assert!(!call.parameters.spilled());
+
+        let (encoded, mut external_values) = encode(&call).unwrap();
+        drop(call);
+        let decoded = decode(&encoded, &mut external_values).unwrap();
+        assert_eq!(decoded.parameters, parameters);
     }
 
     #[test]

@@ -3,12 +3,11 @@
 
 use alloc::format;
 use alloc::string::ToString;
-use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::func::{Arguments, ParameterValueRef, ValueTuple};
+use hyperlight_common::func::{Arguments, Parameters, ValueTuple};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::transport;
 
@@ -46,11 +45,12 @@ pub fn call_host<'a, T: ValueTuple>(
 /// Call a host function with runtime parameter and return types.
 ///
 /// Strings and bytes are borrowed until publication. Stream readers move to the host.
-pub fn call_host_dynamic(
+pub fn call_host_dynamic<'a>(
     function_name: &str,
-    parameters: Vec<ParameterValueRef<'_>>,
+    parameters: impl Into<Parameters<'a>>,
     return_types: &[ValueType],
 ) -> Result<Values> {
+    let parameters = parameters.into();
     transport::with_ctx(|ctx| ctx.call_host(function_name, parameters, return_types))
 }
 
