@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   AArch64, with an optional consumer-provided `HostGetEntropy` fallback.
   Picolibc's `arc4random` aborts on entropy failure and reseeds after snapshot
   restore.
-* Add guest `call_host_dynamic` for runtime signatures. Its `Vec<ParameterValueRef>` borrows strings and bytes and transfers stream readers.
+* Add guest `call_host_dynamic` for runtime signatures. Its parameters borrow strings and bytes and transfer stream readers.
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.

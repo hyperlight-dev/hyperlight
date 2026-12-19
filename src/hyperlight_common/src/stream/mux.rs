@@ -738,7 +738,7 @@ mod tests {
             readers
                 .into_iter()
                 .map(ParameterValueRef::StreamReader)
-                .collect(),
+                .collect::<crate::func::Parameters<'_>>(),
             FunctionCallType::Guest,
             &[],
         );

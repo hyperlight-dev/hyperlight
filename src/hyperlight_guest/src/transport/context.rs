@@ -15,7 +15,7 @@ use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueType, Values, max_result_len,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
-use hyperlight_common::func::ParameterValueRef;
+use hyperlight_common::func::Parameters;
 use hyperlight_common::layout::scratch_transport_end_gva;
 use hyperlight_common::outb::VmAction;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -217,7 +217,7 @@ impl GuestContext {
     pub fn call_host(
         &mut self,
         function_name: &str,
-        parameters: Vec<ParameterValueRef<'_>>,
+        parameters: Parameters<'_>,
         return_types: &[ValueType],
     ) -> Result<Values> {
         self.send_call(OutgoingCall::new(
@@ -286,7 +286,11 @@ impl GuestContext {
 
     /// Queue a host call without reserving a reply or notifying the host.
     /// A full queue forces one drain before retrying.
-    pub fn post_host_function(&mut self, function_name: &str, mut parameters: Values) -> Result<()> {
+    pub fn post_host_function(
+        &mut self,
+        function_name: &str,
+        mut parameters: Values,
+    ) -> Result<()> {
         self.send_post(OutgoingCall::from_values(
             function_name,
             &mut parameters,
@@ -296,11 +300,7 @@ impl GuestContext {
     }
 
     /// Queue a host call with borrowed arguments and no reply.
-    pub fn post_host(
-        &mut self,
-        function_name: &str,
-        parameters: Vec<ParameterValueRef<'_>>,
-    ) -> Result<()> {
+    pub fn post_host(&mut self, function_name: &str, parameters: Parameters<'_>) -> Result<()> {
         self.send_post(OutgoingCall::new(
             function_name,
             parameters,

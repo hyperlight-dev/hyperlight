@@ -22,7 +22,7 @@ pub(crate) mod ret_type;
 /// Definitions and functionality for supported argument and return value types
 pub(crate) mod typed;
 
-pub use argument::{Argument, Arguments, ParameterValueRef};
+pub use argument::{Argument, Arguments, ParameterValueRef, Parameters};
 pub use error::Error;
 /// Re-export for `HostFunction` trait
 pub use functions::Function;

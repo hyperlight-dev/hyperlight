@@ -1374,7 +1374,7 @@ pub(crate) mod tests {
         let params = (bytes != 0)
             .then(|| ParameterValueRef::Bytes(&PAYLOAD[..bytes]))
             .into_iter()
-            .collect();
+            .collect::<hyperlight_common::func::Parameters<'_>>();
         OutgoingCall::new("call", params, FunctionCallType::Guest, &[])
     }
 

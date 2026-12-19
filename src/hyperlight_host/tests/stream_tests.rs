@@ -306,8 +306,9 @@ fn block_on_returns_when_its_future_completes() {
 
     with_rust_sandbox_from(configure, |mut sandbox| {
         let data = vec![0x5a; 4096];
-        let mut reader: StreamReader<u8> =
-            sandbox.call("StreamBytes", (data.as_slice(), false)).unwrap();
+        let mut reader: StreamReader<u8> = sandbox
+            .call("StreamBytes", (data.as_slice(), false))
+            .unwrap();
         let mut received = Vec::new();
 
         assert!(!read_received(&mut reader, &mut received));

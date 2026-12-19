@@ -396,7 +396,12 @@ enum PendingBody<'a> {
 
 impl<'a> PendingMessage<'a> {
     /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: OutgoingCall<'a>, cid: u32, streams: &'a mut Mux) -> Result<Self> {
+    pub fn new_call<'p: 'a>(
+        call: OutgoingCall<'p>,
+        cid: u32,
+        streams: &'a mut Mux,
+    ) -> Result<Self> {
+        let call = call.shorten();
         FunctionCall::check_return_types(call.return_types())?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
@@ -409,7 +414,8 @@ impl<'a> PendingMessage<'a> {
     }
 
     /// Prepare a host call with no reply. `call` must declare no return types.
-    pub fn new_post(call: OutgoingCall<'a>, streams: &'a mut Mux) -> Result<Self> {
+    pub fn new_post<'p: 'a>(call: OutgoingCall<'p>, streams: &'a mut Mux) -> Result<Self> {
+        let call = call.shorten();
         let xfers = streams.prepare_transfers(call.readers())?;
 
         let body = PendingBody::Call {
@@ -422,7 +428,23 @@ impl<'a> PendingMessage<'a> {
 
     /// Own `result` and prepare its reader transfers for publication as `cid`.
     pub fn new_result(result: FunctionCallResult, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        let xfers = streams.prepare_transfers(result.readers())?;
+        Self::new_result_or_else(result, cid, streams, Err)
+    }
+
+    /// Replace a result through `fallback` when its readers cannot transfer.
+    pub fn new_result_or_else(
+        mut result: FunctionCallResult,
+        cid: u32,
+        streams: &'a mut Mux,
+        fallback: impl FnOnce(anyhow::Error) -> Result<FunctionCallResult>,
+    ) -> Result<Self> {
+        let xfers = match streams.prepare_transfers(result.readers()) {
+            Ok(xfers) => xfers,
+            Err(error) => {
+                result = fallback(error.into())?;
+                streams.prepare_transfers(result.readers())?
+            }
+        };
 
         let body = PendingBody::Result { result, cid, xfers };
         Ok(Self { streams, body })

@@ -29,5 +29,5 @@ pub use hyperlight_common::flatbuffer_wrappers::host_function_definition::HostFu
 /// Re-export for `HostFunctionDetails`
 pub use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
 pub use hyperlight_common::func::{
-    Argument, Arguments, ParameterValueRef, ResultType, SupportedType, ValueTuple,
+    Argument, Arguments, ParameterValueRef, Parameters, ResultType, SupportedType, ValueTuple,
 };
