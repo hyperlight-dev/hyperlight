@@ -45,7 +45,6 @@ impl FunctionCallResult {
 
         for value in self.values() {
             let length = match value {
-                Value::VecBytes(v) => v.len(),
                 Value::ByteChunks(v) => try_byte_chunks_len(v)
                     .ok_or_else(|| anyhow!("External ByteChunks length overflow"))?,
                 _ => continue,
@@ -60,10 +59,8 @@ impl FunctionCallResult {
         encode_capped(&self.wire(transfers), buffer, cap)?;
 
         for value in self.values() {
-            match value {
-                Value::VecBytes(value) => external_values.push_bytes(value)?,
-                Value::ByteChunks(value) => external_values.push_chunks(value)?,
-                _ => {}
+            if let Value::ByteChunks(value) = value {
+                external_values.push_chunks(value)?;
             }
         }
 
@@ -155,8 +152,6 @@ pub enum Value {
     String(String),
     /// bool
     Bool(bool),
-    /// `Vec<u8>`
-    VecBytes(Vec<u8>),
     /// One logical byte sequence represented as chunks.
     ///
     /// Chunk boundaries are a storage detail and may change during transport.
@@ -192,8 +187,6 @@ pub enum ValueType {
     String,
     /// bool
     Bool,
-    /// `Vec<u8>`
-    VecBytes,
     /// One logical byte sequence represented as chunks.
     ByteChunks,
     /// A stream reader.
@@ -219,21 +212,6 @@ impl ValueType {
 fn external_length(length: u64) -> Result<usize> {
     usize::try_from(length)
         .map_err(|_| anyhow!("External byte length {length} does not fit in usize"))
-}
-
-/// Take a `VecBytes` value of the declared `length`.
-fn decode_vec_bytes<S>(length: u64, externals: &mut S) -> Result<Vec<u8>>
-where
-    S: ExternalValueSource + ?Sized,
-{
-    let length = external_length(length)?;
-    let value = externals.take_bytes(length)?;
-    let value_len = value.len();
-
-    if value_len != length {
-        bail!("External VecBytes length mismatch: declared {length}, received {value_len}",);
-    }
-    Ok(value)
 }
 
 /// Take a `ByteChunks` value of the declared `length`. Sources define chunk boundaries.
@@ -271,14 +249,9 @@ where
         WireValue::Double(v) => Value::Double(v),
         WireValue::String(v) => Value::String(v.to_string()),
         WireValue::Bool(v) => Value::Bool(v),
-        WireValue::ExternalBytes {
-            length,
-            chunked: false,
-        } => Value::VecBytes(decode_vec_bytes(length, externals)?),
-        WireValue::ExternalBytes {
-            length,
-            chunked: true,
-        } => Value::ByteChunks(decode_byte_chunks(length, externals)?),
+        WireValue::ExternalBytes { length } => {
+            Value::ByteChunks(decode_byte_chunks(length, externals)?)
+        }
         WireValue::StreamReader(xfer) => Value::StreamReader(streams.recv_transfer(xfer)?),
     })
 }
@@ -295,7 +268,6 @@ impl From<&Value> for ValueType {
             Value::Double(_) => ValueType::Double,
             Value::String(_) => ValueType::String,
             Value::Bool(_) => ValueType::Bool,
-            Value::VecBytes(_) => ValueType::VecBytes,
             Value::ByteChunks(_) => ValueType::ByteChunks,
             Value::StreamReader(_) => ValueType::StreamReader,
         }
@@ -317,7 +289,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestExternalValue {
-        VecBytes(Vec<u8>),
+        Invalid,
         ByteChunks(Vec<Bytes>),
     }
 
@@ -335,20 +307,10 @@ mod tests {
     }
 
     impl ExternalValueSource for TestExternalValues {
-        fn take_bytes(&mut self, _length: usize) -> Result<Vec<u8>> {
-            match self.values.pop_front() {
-                Some(TestExternalValue::VecBytes(value)) => Ok(value),
-                Some(TestExternalValue::ByteChunks(_)) => {
-                    anyhow::bail!("Expected external VecBytes value")
-                }
-                None => anyhow::bail!("Missing external VecBytes value"),
-            }
-        }
-
         fn take_chunks(&mut self, _length: usize) -> Result<Vec<Bytes>> {
             match self.values.pop_front() {
                 Some(TestExternalValue::ByteChunks(value)) => Ok(value),
-                Some(TestExternalValue::VecBytes(_)) => {
+                Some(TestExternalValue::Invalid) => {
                     anyhow::bail!("Expected external ByteChunks value")
                 }
                 None => anyhow::bail!("Missing external ByteChunks value"),
@@ -429,14 +391,14 @@ mod tests {
     #[test]
     fn byte_returns_round_trip_as_external_values() {
         let values: [fn() -> Value; 4] = [
-            || Value::VecBytes(vec![0xa5; 4096]),
+            || Value::ByteChunks(vec![Bytes::from(vec![0xa5; 4096])]),
             || {
                 Value::ByteChunks(vec![
                     Bytes::from_static(b"chunk one"),
                     Bytes::from_static(b" and two"),
                 ])
             },
-            || Value::VecBytes(Vec::new()),
+            || Value::ByteChunks(vec![Bytes::new()]),
             || Value::ByteChunks(Vec::new()),
         ];
 
@@ -447,13 +409,8 @@ mod tests {
 
             assert!(encoded.len() < 4096);
             let wire = match &expected {
-                Value::VecBytes(value) => WireValue::ExternalBytes {
-                    length: value.len() as u64,
-                    chunked: false,
-                },
                 Value::ByteChunks(value) => WireValue::ExternalBytes {
                     length: try_byte_chunks_len(value).unwrap() as u64,
-                    chunked: true,
                 },
                 _ => unreachable!(),
             };
@@ -465,7 +422,13 @@ mod tests {
                 .into_inner()
                 .unwrap();
 
-            assert_eq!(decoded[..], [expected]);
+            let Value::ByteChunks(expected) = expected else {
+                unreachable!()
+            };
+            let [Value::ByteChunks(actual)] = decoded.as_slice() else {
+                panic!("expected one byte value")
+            };
+            assert_eq!(actual.concat(), expected.concat());
             assert!(external_values.is_empty());
         }
     }
@@ -478,8 +441,7 @@ mod tests {
         let mut missing = TestExternalValues::default();
         assert!(decode(&encoded, &mut missing).is_err());
 
-        let mut wrong_type =
-            TestExternalValues::from_values([TestExternalValue::VecBytes(vec![1, 2, 3])]);
+        let mut wrong_type = TestExternalValues::from_values([TestExternalValue::Invalid]);
 
         assert!(decode(&encoded, &mut wrong_type).is_err());
 

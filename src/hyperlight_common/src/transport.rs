@@ -13,7 +13,7 @@ pub use bytes::Buf;
 use bytes::Bytes;
 use smallvec::{SmallVec, smallvec};
 
-use crate::flatbuffer_wrappers::function_call::FunctionCall;
+use crate::flatbuffer_wrappers::function_call::{FunctionCall, OutgoingCall};
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
 use crate::stream::{BatchEncoder, Mux, Record, StatusFlags, Transfer};
@@ -354,15 +354,15 @@ impl<'a> ExternalValueSink<'a> for ExternalValues<'a> {
 /// records pending. The Mux stays exclusively borrowed until settlement.
 #[must_use = "settle it with the publication result"]
 pub struct PendingMessage<'a> {
-    body: PendingBody,
+    body: PendingBody<'a>,
     streams: &'a mut Mux,
 }
 
 /// Message contents and the stream changes their publication commits.
-enum PendingBody {
+enum PendingBody<'a> {
     Call {
         cid: u32,
-        call: FunctionCall,
+        call: OutgoingCall<'a>,
         xfers: SmallVec<[Transfer; 4]>,
     },
     Result {
@@ -378,8 +378,13 @@ enum PendingBody {
 
 impl<'a> PendingMessage<'a> {
     /// Own `call` and prepare its reader transfers for publication as `cid`.
-    pub fn new_call(call: FunctionCall, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        FunctionCall::check_return_types(&call.return_types)?;
+    pub fn new_call<'p: 'a>(
+        call: OutgoingCall<'p>,
+        cid: u32,
+        streams: &'a mut Mux,
+    ) -> Result<Self> {
+        let call = call.shorten();
+        FunctionCall::check_return_types(call.return_types())?;
         let xfers = streams.prepare_transfers(call.readers())?;
 
         let body = PendingBody::Call { call, cid, xfers };
@@ -388,7 +393,23 @@ impl<'a> PendingMessage<'a> {
 
     /// Own `result` and prepare its reader transfers for publication as `cid`.
     pub fn new_result(result: FunctionCallResult, cid: u32, streams: &'a mut Mux) -> Result<Self> {
-        let xfers = streams.prepare_transfers(result.readers())?;
+        Self::new_result_or_else(result, cid, streams, Err)
+    }
+
+    /// Replace a result through `fallback` when its readers cannot transfer.
+    pub fn new_result_or_else(
+        mut result: FunctionCallResult,
+        cid: u32,
+        streams: &'a mut Mux,
+        fallback: impl FnOnce(anyhow::Error) -> Result<FunctionCallResult>,
+    ) -> Result<Self> {
+        let xfers = match streams.prepare_transfers(result.readers()) {
+            Ok(xfers) => xfers,
+            Err(error) => {
+                result = fallback(error.into())?;
+                streams.prepare_transfers(result.readers())?
+            }
+        };
 
         let body = PendingBody::Result { result, cid, xfers };
         Ok(Self { streams, body })
@@ -511,12 +532,6 @@ impl<'a> PendingMessage<'a> {
 
 /// Copies values so later shared-memory writes cannot change decoded arguments.
 impl<M: MemOps> ExternalValueSource for RecvChain<M> {
-    fn take_bytes(&mut self, length: usize) -> Result<Vec<u8>> {
-        let mut value = external_buffer(length, self.remaining())?;
-        self.read_exact(&mut value)?;
-        Ok(value)
-    }
-
     fn take_chunks(&mut self, length: usize) -> Result<Vec<Bytes>> {
         if length == 0 {
             return Ok(Vec::new());
@@ -541,21 +556,6 @@ impl<M: MemOps> ExternalValueSource for RecvChain<M> {
 }
 
 impl ExternalValueSource for Segments {
-    fn take_bytes(&mut self, length: usize) -> Result<Vec<u8>> {
-        let segments = take_external_segments(self, length)?;
-        let mut value = Vec::new();
-
-        value
-            .try_reserve_exact(length)
-            .map_err(|_| VirtqError::Bookkeeping)?;
-
-        for seg in segments.iter() {
-            value.extend_from_slice(seg);
-        }
-
-        Ok(value)
-    }
-
     fn take_chunks(&mut self, length: usize) -> Result<Vec<Bytes>> {
         Ok(take_external_segments(self, length)?.into_chunks())
     }
@@ -735,27 +735,25 @@ mod tests {
     }
 
     #[test]
-    fn segments_source_flattens_only_contiguous_values() {
+    fn segments_source_borrows_chunks() {
         let first = Bytes::from_static(b"ab");
         let second = Bytes::from_static(b"cd");
         let second_ptr = second.as_ptr();
         let mut source = Segments::new([first, second]);
 
-        assert!(source.take_bytes(usize::MAX).is_err());
         assert!(source.take_chunks(usize::MAX).is_err());
-        assert!(source.take_bytes(0).unwrap().is_empty());
         assert!(source.take_chunks(0).unwrap().is_empty());
         assert_eq!(source.len(), 4);
         assert!(source.finish().is_err());
 
-        let contiguous = source.take_bytes(3).unwrap();
-        let chunks = source.take_chunks(1).unwrap();
+        let first = source.take_chunks(3).unwrap();
+        let last = source.take_chunks(1).unwrap();
         source.finish().unwrap();
 
-        assert_eq!(contiguous, b"abc");
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].as_ref(), b"d");
-        assert_eq!(chunks[0].as_ptr(), second_ptr.wrapping_add(1));
+        assert_eq!(first, [Bytes::from_static(b"ab"), Bytes::from_static(b"c")]);
+        assert_eq!(first[1].as_ptr(), second_ptr);
+        assert_eq!(last, [Bytes::from_static(b"d")]);
+        assert_eq!(last[0].as_ptr(), second_ptr.wrapping_add(1));
     }
 
     #[test]
@@ -770,12 +768,12 @@ mod tests {
         );
 
         for _ in 0..count {
-            assert_eq!(source.take_bytes(1).unwrap(), b"a");
+            assert_eq!(source.take_chunks(1).unwrap(), [Bytes::from_static(b"a")]);
             assert_eq!(
                 source.take_chunks(2).unwrap(),
                 [Bytes::from_static(b"b"), Bytes::from_static(b"c")]
             );
-            assert_eq!(source.take_bytes(1).unwrap(), b"d");
+            assert_eq!(source.take_chunks(1).unwrap(), [Bytes::from_static(b"d")]);
         }
 
         source.finish().unwrap();

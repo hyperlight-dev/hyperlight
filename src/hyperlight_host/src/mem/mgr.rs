@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
 use hyperlight_common::log_level::GuestLogFilter;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -752,7 +752,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
     /// Write a guest function call into the H2G virtqueue, then flush pending stream records.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
-    pub(crate) fn write_guest_function_call(&mut self, call: FunctionCall) -> Result<u32> {
+    pub(crate) fn write_guest_function_call(&mut self, call: OutgoingCall<'_>) -> Result<u32> {
         let cid = self.next_guest_cid;
         let bufsz = self.layout.get_h2g_buffer_size();
         let consumer = attached(&mut self.h2g_consumer)?;
@@ -1309,9 +1309,7 @@ pub(crate) mod tests {
     };
 
     use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-    #[cfg(feature = "streams")]
-    use hyperlight_common::flatbuffer_wrappers::function_types::Value;
-    use hyperlight_common::flatbuffer_wrappers::function_types::Values;
+    use hyperlight_common::func::ParameterValueRef;
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, StreamWriter};
     use hyperlight_common::transport::{MsgHeader, MsgKind};
@@ -1327,7 +1325,6 @@ pub(crate) mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::GuestBinary;
-    use crate::func::ValueTuple;
     use crate::mem::layout::SandboxMemoryLayout;
     use crate::mem::memory_region::MemoryRegionType;
     use crate::mem::shared_mem::{ExclusiveSharedMemory, ReadonlySharedMemory};
@@ -1363,27 +1360,29 @@ pub(crate) mod tests {
         mgr
     }
 
-    fn h2g_call(bytes: usize) -> FunctionCall {
-        let params = if bytes == 0 {
-            Values::new()
-        } else {
-            vec![0xa5u8; bytes].into_value()
-        };
-
-        FunctionCall::new("call".to_string(), params, FunctionCallType::Guest, &[])
+    fn h2g_call(bytes: usize) -> OutgoingCall<'static> {
+        static PAYLOAD: [u8; H2G_BUFFER_SIZE * 4] = [0xa5; H2G_BUFFER_SIZE * 4];
+        let params = (bytes != 0)
+            .then(|| ParameterValueRef::Bytes(&PAYLOAD[..bytes]))
+            .into_iter()
+            .collect::<hyperlight_common::func::Parameters<'_>>();
+        OutgoingCall::new("call", params, FunctionCallType::Guest, &[])
     }
 
     /// A call passing `params` and then a reader whose stream holds `data`, with its open writer.
     #[cfg(feature = "streams")]
-    fn h2g_stream_call(mut params: Values, data: &[u8]) -> (FunctionCall, StreamWriter<u8>) {
+    fn h2g_stream_call<'a>(
+        mut params: Vec<ParameterValueRef<'a>>,
+        data: &[u8],
+    ) -> (OutgoingCall<'a>, StreamWriter<u8>) {
         let (reader, mut writer) = stream::new::<u8>();
         let mut cx = Context::from_waker(Waker::noop());
 
         let written = pin!(writer.write(data)).poll(&mut cx);
         assert!(matches!(written, Poll::Ready(Ok(len)) if len == data.len()));
 
-        params.push(Value::StreamReader(reader));
-        let call = FunctionCall::new("call".to_string(), params, FunctionCallType::Guest, &[]);
+        params.push(ParameterValueRef::StreamReader(reader));
+        let call = OutgoingCall::new("call", params, FunctionCallType::Guest, &[]);
 
         (call, writer)
     }
@@ -1452,7 +1451,7 @@ pub(crate) mod tests {
         let case = TestCase::new();
         let mut mgr = manager(&case);
         let cursor = mgr.h2g_consumer.as_ref().unwrap().avail_cursor();
-        let params = vec![0xa5u8; H2G_BUFFER_SIZE * 4].into_value();
+        let params = vec![ParameterValueRef::Bytes(&[0xa5; H2G_BUFFER_SIZE * 4])];
         let (call, mut writer) = h2g_stream_call(params, b"hello");
 
         let error = mgr.write_guest_function_call(call).unwrap_err();
@@ -1504,7 +1503,7 @@ pub(crate) mod tests {
         let case = TestCase::new();
         let mut mgr = manager(&case);
         let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
-        let params = vec![0xa5u8; H2G_BUFFER_SIZE * 2].into_value();
+        let params = vec![ParameterValueRef::Bytes(&[0xa5; H2G_BUFFER_SIZE * 2])];
         let (call, _writer) = h2g_stream_call(params, b"hello");
 
         let cid = mgr.write_guest_function_call(call).unwrap();
@@ -1532,7 +1531,7 @@ pub(crate) mod tests {
         let mut mgr = manager(&case);
         let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
         let data = vec![0x5a; H2G_BUFFER_SIZE * 3];
-        let (call, _writer) = h2g_stream_call(Values::new(), &data);
+        let (call, _writer) = h2g_stream_call(Vec::new(), &data);
 
         mgr.write_guest_function_call(call).unwrap();
         assert_eq!(mgr.h2g_consumer.as_ref().unwrap().avail_cursor().head(), 4);
@@ -1562,7 +1561,7 @@ pub(crate) mod tests {
         desc.len = 0;
         case.set_h2g_desc(1, desc);
 
-        let (call, _writer) = h2g_stream_call(Values::new(), b"hello");
+        let (call, _writer) = h2g_stream_call(Vec::new(), b"hello");
         let error = mgr.write_guest_function_call(call).unwrap_err();
 
         assert!(error.to_string().contains("not writable"), "{error:#}");

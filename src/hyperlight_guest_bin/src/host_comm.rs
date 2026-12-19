@@ -7,11 +7,12 @@ use alloc::string::ToString;
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
-use hyperlight_common::func::ValueTuple;
+use hyperlight_common::func::{Arguments, Parameters, ValueTuple};
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::transport;
 
 /// Call a host function returning values of `return_types` in order.
+#[deprecated(note = "Use call_host, or call_host_dynamic for runtime signatures.")]
 pub fn call_host_function(
     function_name: &str,
     parameters: Values,
@@ -21,14 +22,16 @@ pub fn call_host_function(
 }
 
 /// Call a host function returning `T`, and convert its response outside the transport borrow.
-pub fn call_host<T: ValueTuple>(
+///
+/// See [supported types](hyperlight_common::func::Arguments#supported-types).
+pub fn call_host<'a, T: ValueTuple>(
     function_name: impl AsRef<str>,
-    args: impl ValueTuple,
+    args: impl Arguments<'a>,
 ) -> Result<T> {
     let func = function_name.as_ref();
-    let params = args.into_value();
+    let params = args.into_parameters();
 
-    let values = transport::with_ctx(|ctx| ctx.call_host_function(func, params, T::TYPES))?;
+    let values = call_host_dynamic(func, params, T::TYPES)?;
 
     // `?` would report a host reply mismatch with guest argument error codes.
     T::from_value(values).map_err(|err| {
@@ -39,10 +42,23 @@ pub fn call_host<T: ValueTuple>(
     })
 }
 
+/// Call a host function with runtime parameter and return types.
+///
+/// Strings and bytes are borrowed until publication. Stream readers move to the host.
+pub fn call_host_dynamic<'a>(
+    function_name: &str,
+    parameters: impl Into<Parameters<'a>>,
+    return_types: &[ValueType],
+) -> Result<Values> {
+    let parameters = parameters.into();
+    transport::with_ctx(|ctx| ctx.call_host(function_name, parameters, return_types))
+}
+
 /// Print a message using the host's print function.
+#[deprecated(note = "Use call_host::<i32>(\"HostPrint\", message.as_str()).")]
 pub fn print_output_with_host_print(function_call: FunctionCall) -> Result<Values> {
     if let Some(Value::String(message)) = function_call.parameters.into_iter().next() {
-        let res = call_host::<i32>("HostPrint", (message,))?;
+        let res = call_host::<i32>("HostPrint", message.as_str())?;
 
         Ok(smallvec![Value::Int(res)])
     } else {

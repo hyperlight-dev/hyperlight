@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   AArch64, with an optional consumer-provided `HostGetEntropy` fallback.
   Picolibc's `arc4random` aborts on entropy failure and reseeds after snapshot
   restore.
+* Add guest `call_host_dynamic` for runtime signatures. Its parameters borrow strings and bytes and transfer stream readers.
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.
@@ -51,24 +52,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** A result holds one value per returned value, so a tuple result is the list of its elements. `FunctionCallResult` holds `Values`, which is empty for `()`. `ReturnType::Void` and `ReturnValue::Void` are removed. `ValueTuple` replaces `SupportedReturnType` as the bound on function results and converts `()`, each `SupportedType` and tuples of up to 32 values. `()` does not implement `SupportedType`. A value count mismatch fails with `UnexpectedNoOfValues`.
 * **Breaking:** `host_comm::call_host_function` returns `Values`. Use `call_host::<T>` for a typed result. `GuestFunc`, `guest_dispatch_function` and `#[dispatch]` functions return `Result<Values>` instead of `Result<ReturnValue>`.
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
+* **Breaking:** Calls no longer accept owned `String` or `Vec<u8>` arguments. Pass `s.as_str()` or `&v` instead, as in `sandbox.call::<i32>("Parse", ("text", &bytes))`. This applies to `Sandbox::call`, `Callable::call` and guest `call_host`. Guest `#[host_function]` declarations take `&str` and `&[u8]` instead of `String` and `Vec<u8>`.
+* **Breaking:** Byte parameters and return values are `Vec<Bytes>` instead of `Vec<u8>`. Call `concat()` to get one contiguous buffer. Use `ByteChunks` instead of the `VecBytes` variants of `ValueType` and `Value`.
+* **Breaking:** C guests use `ByteChunks` instead of `VecBytes`, and `hl_get_host_return_value_as_ByteChunks` instead of `hl_get_host_return_value_as_VecBytes`. Join chunks with `hl_byte_chunks_concat` and free the result with `hl_free_vec`.
+* **Breaking:** Snapshots use ABI 15 and config v9. Rebuild guests and regenerate snapshots.
 * `Sandbox::snapshot` and `snapshot_with_options` fail with `HyperlightError::StreamsActive` while cross-boundary streams or guest tasks are live, and leave the sandbox unchanged. Guest initialization that leaves either live fails sandbox creation.
 * A guest function call fails with `HyperlightError::GuestError` and leaves the sandbox usable when its result exceeds the G2H virtqueue capacity, or when its returned stream reader cannot move to the host.
 * Restoring, recreating, or dropping a sandbox fails host readers of guest streams with `StreamError::Aborted` after their buffered bytes, unless the stream already ended.
 * Guest code that retains H2G buffers, such as `ByteChunks` arguments, leaves the host's H2G capacity intact. The guest posts a free slot in place of each retained buffer, adds slots on scratch pages when none are free, and aborts when scratch runs out.
-* Guest function calls with `VecBytes` or `ByteChunks` arguments can use every posted H2G buffer. The host no longer keeps one spare for a later call to release retained values, since the guest reposts its buffers after every turn.
+* Guest function calls with `ByteChunks` arguments can use every posted H2G buffer. The host no longer keeps one spare for a later call to release retained values, since the guest reposts its buffers after every turn.
 * **Breaking:** `VirtqConsumer::poll_batch` no longer takes `keep_avail`. Call `poll_batch(count, max_recv_len)`. To leave `n` chains available, check `avail_count() >= count + n` first.
 * Guest stream reads use H2G slots directly for DATA records larger than 128 bytes.
-* **Breaking:** Snapshots use ABI 14 and config v8. Guests must be rebuilt and existing snapshots regenerated, because function calls encode their ordered return types and results encode their value count.
+* Function calls encode their ordered return types and results encode their value count.
 * `load_in_lineage` and `checked_load_in_lineage` load an ancestor or descendant
   by reusing matching memory layers from the supplied snapshot.
 * `Snapshot::compact` accepts only a declared ancestor as its base.
   Compacting without a base clears ancestry.
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
+* WIT guest exports use typed registration and support up to 32 parameters, matching WIT imports. `hyperlight_guest_init` requires a `'static` guest implementation.
+
+### Deprecated
+* Deprecate guest `call_host_function`. Use `call_host` or `call_host_dynamic`.
+* Deprecate guest `register_function` and `print_output_with_host_print`. Use `register_fn` and `call_host::<i32>("HostPrint", message.as_str())`.
 
 ### Removed
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
+* **Breaking:** Remove `Sandbox::call_guest_function_by_name`. Use `call`, with explicit `snapshot` and `restore` for rollback.
+* **Breaking:** Remove `FunctionCall::new`. Use `OutgoingCall::new`.
+* **Breaking:** Remove `ExternalValueSource::take_bytes`.
 
 ### Fixed
 * GDB memory reads and writes translate each guest page on hosts with larger pages.
