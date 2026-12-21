@@ -17,7 +17,7 @@ use hyperlight_common::layout::scratch_transport_end_gva;
 use hyperlight_common::outb::VmAction;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 use hyperlight_common::transport::{
-    EncodedMessage, ExternalValues, MailboxValue, MsgHeader, MsgKind, PendingMessage,
+    EncodedMessage, ExternalValues, MailboxValue, MsgHeader, MsgKind, PendingMessage, StatusFlags,
 };
 use hyperlight_common::virtq::{
     AllocError, BootstrapInfo, G2H_LOWER_SLOT_COUNT, G2H_LOWER_SLOT_SIZE, Layout, Notifier,
@@ -113,6 +113,8 @@ pub struct GuestContext {
     mbx_gva: u64,
     /// Correlation ID assigned to the next host-function request.
     next_cid: u32,
+    /// Last activity published on G2H.
+    last_status: StatusFlags,
     /// Stream state of the session. Function calls and results move readers through it.
     mux: Mux,
     /// Reusable control storage for outgoing messages.
@@ -170,6 +172,7 @@ impl GuestContext {
             h2g_slot_size: h2g.buffer_size,
             mbx_gva,
             next_cid: 1,
+            last_status: StatusFlags::empty(),
             mux: Mux::new(Side::Guest, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
         };
@@ -484,20 +487,36 @@ impl GuestContext {
         Ok(())
     }
 
-    /// Publish STATUS only when the guest's activity changes.
+    /// Publish a single flags byte when task or stream activity changes.
     fn publish_status(&mut self) -> Result<()> {
-        let Some(pending) = PendingMessage::new_status(&mut self.mux, task::status()) else {
+        let mut status = task::status();
+
+        if self.mux.needs_progress() {
+            status |= StatusFlags::READY;
+        }
+
+        if self.mux.has_live_streams() {
+            status |= StatusFlags::ACTIVE;
+        }
+
+        if status == self.last_status {
             return Ok(());
-        };
+        }
 
-        let message = pending
-            .encode(&mut self.encode_buffer)
-            .with_context(|| "failed to encode G2H status")?;
+        let flags = [status.bits()];
+        let message = EncodedMessage::new(MsgKind::Status, 0, &flags, ExternalValues::new())
+            .context("failed to encode G2H status")?;
 
-        let res = Self::send_deferred(&mut self.g2h_producer, &message);
-        drop(message);
+        if let Err(error) = Self::send_deferred(&mut self.g2h_producer, &message) {
+            if !error.is_transient() {
+                self.mux.fail();
+            }
 
-        pending.settle(res).with_context(|| "G2H status")
+            bail!("G2H status: {error}");
+        }
+
+        self.last_status = status;
+        Ok(())
     }
 
     /// Reconstruct transport ownership for the host's current generation.

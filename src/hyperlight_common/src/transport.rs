@@ -9,14 +9,15 @@
 use alloc::vec::Vec;
 
 use anyhow::{Context, Result};
+use bitflags::bitflags;
 pub use bytes::Buf;
 use bytes::Bytes;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use crate::flatbuffer_wrappers::function_call::FunctionCall;
 use crate::flatbuffer_wrappers::function_types::FunctionCallResult;
 use crate::flatbuffer_wrappers::{ExternalValueSink, ExternalValueSource};
-use crate::stream::{BatchEncoder, Mux, Record, StatusFlags, Transfer};
+use crate::stream::{BatchEncoder, Mux, Record, Transfer};
 use crate::virtq::{MemOps, RecvChain, Segments, VirtqError, zeroed_vec};
 
 /// Message types for the virtqueue wire protocol. Codes 0x04 and 0x05 are reserved.
@@ -33,6 +34,8 @@ pub enum MsgKind {
     Log = 0x06,
     /// A host function call with no reply (FunctionCall payload follows).
     Post = 0x07,
+    /// Guest activity, encoded as one byte of [`StatusFlags`].
+    Status = 0x08,
 }
 
 impl TryFrom<u8> for MsgKind {
@@ -45,8 +48,20 @@ impl TryFrom<u8> for MsgKind {
             0x03 => Ok(Self::Stream),
             0x06 => Ok(Self::Log),
             0x07 => Ok(Self::Post),
+            0x08 => Ok(Self::Status),
             other => Err(other),
         }
+    }
+}
+
+bitflags! {
+    /// Guest activity reported by [`MsgKind::Status`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct StatusFlags: u8 {
+        /// The guest can make progress without more input.
+        const READY = 1 << 0;
+        /// The guest has outstanding work, even if it is waiting for input.
+        const ACTIVE = 1 << 1;
     }
 }
 
@@ -422,31 +437,13 @@ impl<'a> PendingMessage<'a> {
     ///
     /// Returns `None` when no record is pending, the first record does not fit, or the Mux
     /// failed.
-    pub fn next_stream(mux: &'a mut Mux, max_len: usize) -> Option<Self> {
+    pub fn next_stream(streams: &'a mut Mux, max_len: usize) -> Option<Self> {
         let avail = max_len.checked_sub(MsgHeader::SIZE)?.min(u32::MAX as usize);
         let mut records = SmallVec::new();
         let mut payloads = SmallVec::new();
 
-        mux.prepare_records(avail, &mut records, &mut payloads);
-        Self::from_records(mux, records, payloads)
-    }
+        streams.prepare_records(avail, &mut records, &mut payloads);
 
-    /// Prepare a STATUS message when the guest's activity flags changed.
-    ///
-    /// `status` has the task flags, and the Mux adds READY for pending records and ACTIVE for live
-    /// streams. Returns `None` when STATUS is unchanged, on the host, or after the Mux failed.
-    pub fn new_status(mux: &'a mut Mux, status: StatusFlags) -> Option<Self> {
-        let record = mux.pending_status(status)?;
-        Self::from_records(mux, smallvec![record], SmallVec::new())
-    }
-
-    /// Wrap records that [`Self::next_stream`] or [`Self::new_status`] picked, or return `None`
-    /// for an empty batch.
-    fn from_records(
-        streams: &'a mut Mux,
-        records: SmallVec<[Record; 8]>,
-        payloads: SmallVec<[Bytes; 4]>,
-    ) -> Option<Self> {
         if records.is_empty() {
             return None;
         }

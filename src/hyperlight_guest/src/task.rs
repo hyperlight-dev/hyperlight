@@ -15,7 +15,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use hyperlight_common::stream::StatusFlags;
+use hyperlight_common::transport::StatusFlags;
 
 use crate::transport::SyncWrap;
 

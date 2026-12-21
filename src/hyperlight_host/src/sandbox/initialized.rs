@@ -19,7 +19,7 @@ use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, Functi
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueType, Values,
 };
-use hyperlight_common::stream::StatusFlags;
+use hyperlight_common::transport::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
@@ -608,15 +608,15 @@ impl Sandbox {
     pub fn snapshot_with_options(&mut self, options: &SnapshotOptions) -> Result<Arc<Snapshot>> {
         self.check_ready()?;
 
-        // The guest runs nothing between turns, so its last STATUS is current.
-        let streams = &self.mem_mgr.mux;
-
         #[cfg(feature = "streams")]
         if self.progress_pending {
             return Err(HyperlightError::StreamsActive);
         }
 
-        if streams.has_live_streams() || streams.status().contains(StatusFlags::ACTIVE) {
+        // The guest runs nothing between turns, so its last activity report is current.
+        if self.mem_mgr.mux.has_live_streams()
+            || self.mem_mgr.guest_status.contains(StatusFlags::ACTIVE)
+        {
             return Err(HyperlightError::StreamsActive);
         }
 
@@ -1238,9 +1238,8 @@ impl Sandbox {
                 return Err(HyperlightError::ExecutionCanceledByHost());
             }
 
-            let streams = &self.mem_mgr.mux;
-            let host_rdy = streams.poll_pending(&mut cx).is_ready();
-            let guest_rdy = streams.status().contains(StatusFlags::READY);
+            let host_rdy = self.mem_mgr.mux.poll_pending(&mut cx).is_ready();
+            let guest_rdy = self.mem_mgr.guest_status.contains(StatusFlags::READY);
 
             if host_rdy || guest_rdy || self.progress_pending {
                 self.run_progress_turn()?;
@@ -1758,11 +1757,12 @@ mod tests {
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
     use hyperlight_common::func::{Bytes, ValueTuple};
     #[cfg(feature = "streams")]
-    use hyperlight_common::stream::{self, DEFAULT_WINDOW, Mux, Side, StatusFlags};
+    use hyperlight_common::stream::{self, DEFAULT_WINDOW, Mux, Side};
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{StreamError, StreamReader};
     #[cfg(feature = "streams")]
     use hyperlight_common::transport::PendingMessage;
+    use hyperlight_common::transport::StatusFlags;
     #[cfg(feature = "streams")]
     use hyperlight_common::virtq::Segments;
     use hyperlight_testing::sandbox_sizes::{
@@ -3077,18 +3077,22 @@ mod tests {
         sandbox.snapshot().unwrap();
     }
 
-    /// A guest task with no stream at the host blocks capture through the guest's STATUS.
-    #[cfg(feature = "streams")]
+    /// A local task blocks capture even when the host has no streams.
     #[test]
     fn snapshots_reject_guest_tasks() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .guest_log_level(tracing_core::LevelFilter::OFF)
             .build()
             .unwrap();
 
         sandbox.call::<()>("StartLocalTask", ()).unwrap();
+        sandbox.call::<()>("NoOp", ()).unwrap();
 
+        // Two results, one activity change.
+        let consumer = sandbox.mem_mgr.g2h_consumer.as_ref().unwrap();
+        assert_eq!(consumer.used_cursor().head(), 3);
         assert!(!sandbox.mem_mgr.mux.has_live_streams());
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::ACTIVE);
 
         let error = sandbox.snapshot().err().unwrap();
 
@@ -3099,7 +3103,21 @@ mod tests {
 
         sandbox.call::<()>("StopLocalTask", ()).unwrap();
 
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::empty());
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::empty());
+        sandbox.snapshot().unwrap();
+    }
+
+    #[test]
+    fn restore_clears_guest_activity() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let snapshot = sandbox.snapshot().unwrap();
+
+        sandbox.call::<()>("StartLocalTask", ()).unwrap();
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::ACTIVE);
+
+        sandbox.restore(snapshot).unwrap();
         sandbox.snapshot().unwrap();
     }
 
@@ -3190,7 +3208,7 @@ mod tests {
         assert!((1..4096).contains(&received.len()));
 
         let status = StatusFlags::READY | StatusFlags::ACTIVE;
-        assert_eq!(sandbox.mem_mgr.mux.status(), status);
+        assert_eq!(sandbox.mem_mgr.guest_status, status);
 
         sandbox.run_progress_turn().unwrap();
 
@@ -3198,7 +3216,7 @@ mod tests {
         received.extend(rest);
         assert!(ended);
         assert_eq!(received, data);
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::ACTIVE);
     }
 
     /// A post and a result fill G2H before the result's reader transfer commits.
@@ -3224,7 +3242,7 @@ mod tests {
         let posted = recv.try_recv().unwrap();
 
         let status = StatusFlags::READY | StatusFlags::ACTIVE;
-        assert_eq!(sandbox.mem_mgr.mux.status(), status);
+        assert_eq!(sandbox.mem_mgr.guest_status, status);
 
         sandbox.run_progress_turn().unwrap();
 
@@ -3234,7 +3252,7 @@ mod tests {
             pin!(posted.into_future()).poll(&mut cx),
             Poll::Ready(Ok("hello".to_string()))
         );
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::ACTIVE);
     }
 
     /// CREDIT resumes a guest producer in a progress turn, and CLOSE_READER releases its stream.
@@ -3254,21 +3272,21 @@ mod tests {
         let (mut received, ended) = read_ready(&mut reader);
         assert!(!ended);
         assert_eq!(received.len(), window);
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::ACTIVE);
 
-        // The producer writes the second window and finishes. The stream keeps STATUS ACTIVE.
+        // The producer finishes but the stream stays ACTIVE until the reader closes.
         sandbox.run_progress_turn().unwrap();
 
         let (rest, ended) = read_ready(&mut reader);
         received.extend(rest);
         assert!(ended);
         assert_eq!(received, pattern);
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::ACTIVE);
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::ACTIVE);
 
         drop(reader);
         sandbox.run_progress_turn().unwrap();
 
-        assert_eq!(sandbox.mem_mgr.mux.status(), StatusFlags::empty());
+        assert_eq!(sandbox.mem_mgr.guest_status, StatusFlags::empty());
         assert!(!sandbox.mem_mgr.mux.has_live_streams());
         sandbox.snapshot().unwrap();
     }
