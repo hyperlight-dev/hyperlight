@@ -262,6 +262,29 @@ impl GuestContext {
         Ok(fcr.into_inner()?)
     }
 
+    /// Queue a host call without reserving a reply or notifying the host.
+    /// A full queue forces one drain before retrying.
+    pub fn post_host_function(&mut self, function_name: &str, parameters: Values) -> Result<()> {
+        let call = FunctionCall::new(
+            function_name.into(),
+            parameters,
+            FunctionCallType::Host,
+            &[],
+        );
+
+        let pending = PendingMessage::new_post(call, &mut self.mux)
+            .with_context(|| "failed to prepare host function post")?;
+
+        let message = pending
+            .encode(&mut self.encode_buffer)
+            .with_context(|| "failed to encode host function post")?;
+
+        let res = Self::send_deferred(&mut self.g2h_producer, &message);
+        drop(message);
+
+        pending.settle(res).with_context(|| "G2H post")
+    }
+
     /// Receive one host-to-guest dispatch action.
     ///
     /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
@@ -363,8 +386,7 @@ impl GuestContext {
         Ok(Some((header, payload)))
     }
 
-    /// Return a guest-function result, flush stream records and STATUS, and replenish H2G receive
-    /// buffers.
+    /// Publish the result before any records for the readers it transfers.
     pub fn send_h2g_result(&mut self, cid: u32, result: FunctionCallResult) -> Result<()> {
         self.g2h_producer.reclaim()?;
 
@@ -377,59 +399,29 @@ impl GuestContext {
             }
         }
 
-        self.flush_streams(1)?;
-        self.publish_status(false)?;
-        self.prefill_h2g()
+        self.finish_turn()
     }
 
     /// Publish a result, or return the admission error to send to the host.
     fn send_result(&mut self, cid: u32, result: FunctionCallResult) -> Result<Option<String>> {
-        // Committing a reader transfer can change STATUS.
-        let moves_reader = result.readers().next().is_some();
-
         let pending = match PendingMessage::new_result(result, cid, &mut self.mux) {
             Ok(pending) => pending,
             Err(error) => return Ok(Some(error.to_string())),
         };
 
-        let encoded = pending
+        let message = pending
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode guest function result")?;
 
-        let prod = &mut self.g2h_producer;
-        let reserved = usize::from(moves_reader);
+        let res = Self::send_deferred(&mut self.g2h_producer, &message);
+        drop(message);
 
-        let chain = Self::build_g2h_chain(prod, &encoded, reserved, ReplyCapacity::None);
-        drop(encoded);
-
-        let res = match chain {
-            Ok(chain) if moves_reader => pending.settle(Self::submit_deferred(prod, chain)),
-            Ok(chain) => {
-                // There are no transfers to commit. Dropping the byte owners can free slots
-                // or wake a guest task, so check room and STATUS after they drop.
-                drop(pending);
-
-                let full = chain.desc_count() == prod.num_free() || prod.pool().num_free() == 0;
-                let maybe_status = PendingMessage::new_status(&mut self.mux, task::status());
-
-                if full && maybe_status.is_some() {
-                    Err(VirtqError::Backpressure)
-                } else {
-                    Self::submit_deferred(prod, chain)
-                }
-            }
-            Err(error) => Err(error),
-        };
-
-        match res {
-            Ok(_) => Ok(None),
+        match pending.settle(res) {
+            Ok(()) => Ok(None),
             Err(error) if error.is_transient() => Ok(Some(
                 "Guest response exceeds virtqueue capacity".to_string(),
             )),
-            Err(error) => {
-                self.mux.fail();
-                bail!("G2H response submission failed: {error}");
-            }
+            Err(error) => bail!("G2H response submission failed: {error}"),
         }
     }
 
@@ -450,40 +442,40 @@ impl GuestContext {
         Ok(())
     }
 
-    /// End a progress turn: flush stream records, publish STATUS, and replenish H2G receive
-    /// buffers.
-    ///
-    /// The flush may fill G2H. STATUS then notifies the host to drain it and retries once.
+    /// Report work left by polling guest tasks, even on a turn with no output.
     pub fn finish_progress_turn(&mut self) -> Result<()> {
         self.g2h_producer.reclaim()?;
-        self.flush_streams(0)?;
-        self.publish_status(true)?;
+        self.finish_turn()
+    }
+
+    /// Report activity after reader transfers and stream records have settled.
+    fn finish_turn(&mut self) -> Result<()> {
+        self.flush_streams()?;
+        self.publish_status()?;
         self.prefill_h2g()
     }
 
-    /// Publish pending stream records for the host to apply after the final halt.
-    ///
-    /// Each message fits [`stream_message_len`] when the flush starts, and leaves `reserve`
-    /// descriptors and slots free. A full queue or pool stops the flush and leaves the remaining
-    /// records pending for the next turn. Any other error is fatal.
-    fn flush_streams(&mut self, reserve: usize) -> Result<()> {
+    /// Leave records that do not fit pending for the next turn.
+    fn flush_streams(&mut self) -> Result<()> {
         let prod = &mut self.g2h_producer;
 
         // Once per flush, so DATA splits into lower-slot messages only when no upper slot is free.
-        let Some(max_len) = stream_message_len(prod.pool(), prod.num_free(), reserve) else {
+        let Some(max_len) = stream_message_len(prod.pool(), prod.num_free()) else {
             return Ok(());
         };
 
-        while let Some(pending) = PendingMessage::next_stream(&mut self.mux, max_len) {
-            let encoded = pending
+        while prod.num_free() != 0
+            && let Some(pending) = PendingMessage::next_stream(&mut self.mux, max_len)
+        {
+            let message = pending
                 .encode(&mut self.encode_buffer)
                 .with_context(|| "failed to encode G2H stream message")?;
 
-            let res = Self::try_send_deferred(prod, &encoded, reserve, ReplyCapacity::None);
-            drop(encoded);
+            let res = Self::try_send_deferred(prod, &message);
+            drop(message);
 
             match pending.settle(res) {
-                Ok(_) => {}
+                Ok(()) => {}
                 Err(error) if error.is_transient() => break,
                 Err(error) => bail!("G2H stream message: {error}"),
             }
@@ -492,43 +484,20 @@ impl GuestContext {
         Ok(())
     }
 
-    /// Publish STATUS when the guest's activity changed.
-    ///
-    /// Call it after the flush, so READY covers the records left pending. A call turn publishes
-    /// into the room its flush left and cannot retry, since nothing after the Response notifies
-    /// the host. A progress turn retries once after the host drains G2H.
-    fn publish_status(&mut self, retry: bool) -> Result<()> {
-        let status = task::status();
-
-        let Some(pending) = PendingMessage::new_status(&mut self.mux, status) else {
+    /// Publish STATUS only when the guest's activity changes.
+    fn publish_status(&mut self) -> Result<()> {
+        let Some(pending) = PendingMessage::new_status(&mut self.mux, task::status()) else {
             return Ok(());
         };
 
-        let encoded = pending
+        let message = pending
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode G2H status")?;
 
-        let producer = &mut self.g2h_producer;
-        let mut res = Self::try_send_deferred(producer, &encoded, 0, ReplyCapacity::None);
+        let res = Self::send_deferred(&mut self.g2h_producer, &message);
+        drop(message);
 
-        // Retry once on backpressure
-        if retry && matches!(&res, Err(err) if err.is_transient()) {
-            producer.notify_backpressure();
-
-            if let Err(err) = producer.reclaim() {
-                bail!("G2H status reclaim: {err}");
-            }
-
-            res = Self::try_send_deferred(producer, &encoded, 0, ReplyCapacity::None);
-        }
-
-        drop(encoded);
-
-        if let Err(error) = pending.settle(res) {
-            bail!("G2H status: {error}");
-        }
-
-        Ok(())
+        pending.settle(res).with_context(|| "G2H status")
     }
 
     /// Reconstruct transport ownership for the host's current generation.
@@ -678,43 +647,46 @@ impl GuestContext {
         message: &EncodedMessage<'_>,
         reply_cap: ReplyCapacity,
     ) -> result::Result<Token, VirtqError> {
-        let chain = Self::build_g2h_chain(producer, message, 0, reply_cap)?;
+        let chain = Self::build_g2h_chain(producer, message, reply_cap)?;
         producer.submit(chain)
     }
 
-    /// Submit one G2H message for polling after the existing final halt leaving `reserve`
-    /// ring descriptors and pool slots free, or reports backpressure.
+    /// Retry once if a wait can reclaim space, even after publishing a result.
+    fn send_deferred(
+        producer: &mut G2hProducer,
+        message: &EncodedMessage<'_>,
+    ) -> result::Result<(), VirtqError> {
+        let res = Self::try_send_deferred(producer, message);
+
+        if matches!(&res, Err(error) if error.is_transient()) && producer.num_inflight() != 0 {
+            producer.notify_backpressure();
+            producer.reclaim()?;
+            return Self::try_send_deferred(producer, message);
+        }
+
+        res
+    }
+
+    /// Publish the chain for the next host drain without a dedicated VM exit.
     fn try_send_deferred(
         producer: &mut G2hProducer,
         message: &EncodedMessage<'_>,
-        reserve: usize,
-        reply_cap: ReplyCapacity,
-    ) -> result::Result<Token, VirtqError> {
-        let chain = Self::build_g2h_chain(producer, message, reserve, reply_cap)?;
-        Self::submit_deferred(producer, chain)
-    }
-
-    /// Leave notification of this chain to the turn's halt.
-    fn submit_deferred(
-        producer: &mut G2hProducer,
-        chain: SendChain<GuestMemOps>,
-    ) -> result::Result<Token, VirtqError> {
+    ) -> result::Result<(), VirtqError> {
+        let chain = Self::build_g2h_chain(producer, message, ReplyCapacity::None)?;
         let mut batch = producer.batch();
-        let token = batch.submit(chain)?;
-
+        batch.submit(chain)?;
         batch.finish_without_notify();
-        Ok(token)
+        Ok(())
     }
 
-    /// Build and initialize one G2H message chain, leaving `reserve` descriptors and slots free.
+    /// Build and initialize one G2H message chain.
     fn build_g2h_chain(
         producer: &G2hProducer,
         message: &EncodedMessage<'_>,
-        reserve: usize,
         reply_cap: ReplyCapacity,
     ) -> result::Result<SendChain<GuestMemOps>, VirtqError> {
         let segment_len = producer.preferred_segment_len();
-        let mut builder = producer.chain().keep_free(reserve);
+        let mut builder = producer.chain();
 
         for len in message_region_lengths(message, segment_len) {
             builder = builder.readable(len);
@@ -746,14 +718,15 @@ impl GuestContext {
     }
 }
 
-/// Longest G2H stream message for one flush, or `None` when every slot is allocated.
+/// Longest G2H stream message for one flush, or `None` when the pool or ring is full.
 ///
 /// TODO: consider using fair budget split per stream
-fn stream_message_len(pool: &SlotPool, free_descs: usize, reserve: usize) -> Option<usize> {
-    let slots = pool
-        .num_free_upper()
-        .min(free_descs.saturating_sub(reserve))
-        .min(pool.num_free().saturating_sub(reserve));
+fn stream_message_len(pool: &SlotPool, free_descs: usize) -> Option<usize> {
+    if free_descs == 0 {
+        return None;
+    }
+
+    let slots = pool.num_free_upper().min(free_descs);
 
     if slots == 0 {
         return pool.max_free_slot_size();
@@ -971,24 +944,19 @@ mod tests {
     #[test]
     fn stream_messages_span_every_free_upper_slot() {
         let pool = default_g2h_pool();
-        assert_eq!(stream_message_len(&pool, 64, 1), Some(11 * 4096));
+        assert_eq!(stream_message_len(&pool, 64), Some(11 * 4096));
     }
 
     #[test]
-    fn stream_messages_leave_reserved_descriptors() {
+    fn stream_messages_can_fill_the_ring() {
         let pool = default_g2h_pool();
-        assert_eq!(stream_message_len(&pool, 3, 1), Some(2 * 4096));
+        assert_eq!(stream_message_len(&pool, 3), Some(3 * 4096));
     }
 
     #[test]
-    fn stream_messages_leave_reserved_slots() {
+    fn full_ring_defers_streams_despite_free_slots() {
         let pool = default_g2h_pool();
-
-        for _ in 0..G2H_LOWER_SLOT_COUNT {
-            pool.alloc(G2H_LOWER_SLOT_SIZE).unwrap();
-        }
-
-        assert_eq!(stream_message_len(&pool, 64, 1), Some(10 * 4096));
+        assert_eq!(stream_message_len(&pool, 0), None);
     }
 
     #[test]
@@ -999,6 +967,6 @@ mod tests {
             pool.alloc(4096).unwrap();
         }
 
-        assert_eq!(stream_message_len(&pool, 64, 1), Some(G2H_LOWER_SLOT_SIZE));
+        assert_eq!(stream_message_len(&pool, 64), Some(G2H_LOWER_SLOT_SIZE));
     }
 }

@@ -267,14 +267,22 @@ fn block_on_wakes_for_a_stream_written_on_another_thread() {
 /// A completed host future leaves pending guest work for a later drive.
 #[test]
 fn block_on_returns_when_its_future_completes() {
-    let configure = |builder: SandboxBuilder| builder.guest_to_host_queue_size(2);
+    let configure = |builder: SandboxBuilder| {
+        builder
+            .guest_to_host_queue_size(2)
+            .guest_to_host_buffer_size(4096)
+    };
 
     with_rust_sandbox_from(configure, |mut sandbox| {
-        let mut reader: StreamReader<u8> = sandbox
-            .call("StreamBytes", (b"later".to_vec(), false))
-            .unwrap();
+        let data = vec![0x5a; 4096];
+        let mut reader: StreamReader<u8> =
+            sandbox.call("StreamBytes", (data.clone(), false)).unwrap();
+        let mut received = Vec::new();
 
-        assert_matches!(poll_once(reader.read_chunk()), Poll::Pending);
+        assert!(!read_received(&mut reader, &mut received));
+        let rest = &data[received.len()..];
+        assert!(!rest.is_empty());
+
         assert_matches!(
             sandbox.block_on(async { Ok::<_, HyperlightError>(7) }),
             Ok(7)
@@ -284,7 +292,7 @@ fn block_on_returns_when_its_future_completes() {
         let mut read_chunk =
             || sandbox.block_on(async { Ok::<_, DriveError>(reader.read_chunk().await?) });
 
-        assert_matches!(read_chunk(), Ok(Some(chunk)) if chunk == b"later".as_slice());
+        assert_matches!(read_chunk(), Ok(Some(chunk)) if chunk == rest);
         assert_matches!(read_chunk(), Ok(None));
     });
 }
@@ -630,10 +638,9 @@ fn reader_result_past_the_stream_limit_fails_the_call() {
 fn full_g2h_queue_defers_stream_messages() {
     const G2H_BUFFER_SIZE: usize = 4096;
 
-    // Each message holds under 4 KiB of DATA, so 12 KiB takes four.
+    // The response leaves three descriptors for DATA and its header.
     let data: Vec<u8> = (0..12 * 1024).map(|i| (i % 251) as u8).collect();
 
-    // The queue holds a Response, two Stream messages, and the STATUS room.
     let configure = |builder: SandboxBuilder| {
         builder
             .guest_to_host_queue_size(4)
@@ -646,9 +653,9 @@ fn full_g2h_queue_defers_stream_messages() {
         let mut received = Vec::new();
 
         assert!(!read_received(&mut reader, &mut received));
-        assert!((G2H_BUFFER_SIZE..2 * G2H_BUFFER_SIZE).contains(&received.len()));
+        assert!((2 * G2H_BUFFER_SIZE..3 * G2H_BUFFER_SIZE).contains(&received.len()));
 
-        // The rest and END take the two Stream messages of the next call.
+        // The next call carries the rest and END.
         sandbox.call::<i32>("EchoI32", 0).unwrap();
 
         assert!(read_received(&mut reader, &mut received));
@@ -777,7 +784,6 @@ fn full_h2g_queue_defers_stream_messages() {
     });
 }
 
-/// No STATUS follows a result without stream state, so the result can take the whole G2H queue.
 #[test]
 fn guest_result_without_stream_state_fills_g2h() {
     const G2H_BUFFER_SIZE: usize = 4096;
@@ -821,10 +827,9 @@ fn guest_result_with_an_idle_task_fills_g2h() {
     });
 }
 
-/// The last STATUS is ACTIVE, so the result leaves room for the STATUS that clears it. A result
-/// that needs the room fails the call.
+/// A result can take every descriptor. The guest waits for space to clear ACTIVE.
 #[test]
-fn guest_result_keeps_g2h_room_for_status() {
+fn guest_result_clears_activity_on_a_full_ring() {
     const G2H_BUFFER_SIZE: usize = 4096;
 
     // The result takes four G2H buffers.
@@ -845,18 +850,63 @@ fn guest_result_keeps_g2h_room_for_status() {
         drop(reader);
 
         // The call applies CLOSE_READER and drops the producer.
-        let result = sandbox.call::<Vec<u8>>("ReadPattern", ());
-
-        assert_matches!(
-            result,
-            Err(HyperlightError::GuestError(ErrorCode::GuestError, message))
-                if message == "Guest response exceeds virtqueue capacity"
-        );
-        assert!(sandbox.status().is_ready());
-
-        // The last STATUS is zero.
         let pattern: Vec<u8> = sandbox.call("ReadPattern", ()).unwrap();
         assert_eq!(pattern.len(), RESULT_LEN);
+        sandbox.snapshot().unwrap();
+    });
+}
+
+/// Three posts and a result fill the ring before the guest can report its live task.
+#[test]
+fn posts_and_a_result_fill_the_ring_with_a_live_task() {
+    let (send, recv) = mpsc::channel();
+    let configure = |builder: SandboxBuilder| {
+        builder
+            .host_function("HostRecord", move |value: i32| send.send(value).unwrap())
+            .guest_to_host_queue_size(4)
+            .guest_log_level(tracing_core::LevelFilter::OFF)
+    };
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        sandbox
+            .call::<()>("PostHostCallsThenStartLocalTask", 3_i32)
+            .unwrap();
+
+        assert_eq!(recv.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(matches!(
+            sandbox.snapshot(),
+            Err(HyperlightError::StreamsActive)
+        ));
+    });
+}
+
+#[test]
+fn post_transfers_a_future_during_progress() {
+    let (send, recv) = mpsc::channel();
+    let configure = |builder: SandboxBuilder| {
+        builder.host_function("HostKeepFuture", move |reader: FutureReader<String>| {
+            send.send(reader).unwrap();
+        })
+    };
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        let (start, writer) = future::new::<String>();
+        let done: FutureReader<()> = sandbox.call("PostFutureOnProgress", start).unwrap();
+        assert!(recv.try_recv().is_err());
+
+        writer.write("hello".to_string()).unwrap();
+        sandbox
+            .block_on(async {
+                done.await?;
+                Ok::<_, DriveError>(())
+            })
+            .unwrap();
+
+        let reader = recv.try_recv().unwrap();
+        assert_eq!(
+            poll_once(reader.into_future()),
+            Poll::Ready(Ok("hello".to_string()))
+        );
     });
 }
 
