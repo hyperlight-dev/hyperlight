@@ -22,6 +22,9 @@ pub(crate) struct TestCase {
     h2g_pool_base: u64,
     pub(crate) g2h_layout: VirtqLayout,
     h2g_layout: VirtqLayout,
+    /// The guest side of the H2G ring, which posted the prefilled buffers.
+    #[cfg(feature = "async-calls")]
+    h2g_producer: RingProducer<HostMemOps>,
 }
 
 impl TestCase {
@@ -59,7 +62,17 @@ impl TestCase {
             h2g_pool_base,
             g2h_layout,
             h2g_layout,
+            #[cfg(feature = "async-calls")]
+            h2g_producer: producer,
         }
+    }
+
+    /// Post the H2G buffer at `addr` again, as the guest does after reading it.
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn repost_h2g(&mut self, addr: u64) {
+        self.h2g_producer
+            .submit_one(addr, H2G_BUFFER_SIZE as u32, true)
+            .unwrap();
     }
 
     pub(crate) fn h2g_consumer(&self) -> H2gConsumer {

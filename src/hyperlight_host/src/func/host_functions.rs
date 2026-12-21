@@ -2,6 +2,8 @@
 // Copyright 2025 The Hyperlight Authors.
 
 #[cfg(feature = "async-calls")]
+use std::future::ready;
+#[cfg(feature = "async-calls")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -182,7 +184,6 @@ const ASYNC_CALL_REQUIRED: &str = "Host function requires an async call";
 pub(crate) enum TypeErasedHostFunction {
     Sync(Box<dyn Fn(Values) -> Result<Values> + Send + Sync + 'static>),
     #[cfg(feature = "async-calls")]
-    #[expect(dead_code, reason = "the dispatcher does not start async host calls")]
     Async(Box<dyn Fn(Values) -> Result<HostFuture> + Send + Sync + 'static>),
 }
 
@@ -231,6 +232,16 @@ impl TypeErasedHostFunction {
 
             #[cfg(feature = "async-calls")]
             Self::Async(_) => Err(HyperlightError::Error(ASYNC_CALL_REQUIRED.into())),
+        }
+    }
+
+    /// Start an async call. A sync function runs to completion here. Its result, like a failed
+    /// start, is a ready future.
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn start(&self, args: Values) -> HostFuture {
+        match self {
+            Self::Sync(func) => Box::pin(ready(func(args))),
+            Self::Async(start) => start(args).unwrap_or_else(|err| Box::pin(ready(Err(err)))),
         }
     }
 }

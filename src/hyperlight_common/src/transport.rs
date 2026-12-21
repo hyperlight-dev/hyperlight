@@ -562,6 +562,18 @@ impl<'a> PendingMessage<'a> {
     pub fn fail(self) {
         self.streams.fail();
     }
+
+    /// Take back the call or result of an unpublished message with its readers open, so a later
+    /// message can publish it. Returns `None` for stream records.
+    ///
+    /// Stream IDs reserved for the readers stay unused. Returning readers recompute their
+    /// positions when prepared again.
+    pub fn into_message(self) -> Option<Message> {
+        match self.body {
+            PendingBody::Message { message, .. } => Some(message),
+            PendingBody::Stream { .. } => None,
+        }
+    }
 }
 
 /// Copies values so later shared-memory writes cannot change decoded arguments.

@@ -3,19 +3,25 @@
 
 //! FIFO dispatch of guest-to-host messages.
 
+#[cfg(feature = "async-calls")]
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::sync::Mutex;
 
 use anyhow::{Context, anyhow};
-use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
+use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
+#[cfg(feature = "async-calls")]
+use hyperlight_common::transport::Message;
 use hyperlight_common::transport::{MsgKind, PendingMessage, StatusFlags};
 
 #[cfg(feature = "async-calls")]
-pub(crate) use super::guest_calls::GuestCalls;
+use super::guest_calls::GuestCalls;
+#[cfg(feature = "async-calls")]
+use super::host_calls::HostCalls;
 use super::host_funcs::FunctionRegistry;
 use super::outb::emit_guest_log;
 use crate::HyperlightError;
@@ -23,9 +29,49 @@ use crate::mem::mgr::HostMem;
 use crate::mem::virtq::{G2hConsumer, G2hReply, RecvMessage, try_write_response};
 use crate::metrics::{METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE};
 
-/// Synchronous guest calls need no state across turns.
+/// Async calls of one session in both directions. The host numbers guest calls and the guest
+/// numbers host calls, so each direction has its own correlation IDs.
+#[cfg(feature = "async-calls")]
+#[derive(Default)]
+pub(crate) struct Calls {
+    /// Calls from the host to guest functions.
+    pub(crate) guest: GuestCalls,
+    /// Calls from guest tasks to host functions.
+    pub(crate) host: HostCalls,
+    /// Results of finished host calls, oldest first. They wait here for posted H2G buffers with
+    /// their readers open.
+    pub(crate) outbox: VecDeque<Message>,
+}
+
+#[cfg(feature = "async-calls")]
+impl Calls {
+    /// Whether no published guest call, running host call or unsent result remains.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.guest.is_empty() && self.host.is_empty() && self.outbox.is_empty()
+    }
+
+    /// Whether host call `cid` runs or its result waits in the outbox.
+    pub(crate) fn has_host_call(&self, cid: u32) -> bool {
+        let answers = |message: &Message| matches!(message, Message::Response(id, _) if *id == cid);
+        self.host.contains(cid) || self.outbox.iter().any(answers)
+    }
+
+    /// Host calls that run or whose results wait in the outbox.
+    pub(crate) fn host_call_count(&self) -> usize {
+        self.host.len() + self.outbox.len()
+    }
+
+    /// End every call in both directions.
+    pub(crate) fn clear(&mut self) {
+        self.guest.clear();
+        self.host.clear();
+        self.outbox.clear();
+    }
+}
+
+/// Synchronous calls need no state across turns.
 #[cfg(not(feature = "async-calls"))]
-pub(crate) type GuestCalls = ();
+pub(crate) type Calls = ();
 
 /// Errors while receiving a G2H message or sending its reply.
 #[derive(Debug, thiserror::Error)]
@@ -92,14 +138,17 @@ impl SyncReply {
 
 /// Process messages in order until we reply to a request or the queue is empty.
 /// Match responses to async calls by ID before checking this turn's synchronous call.
+/// Async host calls start here, and the sandbox drive polls them.
 pub(crate) fn dispatch_guest_messages(
     mem: &mut HostMem,
     host_fns: &Mutex<FunctionRegistry>,
     reply_policy: ReplyPolicy,
     sync_reply: Option<&mut SyncReply>,
-    _guest_calls: &mut GuestCalls,
+    _calls: &mut Calls,
 ) -> Result<(), DispatchError> {
     let max_recv_len = mem.layout.get_g2h_queue_dims().pool_len();
+    #[cfg(feature = "async-calls")]
+    let max_host_calls = mem.layout.get_g2h_queue_size();
     let consumer = mem.g2h_consumer.as_mut().ok_or(DispatchError::Detached)?;
 
     let mux = &mut mem.mux;
@@ -135,7 +184,17 @@ pub(crate) fn dispatch_guest_messages(
                 mem.guest_status = status;
             }
             MsgKind::Post => {
-                recv_post(consumer, mux, message, reply, host_fns)?;
+                let call = recv_post(consumer, mux, message, reply)?;
+                let name = call.function_name;
+
+                let fns = host_fns
+                    .try_lock()
+                    .map_err(|err| DispatchError::LockFailed(file!(), line!(), err.to_string()))?;
+
+                let result = fns.call_host_function(&name, call.parameters);
+                drop(fns);
+
+                result.map_err(|err| DispatchError::PostFailed(name, err.to_string()))?;
             }
             MsgKind::Request if matches!(reply_policy, ReplyPolicy::Forbid) => {
                 // Wait resumes the guest to collect its reply. Halt ends the turn.
@@ -145,15 +204,30 @@ pub(crate) fn dispatch_guest_messages(
                 recv_request(consumer, mux, message, reply, scratch, host_fns)?;
                 break;
             }
+            #[cfg(feature = "async-calls")]
             MsgKind::AsyncRequest => {
-                // Only H2G calls allow a reply in a later turn.
+                let cid = message.cid();
+                check_host_call(cid, _calls, max_host_calls)?;
+                let call = recv_async_request(consumer, mux, message, reply)?;
+
+                let fns = host_fns
+                    .try_lock()
+                    .map_err(|err| DispatchError::LockFailed(file!(), line!(), err.to_string()))?;
+
+                let future = fns.start_host_function(&call.function_name, call.parameters);
+                drop(fns);
+
+                _calls.host.insert(cid, future);
+            }
+            #[cfg(not(feature = "async-calls"))]
+            MsgKind::AsyncRequest => {
                 return Err(anyhow!("Unexpected G2H AsyncRequest message").into());
             }
             MsgKind::Response => {
                 let cid = message.cid();
 
                 #[cfg(feature = "async-calls")]
-                if let Some((sender, _timer)) = _guest_calls.remove(cid) {
+                if let Some((sender, _timer)) = _calls.guest.remove(cid) {
                     // A dropped caller still needs its transfers decoded and its chain released.
                     let result = recv_result(consumer, mux, message, reply)?;
                     let _ = sender.send(check_guest_result(result));
@@ -221,14 +295,13 @@ fn recv_status(
     Ok(status)
 }
 
-/// Acknowledge the copied arguments before running the post. Discard the return values.
+/// Acknowledge the copied arguments before the dispatcher runs the post.
 fn recv_post(
     consumer: &mut G2hConsumer,
     mux: &mut Mux,
     mut message: RecvMessage,
     reply: G2hReply,
-    host_fns: &Mutex<FunctionRegistry>,
-) -> Result<(), DispatchError> {
+) -> Result<FunctionCall, DispatchError> {
     check_one_way(&message, &reply)?;
 
     let call = message.decode_call(mux).context("Invalid G2H post")?;
@@ -244,17 +317,35 @@ fn recv_post(
         .complete(message.into_chain(), reply)
         .context("Failed to complete G2H post")?;
 
-    let name = call.function_name;
-    let fns = host_fns
-        .try_lock()
-        .map_err(|err| DispatchError::LockFailed(file!(), line!(), err.to_string()))?;
+    Ok(call)
+}
 
-    let result = fns.call_host_function(&name, call.parameters);
-    drop(fns);
+/// Acknowledge the copied arguments before the dispatcher starts the call. Its result goes to H2G
+/// in a later turn.
+#[cfg(feature = "async-calls")]
+fn recv_async_request(
+    consumer: &mut G2hConsumer,
+    mux: &mut Mux,
+    mut message: RecvMessage,
+    reply: G2hReply,
+) -> Result<FunctionCall, DispatchError> {
+    if !matches!(reply, G2hReply::Ack(_)) {
+        return Err(anyhow!("G2H async request has writable buffers").into());
+    }
 
-    result.map_err(|err| DispatchError::PostFailed(name, err.to_string()))?;
+    let call = message
+        .decode_call(mux)
+        .context("Invalid G2H async request")?;
 
-    Ok(())
+    if call.function_call_type() != FunctionCallType::Host {
+        return Err(anyhow!("G2H async request does not target a host function").into());
+    }
+
+    consumer
+        .complete(message.into_chain(), reply)
+        .context("Failed to complete G2H async request")?;
+
+    Ok(call)
 }
 
 /// Validate the request, call the host and reply on the same chain.
@@ -390,9 +481,29 @@ fn check_one_way(message: &RecvMessage, reply: &G2hReply) -> Result<(), Dispatch
     Ok(())
 }
 
+/// Reject an async host call before decoding can transfer stream readers to the host.
+///
+/// The guest caps its outstanding calls at `max_calls` before sending. A guest that exceeds the
+/// cap or reuses an outstanding ID fails the session, so a flood cannot grow host memory.
+#[cfg(feature = "async-calls")]
+fn check_host_call(cid: u32, calls: &Calls, max_calls: usize) -> Result<(), DispatchError> {
+    if cid == 0 {
+        return Err(anyhow!("G2H async request has correlation ID zero").into());
+    }
+
+    if calls.has_host_call(cid) {
+        return Err(anyhow!("G2H async request reuses an outstanding correlation ID").into());
+    }
+
+    if calls.host_call_count() >= max_calls {
+        return Err(anyhow!("G2H async request exceeds the outstanding call limit").into());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
     use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::MsgHeader;
@@ -489,7 +600,7 @@ mod tests {
             &Mutex::default(),
             ReplyPolicy::Forbid,
             None,
-            &mut GuestCalls::default(),
+            &mut Calls::default(),
         )
         .unwrap_err()
     }
@@ -500,12 +611,12 @@ mod tests {
         host_fns: &Mutex<FunctionRegistry>,
         sync_reply: Option<&mut SyncReply>,
     ) -> Result<(), DispatchError> {
-        on_wait(mem, host_fns, sync_reply, &mut GuestCalls::default())
+        on_wait(mem, host_fns, sync_reply, &mut Calls::default())
     }
 
     /// Drain a halt with no outstanding calls.
     fn halt_without_call(mem: &mut HostMem) -> crate::Result<()> {
-        drain_after_halt(mem, &Mutex::default(), None, &mut GuestCalls::default())
+        drain_after_halt(mem, &Mutex::default(), None, &mut Calls::default())
     }
 
     /// The only outstanding call must finish at this halt.
@@ -513,12 +624,7 @@ mod tests {
         mem: &mut HostMem,
         sync_reply: SyncReply,
     ) -> crate::Result<FunctionCallResult> {
-        on_call_halt(
-            mem,
-            &Mutex::default(),
-            sync_reply,
-            &mut GuestCalls::default(),
-        )
+        on_call_halt(mem, &Mutex::default(), sync_reply, &mut Calls::default())
     }
 
     #[test]
@@ -647,7 +753,7 @@ mod tests {
             &Mutex::default(),
             ReplyPolicy::Forbid,
             Some(&mut sync_reply),
-            &mut GuestCalls::default(),
+            &mut Calls::default(),
         )
         .unwrap();
 
@@ -830,11 +936,11 @@ mod tests {
         let mut mgr = queued(&[(response(1), 0), (response(1), 0)]);
         let (reply, receiver) = futures_channel::oneshot::channel();
         let timer = crate::metrics::GuestCallTimer::start("NoOp");
-        let mut guest_calls = GuestCalls::default();
-        guest_calls.insert(1, reply, timer);
+        let mut calls = Calls::default();
+        calls.guest.insert(1, reply, timer);
         drop(receiver);
 
-        let result = drain_after_halt(&mut mgr, &Mutex::default(), None, &mut guest_calls);
+        let result = drain_after_halt(&mut mgr, &Mutex::default(), None, &mut calls);
 
         assert_transport_error(result, "Unexpected G2H Response");
         assert_eq!(mgr.g2h_consumer.as_ref().unwrap().used_cursor().head(), 1);
@@ -898,5 +1004,187 @@ mod tests {
         let result = halt_without_call(&mut mgr);
 
         assert_transport_error(result, "Unexpected G2H Response");
+    }
+
+    #[cfg(feature = "async-calls")]
+    mod async_requests {
+        use std::future::pending;
+        use std::task::{Context, Waker};
+
+        use super::*;
+
+        /// An async call of the host function `name`, passing `cid`.
+        fn async_request(name: &str, cid: u32) -> Vec<u8> {
+            let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+            let call =
+                FunctionCall::new(name.into(), cid.into_value(), FunctionCallType::Host, &[]);
+
+            encode(PendingMessage::new_async_call(call, cid, &mut guest).unwrap())
+        }
+
+        /// Registers `echo` and `echo_async`, which both return their argument.
+        fn echo_functions() -> Mutex<FunctionRegistry> {
+            let mut funcs = HostFunctions::empty();
+
+            funcs
+                .register_host_function("echo", |cid: u32| cid)
+                .unwrap();
+            funcs
+                .register_host_function_async("echo_async", |cid: u32| async move { cid })
+                .unwrap();
+
+            Mutex::new(funcs.into_inner())
+        }
+
+        /// Drain a halt that starts async host calls in `calls`.
+        fn halt(
+            mem: &mut HostMem,
+            host_fns: &Mutex<FunctionRegistry>,
+            calls: &mut Calls,
+        ) -> crate::Result<()> {
+            drain_after_halt(mem, host_fns, None, calls)
+        }
+
+        /// Poll every running call once and take the finished results.
+        fn poll(host_calls: &mut HostCalls) -> Vec<(u32, FunctionCallResult)> {
+            let mut finished = Vec::new();
+            let mut cx = Context::from_waker(Waker::noop());
+
+            host_calls.poll(&mut cx, |cid, result| finished.push((cid, result)));
+            finished
+        }
+
+        fn value(result: FunctionCallResult) -> u32 {
+            u32::from_value(result.into_inner().unwrap()).unwrap()
+        }
+
+        #[test]
+        fn sync_function_result_waits_for_a_poll() {
+            let mut mgr = queued(&[(async_request("echo", 1), 0)]);
+            let mut calls = Calls::default();
+
+            halt(&mut mgr, &echo_functions(), &mut calls).unwrap();
+
+            assert!(calls.outbox.is_empty());
+            assert_eq!(mgr.g2h_consumer.as_ref().unwrap().used_cursor().head(), 1);
+
+            let mut results = poll(&mut calls.host);
+            let (cid, result) = results.pop().unwrap();
+            assert!(results.is_empty());
+            assert_eq!((cid, value(result)), (1, 1));
+        }
+
+        #[test]
+        fn async_function_runs_as_a_host_call() {
+            let mut mgr = queued(&[(async_request("echo_async", 1), 0)]);
+            let mut calls = Calls::default();
+
+            halt(&mut mgr, &echo_functions(), &mut calls).unwrap();
+
+            assert!(calls.outbox.is_empty());
+            assert!(calls.host.contains(1));
+
+            let mut results = poll(&mut calls.host);
+            let (cid, result) = results.pop().unwrap();
+            assert!(results.is_empty());
+            assert_eq!((cid, value(result)), (1, 1));
+        }
+
+        #[test]
+        fn missing_function_result_is_an_error() {
+            let mut mgr = queued(&[(async_request("missing", 1), 0)]);
+            let mut calls = Calls::default();
+
+            halt(&mut mgr, &echo_functions(), &mut calls).unwrap();
+
+            let (cid, result) = poll(&mut calls.host).pop().unwrap();
+            let error = result.into_inner().unwrap_err();
+            assert_eq!(cid, 1);
+            assert_eq!(error.code, ErrorCode::HostFunctionError);
+            assert!(
+                error.message.contains("missing was not found"),
+                "{}",
+                error.message
+            );
+        }
+
+        #[test]
+        fn rejects_correlation_id_zero() {
+            let mut mgr = queued(&[(async_request("echo", 0), 0)]);
+            let result = halt(&mut mgr, &echo_functions(), &mut Calls::default());
+
+            assert_transport_error(result, "correlation ID zero");
+        }
+
+        #[test]
+        fn rejects_writable_buffers() {
+            let mut mgr = queued(&[(async_request("echo", 1), 512)]);
+            let result = halt(&mut mgr, &echo_functions(), &mut Calls::default());
+
+            assert_transport_error(result, "writable buffers");
+        }
+
+        #[test]
+        fn rejects_the_id_of_a_running_call() {
+            let mut mgr = queued(&[(async_request("echo", 1), 0)]);
+            let mut calls = Calls::default();
+            calls.host.insert(1, Box::pin(pending()));
+
+            let result = halt(&mut mgr, &echo_functions(), &mut calls);
+
+            assert_transport_error(result, "reuses an outstanding correlation ID");
+            assert!(calls.outbox.is_empty());
+        }
+
+        #[test]
+        fn rejects_the_id_of_a_waiting_result() {
+            let mut mgr = queued(&[(async_request("echo", 1), 0)]);
+            let mut calls = Calls::default();
+            let waiting = FunctionCallResult::new(Ok(().into_value()));
+            calls.outbox.push_back(Message::Response(1, waiting));
+
+            let result = halt(&mut mgr, &echo_functions(), &mut calls);
+
+            assert_transport_error(result, "reuses an outstanding correlation ID");
+            assert_eq!(calls.outbox.len(), 1);
+        }
+
+        #[test]
+        fn rejects_a_guest_target() {
+            let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
+            let call = FunctionCall::new(
+                "echo".into(),
+                1u32.into_value(),
+                FunctionCallType::Guest,
+                &[],
+            );
+            let request = encode(PendingMessage::new_async_call(call, 1, &mut guest).unwrap());
+            let mut mgr = queued(&[(request, 0)]);
+            let result = halt(&mut mgr, &echo_functions(), &mut Calls::default());
+
+            assert_transport_error(result, "does not target a host function");
+        }
+
+        /// Running calls and waiting results share one limit, the G2H queue size.
+        #[test]
+        fn rejects_calls_beyond_the_outstanding_limit() {
+            let mut mgr = queued(&[(async_request("echo", 1), 0), (async_request("echo", 2), 0)]);
+            let max_calls = mgr.layout.get_g2h_queue_size();
+            let mut calls = Calls::default();
+            calls.host.insert(100, Box::pin(pending()));
+
+            // The running call and the waiting results leave room for one more call.
+            for cid in 101..(101 + max_calls as u32 - 2) {
+                let result = FunctionCallResult::new(Ok(().into_value()));
+                calls.outbox.push_back(Message::Response(cid, result));
+            }
+
+            let result = halt(&mut mgr, &echo_functions(), &mut calls);
+
+            assert_transport_error(result, "exceeds the outstanding call limit");
+            assert_eq!(calls.outbox.len(), max_calls - 2);
+            assert!(calls.host.contains(1));
+            assert_eq!(calls.host.len(), 2);
+        }
     }
 }

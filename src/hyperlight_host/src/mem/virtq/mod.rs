@@ -22,8 +22,8 @@ pub(crate) mod tests;
 pub(crate) use codec::{RecvMessage, try_write_response};
 use hyperlight_common::transport::MailboxValue;
 use hyperlight_common::virtq::{
-    BootstrapInfo, Layout as VirtqLayout, Notifier, QueueStats, ReplyChain, VirtqConsumer,
-    h2g_pool_layout,
+    BootstrapInfo, Layout as VirtqLayout, Notifier, PoolLayout, QueueStats, ReplyChain,
+    VirtqConsumer, h2g_pool_layout,
 };
 use mem::{HostMemOps, ImageMem};
 
@@ -34,11 +34,11 @@ use crate::{Result, new_error};
 /// Host-side G2H virtqueue consumer.
 pub(crate) type G2hConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
 
-/// Acknowledgment or writable reply paired with a G2H message.
-pub(crate) type G2hReply = ReplyChain<HostMemOps>;
-
 /// Host-side H2G virtqueue consumer.
 pub(crate) type H2gConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
+
+/// Acknowledgment or writable reply paired with a G2H message.
+pub(crate) type G2hReply = ReplyChain<HostMemOps>;
 
 /// No-op notifier because the host completes work during the current VM exit.
 #[derive(Clone, Copy)]
@@ -78,22 +78,13 @@ impl VirtqSnapshot {
     /// Build bootstrap images without accessing live guest memory.
     pub(crate) fn bootstrap(layout: &SandboxMemoryLayout) -> Result<Self> {
         let (g2h, h2g) = ring_layouts(layout)?;
-        let h2g_dims = layout.get_h2g_queue_dims();
-        let buffer_size = layout.get_h2g_buffer_size();
-
-        let (_, _, _, pool_offset, _) = layout.get_transport_arena().to_offsets();
-        let pool = h2g_pool_layout(
-            g2h.desc_table_addr() + pool_offset as u64,
-            h2g_dims.pool_pages().get(),
-            buffer_size,
-        )
-        .map_err(|error| new_error!("invalid H2G bootstrap pool: {error}"))?;
+        let pool = h2g_pool(layout, &g2h)?;
 
         let info = BootstrapInfo::prefilled(h2g, pool)
             .map_err(|error| new_error!("invalid H2G bootstrap: {error}"))?;
 
         let mut g2h_ring = vec![0; layout.get_g2h_queue_dims().ring_len()];
-        let mut h2g_ring = vec![0; h2g_dims.ring_len()];
+        let mut h2g_ring = vec![0; layout.get_h2g_queue_dims().ring_len()];
 
         g2h.initialize(&ImageMem::new(g2h.desc_table_addr(), &mut g2h_ring))
             .map_err(|error| new_error!("G2H bootstrap initialization failed: {error}"))?;
@@ -123,6 +114,14 @@ impl VirtqSnapshot {
     }
 }
 
+/// Number of H2G buffers the guest posts before every turn. No message can use more.
+pub(crate) fn h2g_capacity(layout: &SandboxMemoryLayout) -> Result<usize> {
+    let (g2h, h2g) = ring_layouts(layout)?;
+    let pool = h2g_pool(layout, &g2h)?;
+
+    Ok(BootstrapInfo::prefill_count(h2g, pool).into())
+}
+
 fn ring_layouts(layout: &SandboxMemoryLayout) -> Result<(VirtqLayout, VirtqLayout)> {
     let base = hyperlight_common::layout::scratch_base_gva(layout.get_scratch_size());
     let (g2h_offset, h2g_offset) = ring_offsets(layout);
@@ -138,6 +137,18 @@ fn ring_layouts(layout: &SandboxMemoryLayout) -> Result<(VirtqLayout, VirtqLayou
     let h2g_layout = unsafe { VirtqLayout::from_base(base + h2g_offset as u64, h2g.size()) }
         .map_err(|error| new_error!("invalid H2G ring layout: {error}"))?;
     Ok((g2h_layout, h2g_layout))
+}
+
+/// Geometry of the guest's initial H2G receive slots, which follow the G2H ring in the arena.
+fn h2g_pool(layout: &SandboxMemoryLayout, g2h: &VirtqLayout) -> Result<PoolLayout> {
+    let (_, _, _, pool_offset, _) = layout.get_transport_arena().to_offsets();
+
+    h2g_pool_layout(
+        g2h.desc_table_addr() + pool_offset as u64,
+        layout.get_h2g_queue_dims().pool_pages().get(),
+        layout.get_h2g_buffer_size(),
+    )
+    .map_err(|error| new_error!("invalid H2G bootstrap pool: {error}"))
 }
 
 /// Publish the fixed transport arena GPA in scratch-top metadata.

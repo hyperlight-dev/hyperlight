@@ -35,6 +35,8 @@ pub mod snapshot;
 mod callable;
 #[cfg(feature = "async-calls")]
 mod guest_calls;
+#[cfg(feature = "async-calls")]
+mod host_calls;
 
 /// Module for tracing guest execution
 #[cfg(feature = "trace_guest")]

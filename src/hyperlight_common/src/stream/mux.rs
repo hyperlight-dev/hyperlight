@@ -675,7 +675,7 @@ mod tests {
 
     use super::*;
     use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-    use crate::flatbuffer_wrappers::function_types::Value;
+    use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, Value};
     use crate::stream::{BatchEncoder, DEFAULT_WINDOW, StreamError};
     use crate::transport::{EncodedMessage, MsgHeader, MsgKind, PendingMessage};
     use crate::virtq::{Segments, VirtqError};
@@ -1197,6 +1197,31 @@ mod tests {
             transmit(&mut host, &mut guest, MAX_LEN),
             Some(vec![Record::Data { sid: H2, len: 3 }])
         );
+    }
+
+    #[test]
+    fn into_message_keeps_readers_open() {
+        let (mut host, mut guest) = pair();
+
+        let (pipe, reader) = local(b"abc");
+        let result = FunctionCallResult::new(Ok(iter::once(Value::StreamReader(reader)).collect()));
+        let message = PendingMessage::new_result(result, 1, &mut host)
+            .unwrap()
+            .into_message()
+            .unwrap();
+
+        assert!(host.send.is_empty());
+        assert_eq!(pipe.poll_write(&mut noop(), b"d"), Poll::Ready(Ok(1)));
+
+        // The first preparation took H1.
+        published(PendingMessage::new(message, &mut host).unwrap());
+        let reader = guest.recv_transfer(at(H2, 0)).unwrap();
+
+        assert_eq!(
+            transmit(&mut host, &mut guest, MAX_LEN),
+            Some(vec![Record::Data { sid: H2, len: 4 }])
+        );
+        assert_eq!(read(&reader), Poll::Ready(Ok(b"abcd".to_vec())));
     }
 
     #[test]
