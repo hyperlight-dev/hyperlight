@@ -38,27 +38,37 @@ pub(crate) struct Calls {
     pub(crate) guest: GuestCalls,
     /// Calls from guest tasks to host functions.
     pub(crate) host: HostCalls,
-    /// Results of finished host calls, oldest first. They wait here for posted H2G buffers with
-    /// their readers open.
+    /// Async guest calls and results of finished host calls, oldest first. They wait here for
+    /// posted H2G buffers with their readers open.
     pub(crate) outbox: VecDeque<Message>,
+    /// Whether stream records go ahead of the outbox in the next flush.
+    pub(crate) records_first: bool,
 }
 
 #[cfg(feature = "async-calls")]
 impl Calls {
-    /// Whether no published guest call, running host call or unsent result remains.
+    /// Whether no guest call, host call or unsent message remains.
     pub(crate) fn is_empty(&self) -> bool {
         self.guest.is_empty() && self.host.is_empty() && self.outbox.is_empty()
     }
 
     /// Whether host call `cid` runs or its result waits in the outbox.
     pub(crate) fn has_host_call(&self, cid: u32) -> bool {
-        let answers = |message: &Message| matches!(message, Message::Response(id, _) if *id == cid);
-        self.host.contains(cid) || self.outbox.iter().any(answers)
+        self.host.contains(cid)
+            || self
+                .outbox
+                .iter()
+                .any(|m| matches!(m, Message::Response(id, _) if *id == cid))
     }
 
     /// Host calls that run or whose results wait in the outbox.
     pub(crate) fn host_call_count(&self) -> usize {
-        self.host.len() + self.outbox.len()
+        self.host.len()
+            + self
+                .outbox
+                .iter()
+                .filter(|m| matches!(m, Message::Response(..)))
+                .count()
     }
 
     /// End every call in both directions.
@@ -66,6 +76,7 @@ impl Calls {
         self.guest.clear();
         self.host.clear();
         self.outbox.clear();
+        self.records_first = false;
     }
 }
 
@@ -1185,6 +1196,30 @@ mod tests {
             assert_eq!(calls.outbox.len(), max_calls - 2);
             assert!(calls.host.contains(1));
             assert_eq!(calls.host.len(), 2);
+        }
+
+        /// Guest calls take IDs from the host's allocator, so waiting ones neither count toward
+        /// the limit nor collide with host call IDs.
+        #[test]
+        fn waiting_guest_calls_do_not_count_toward_the_limit() {
+            let mut mgr = queued(&[(async_request("echo", 1), 0)]);
+            let max_calls = mgr.layout.get_g2h_queue_size();
+            let mut calls = Calls::default();
+
+            for cid in 1..=max_calls as u32 {
+                let call = FunctionCall::new(
+                    "echo".into(),
+                    cid.into_value(),
+                    FunctionCallType::Guest,
+                    &[],
+                );
+                calls.outbox.push_back(Message::AsyncRequest(cid, call));
+            }
+
+            halt(&mut mgr, &echo_functions(), &mut calls).unwrap();
+
+            assert!(calls.host.contains(1));
+            assert_eq!(calls.outbox.len(), max_calls);
         }
     }
 }

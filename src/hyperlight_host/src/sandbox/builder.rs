@@ -296,6 +296,8 @@ impl SandboxBuilder {
     /// Registers an async host function that guest tasks can await.
     ///
     /// Synchronous guest calls and posts fail without running it.
+    /// [`Sandbox::block_on`](crate::Sandbox::block_on) polls its futures on the calling thread.
+    /// Restoring, recreating, poisoning or dropping the sandbox drops them.
     ///
     /// ```no_run
     /// # use std::sync::Arc;

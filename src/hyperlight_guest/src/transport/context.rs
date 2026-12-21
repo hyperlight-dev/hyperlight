@@ -61,14 +61,12 @@ type G2hProducer = VirtqProducer<GuestMemOps, OutbNotifier>;
 /// Type alias for the guest-side H2G producer.
 type H2gProducer = VirtqProducer<GuestMemOps, NoopNotifier>;
 
-/// Work selected by one H2G dispatch entry.
+/// One call from the host in an H2G batch.
 pub enum DispatchAction {
     /// Invoke one guest function and return its correlation ID.
     Call(u32, FunctionCall),
     /// The guest may send this call's result from a task.
     AsyncCall(u32, FunctionCall),
-    /// Run ready tasks and flush stream records.
-    Progress,
 }
 
 /// Configuration for one queue passed to [`GuestContext::new`].
@@ -359,54 +357,38 @@ impl GuestContext {
         self.host_calls.discard(cid);
     }
 
-    /// Receive one host-to-guest dispatch action.
+    /// Receive every message of the H2G batch and return its calls in order. A batch without
+    /// calls is a progress turn.
     ///
-    /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
-    /// `VecBytes` values copy directly into their final `Vec<u8>`. Results of
-    /// async host calls wake the tasks that await them.
-    pub fn recv_h2g_dispatch(&mut self) -> Result<DispatchAction> {
+    /// Stream records and results apply before any handler runs. External `ByteChunks` retain
+    /// their owner-backed H2G slots. Contiguous `VecBytes` values copy directly into their final
+    /// `Vec<u8>`. Results of async host calls wake the tasks that await them.
+    pub fn recv_h2g_dispatch(&mut self) -> Result<Vec<DispatchAction>> {
         self.g2h_producer
             .reclaim()
             .with_context(|| "G2H completion reclaim failed")?;
 
-        let Some((header, payload)) = self.recv_h2g_message()? else {
-            return Ok(DispatchAction::Progress);
-        };
+        let mut calls = Vec::new();
 
-        let action = match header.kind {
-            MsgKind::Request => {
-                ensure!(header.cid != 0, "Invalid request framing");
-                let call = codec::decode_request(header.control_len, payload, &mut self.mux)?;
-                DispatchAction::Call(header.cid, call)
-            }
-            MsgKind::AsyncRequest => {
-                ensure!(header.cid != 0, "Invalid async request framing");
-                let call = codec::decode_request(header.control_len, payload, &mut self.mux)?;
-                DispatchAction::AsyncCall(header.cid, call)
-            }
-            MsgKind::Stream => {
-                // ensure cid downstream
-                self.recv_stream(header, payload)?;
-                DispatchAction::Progress
-            }
-            #[cfg(feature = "async-calls")]
-            MsgKind::Response => {
-                self.recv_host_result(header, payload)?;
-                DispatchAction::Progress
-            }
-            _ => bail!("H2G buffer has invalid request framing"),
-        };
-
-        // Apply the results and Stream messages that follow.
         while let Some((header, payload)) = self.recv_h2g_message()? {
             match header.kind {
+                MsgKind::Request => {
+                    ensure!(header.cid != 0, "Invalid request framing");
+                    let call = codec::decode_request(header.control_len, payload, &mut self.mux)?;
+                    calls.push(DispatchAction::Call(header.cid, call));
+                }
+                MsgKind::AsyncRequest => {
+                    ensure!(header.cid != 0, "Invalid async request framing");
+                    let call = codec::decode_request(header.control_len, payload, &mut self.mux)?;
+                    calls.push(DispatchAction::AsyncCall(header.cid, call));
+                }
                 #[cfg(feature = "async-calls")]
                 MsgKind::Response => self.recv_host_result(header, payload)?,
                 _ => self.recv_stream(header, payload)?,
             }
         }
 
-        Ok(action)
+        Ok(calls)
     }
 
     /// Apply one H2G `Stream` message.

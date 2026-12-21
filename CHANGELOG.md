@@ -9,8 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `#[guest_function]`. Hosts can use `Sandbox::call_handle` and
   `Sandbox::block_on` to run overlapping calls that finish in any order.
   This feature does not require `streams`.
+* The `async-calls` feature lets Rust guest tasks await host functions
+  through `host_comm::call_host_async` or an `async fn` declared with
+  `#[host_function]`. This requires a host built with `async-calls`.
+  Hosts register async host functions with
+  `SandboxBuilder::host_function_async` or `HostFunction::new_async`, and
+  `Sandbox::block_on` runs them by @syntactically and @andreiltd
 * Add `hyperlight_common::transport::Message`, a call or result to publish.
   `PendingMessage::new` prepares one for publication.
+* Add `transport::PendingMessage::into_message`, which takes back the call
+  or result of an unpublished message with its readers open.
 * Add `recv_h2g_dispatch`, `publish_h2g_result` and `finish_turn` to
   `hyperlight_guest::transport`. Each borrows the global `GuestContext` only
   while it runs.
@@ -44,8 +52,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   must handle `Post`, `Status` and `AsyncRequest`. Guests that post calls
   require a host that supports posts. Async calls require a guest that
   understands `AsyncRequest`.
-* **Breaking:** Exhaustive matches on `hyperlight_guest::transport::DispatchAction`
-  must handle `AsyncCall`.
+* **Breaking:** `GuestContext::recv_h2g_dispatch` returns every call of an
+  H2G batch as a `Vec<DispatchAction>` instead of one `DispatchAction`. The
+  vector is empty on a turn without calls. Exhaustive matches on
+  `hyperlight_guest::transport::DispatchAction` must handle `AsyncCall`.
 * **Breaking:** `GuestContext::send_h2g_result` and `finish_progress_turn`
   are removed. Call `publish_h2g_result` for each result and `finish_turn`
   once per turn, even when there are no results.

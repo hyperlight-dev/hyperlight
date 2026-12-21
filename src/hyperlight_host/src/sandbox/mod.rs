@@ -34,7 +34,7 @@ pub mod snapshot;
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 mod callable;
 #[cfg(feature = "async-calls")]
-mod guest_calls;
+pub(crate) mod guest_calls;
 #[cfg(feature = "async-calls")]
 mod host_calls;
 

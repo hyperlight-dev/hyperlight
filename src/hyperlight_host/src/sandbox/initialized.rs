@@ -29,7 +29,7 @@ use super::dispatch::{
 };
 use super::file_mapping::prepare_file_cow;
 #[cfg(feature = "async-calls")]
-use super::guest_calls::{CallHandle, QueuedGuestCall};
+use super::guest_calls::CallHandle;
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{NextAction, Snapshot, SnapshotOptions};
 use crate::func::ValueTuple;
@@ -126,10 +126,6 @@ pub struct Sandbox {
     next_guest_cid: u32,
     /// Async calls of this session in both directions.
     calls: Calls,
-    /// A call-led batch left messages or stream records behind, so the next drive turn is a
-    /// progress turn that they lead.
-    #[cfg(feature = "async-calls")]
-    h2g_backlog: bool,
 }
 
 /// Deprecated name for [`Sandbox`].
@@ -277,10 +273,7 @@ impl Sandbox {
         self.snapshot = None;
 
         #[cfg(feature = "async-calls")]
-        {
-            self.calls.clear();
-            self.h2g_backlog = false;
-        }
+        self.calls.clear();
     }
 
     /// Finish sandbox setup. Only a fresh guest needs to run its entrypoint
@@ -304,8 +297,6 @@ impl Sandbox {
             config,
             progress_pending: false,
             calls: Calls::default(),
-            #[cfg(feature = "async-calls")]
-            h2g_backlog: false,
         };
 
         let max_guest_log_level = config.get_max_guest_log_level();
@@ -1225,9 +1216,9 @@ impl Sandbox {
 
     /// Run `work` on this thread, driving calls, streams and ready guest tasks while it waits.
     ///
-    /// The drive enters the guest for queued calls, pending stream records or ready tasks.
-    /// Otherwise it parks the thread until woken. It returns once `work` completes.
-    /// Other pending work waits for a later drive.
+    /// The drive polls async host functions. It enters the guest for queued calls, host function
+    /// results, pending stream records or ready tasks. Otherwise it parks the thread until woken.
+    /// It returns once `work` completes. Other pending work waits for a later drive.
     ///
     /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
     /// streams and buffers, and need not be `Send`.
@@ -1287,24 +1278,8 @@ impl Sandbox {
                 return Err(HyperlightError::ExecutionCanceledByHost());
             }
 
-            // A request must lead its H2G batch. A cancelled progress batch goes first.
-            if self.progress_pending {
-                self.run_progress_turn()?;
-                continue;
-            }
-
-            // What a call left behind leads the next batch, so calls cannot starve it.
             #[cfg(feature = "async-calls")]
-            let backlog = self.h2g_backlog && self.awaits_h2g();
-
-            #[cfg(feature = "async-calls")]
-            if !backlog && let Poll::Ready(Some(queued)) = self.calls.guest.poll_next(&mut cx) {
-                if !queued.reply.is_canceled() {
-                    self.start_guest_call(queued)?;
-                }
-
-                continue;
-            }
+            self.queue_guest_calls(&mut cx);
 
             let host_rdy = self.mem_mgr.mux.poll_pending(&mut cx).is_ready();
             let guest_rdy = self.mem_mgr.guest_status.contains(StatusFlags::READY);
@@ -1312,7 +1287,8 @@ impl Sandbox {
             #[cfg(feature = "async-calls")]
             let host_rdy = host_rdy || !self.calls.outbox.is_empty();
 
-            if host_rdy || guest_rdy {
+            // A cancelled turn leaves its batch on H2G for the next turn.
+            if self.progress_pending || host_rdy || guest_rdy {
                 self.run_progress_turn()?;
             } else {
                 while !wake.notified.swap(false, Ordering::Acquire) {
@@ -1320,12 +1296,6 @@ impl Sandbox {
                 }
             }
         }
-    }
-
-    /// Whether outbox messages or stream records wait for H2G buffers.
-    #[cfg(feature = "async-calls")]
-    fn awaits_h2g(&self) -> bool {
-        !self.calls.outbox.is_empty() || self.mem_mgr.mux.needs_progress()
     }
 
     /// Move the result of each finished async host call to the outbox.
@@ -1336,6 +1306,31 @@ impl Sandbox {
         self.calls.host.poll(cx, |cid, result| {
             outbox.push_back(Message::Response(cid, result));
         });
+    }
+
+    /// Move each queued guest call to the outbox, so calls queued together share a turn. A call
+    /// takes its ID here. A call whose caller dropped its future is skipped.
+    #[cfg(feature = "async-calls")]
+    fn queue_guest_calls(&mut self, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(queued)) = self.calls.guest.poll_next(cx) {
+            if queued.reply.is_canceled() {
+                continue;
+            }
+
+            let cid = match self.allocate_guest_cid() {
+                Ok(cid) => cid,
+                Err(err) => {
+                    let _ = queued.reply.send(Err(err));
+                    continue;
+                }
+            };
+
+            let timer = GuestCallTimer::start(&queued.call.function_name);
+            self.calls.guest.insert_unsent(cid, queued.reply, timer);
+            self.calls
+                .outbox
+                .push_back(Message::AsyncRequest(cid, queued.call));
+        }
     }
 
     /// Maps a region of host memory into the sandbox address space.
@@ -1480,17 +1475,11 @@ impl Sandbox {
 
     /// Publish `request` and flush H2G.
     ///
-    /// The outbox and records follow the request in its batch. Those that do not fit lead the
-    /// next turn.
+    /// The outbox follows the request in its batch. Messages that do not fit wait for the next
+    /// turn.
     fn publish_guest_call(&mut self, request: Message) -> Result<()> {
         self.mem_mgr.write_guest_call(request)?;
         self.mem_mgr.flush_h2g(&mut self.calls)?;
-
-        #[cfg(feature = "async-calls")]
-        {
-            self.h2g_backlog = self.awaits_h2g();
-        }
-
         Ok(())
     }
 
@@ -1507,7 +1496,7 @@ impl Sandbox {
         // Cancellation during request preparation must reach the VM.
         self.vm.clear_cancel();
 
-        // The guest must consume a staged stream batch before a new request can lead the queue.
+        // The guest must consume a staged batch before a new request can lead the queue.
         #[cfg(async_driver)]
         if self.progress_pending {
             self.run_progress_turn()?;
@@ -1538,38 +1527,8 @@ impl Sandbox {
         check_guest_result(result)
     }
 
-    /// Stage one call, then run the progress turn that delivers it. An admission failure
-    /// belongs to the caller. A failed turn ends the drive.
-    #[cfg(feature = "async-calls")]
-    fn start_guest_call(&mut self, queued: QueuedGuestCall) -> Result<()> {
-        let QueuedGuestCall { call, reply } = queued;
-        let timer = GuestCallTimer::start(&call.function_name);
-
-        let staged = self.allocate_guest_cid().and_then(|cid| {
-            self.mem_mgr
-                .write_guest_call(Message::AsyncRequest(cid, call))?;
-            Ok(cid)
-        });
-
-        match staged {
-            Ok(cid) => {
-                self.calls.guest.insert(cid, reply, timer);
-                // The guest has not read the call, so the outbox behind it may not fit.
-                self.progress_pending = true;
-                self.run_progress_turn()
-            }
-            Err(err) if err.is_poison_error() => {
-                self.poison();
-                Err(err)
-            }
-            Err(err) => {
-                let _ = reply.send(Err(err));
-                Ok(())
-            }
-        }
-    }
-
-    /// Flush the outbox and host records, let the guest poll ready tasks, then drain G2H.
+    /// Flush the outbox and host records, let the guest run its calls and ready tasks, then drain
+    /// G2H.
     ///
     /// The guest reposts every H2G buffer each turn. A fresh turn whose first outbox message does
     /// not fit breaks that contract and poisons. A replay follows a batch the guest never read.
@@ -1585,11 +1544,6 @@ impl Sandbox {
             if stalled && !replay {
                 let error = "Guest did not repost its H2G buffers".to_string();
                 return Err(HyperlightError::TransportError(error).into());
-            }
-
-            #[cfg(feature = "async-calls")]
-            {
-                sbox.h2g_backlog = replay && sbox.awaits_h2g();
             }
 
             sbox.progress_pending = true;
@@ -3381,6 +3335,44 @@ mod tests {
         assert_eq!(sandbox.allocate_guest_cid().unwrap(), 2);
     }
 
+    /// A call dropped in the outbox keeps its ID until a flush skips its message.
+    #[cfg(feature = "async-calls")]
+    #[test]
+    fn guest_cid_wrap_skips_unsent_calls() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let (reply, receiver) = futures_channel::oneshot::channel();
+        let timer = crate::metrics::GuestCallTimer::start("NoOp");
+        sandbox.calls.guest.insert_unsent(1, reply, timer);
+        drop(receiver);
+        sandbox.next_guest_cid = u32::MAX;
+
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), u32::MAX);
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), 2);
+    }
+
+    #[cfg(feature = "async-calls")]
+    #[test]
+    fn queued_calls_share_one_turn() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let calls = sandbox.call_handle().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = pin!(calls.call::<u32>("EchoU32", 1u32));
+        let mut second = pin!(calls.call::<u32>("EchoU32", 2u32));
+
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+
+        sandbox.queue_guest_calls(&mut cx);
+        sandbox.run_progress_turn().unwrap();
+
+        assert_matches!(first.poll(&mut cx), Poll::Ready(Ok(1)));
+        assert_matches!(second.poll(&mut cx), Poll::Ready(Ok(2)));
+    }
+
     #[test]
     fn restoring_transport_preserves_guest_cids() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
@@ -3423,13 +3415,11 @@ mod tests {
             .host
             .insert(1, Box::pin(std::future::pending()));
         sandbox.calls.outbox.push_back(Message::Response(2, result));
-        sandbox.h2g_backlog = true;
 
         sandbox.restore(snapshot).unwrap();
 
         assert!(sandbox.calls.host.is_empty());
         assert!(sandbox.calls.outbox.is_empty());
-        assert!(!sandbox.h2g_backlog);
         sandbox.snapshot().unwrap();
     }
 
@@ -3763,13 +3753,11 @@ mod tests {
         let mut call = pin!(calls.call::<i32>("EchoI32", 7));
 
         assert!(call.as_mut().poll(&mut cx).is_pending());
-        let Poll::Ready(Some(queued)) = sandbox.calls.guest.poll_next(&mut cx) else {
-            panic!("The call was not queued");
-        };
+        sandbox.queue_guest_calls(&mut cx);
 
         assert!(!sandbox.interrupt_handle().kill());
         assert_matches!(
-            sandbox.start_guest_call(queued),
+            sandbox.run_progress_turn(),
             Err(HyperlightError::ExecutionCanceledByHost())
         );
         assert!(sandbox.status().is_ready());

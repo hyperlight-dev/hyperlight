@@ -133,8 +133,46 @@ let greeting = sandbox.block_on(calls.call::<String>("SayHello", String::from("B
 ```
 
 Clones of the handle share one queue. `block_on` drives the queued calls
-until its future completes. Other calls can finish on a later drive.
+until its future completes. Other calls can finish on a later drive. Calls
+queued together start in the same guest turn when they fit the host-to-guest
+queue.
 Only calls that exchange stream or future readers also need `streams`.
+
+### Async host functions
+
+With `async-calls` on both `hyperlight-guest-bin` and `hyperlight-host`, guest
+tasks can await host functions. Declare the host function as an `async fn`, or
+call `host_comm::call_host_async`:
+
+```rust
+#[host_function("GetWeekday")]
+async fn get_weekday() -> Result<String>;
+
+#[guest_function("SayHello")]
+async fn say_hello(name: String) -> Result<String> {
+    let weekday = get_weekday().await?;
+    Ok(alloc::format!("Hello, {name}! Today is {weekday}."))
+}
+```
+
+The host registers the function with `host_function_async`. Its futures must
+be `Send + 'static`, and `block_on` polls them on the calling thread:
+
+```rust
+let mut sandbox = SandboxBuilder::from_file("my-guest")
+    .host_function_async("GetWeekday", || async { String::from("Monday") })
+    .build()?;
+```
+
+The guest runs other tasks until the result arrives in a later turn. An
+`async fn` can also await a function registered with `host_function`. A
+synchronous host call to an async function returns an error.
+
+`SandboxBuilder::guest_to_host_queue_size` caps how many host calls a guest
+can await at once. Further calls fail immediately. Dropping the future
+discards the result, but the host function still runs. Snapshots fail while
+host functions run or their results wait. Restore and poisoning drop the host
+futures.
 
 ### Advanced: manual entry point and dispatch
 

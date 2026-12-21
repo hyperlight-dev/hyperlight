@@ -13,6 +13,7 @@ pub mod context;
 mod host_calls;
 pub mod mem;
 
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -86,9 +87,9 @@ pub fn complete_initialization() -> Result<()> {
     with_ctx(GuestContext::complete_initialization)
 }
 
-/// Receive one dispatch action without holding the transport borrow during guest execution.
+/// Receive the calls of one H2G batch without holding the transport borrow during guest execution.
 #[inline]
-pub fn recv_h2g_dispatch() -> Result<DispatchAction> {
+pub fn recv_h2g_dispatch() -> Result<Vec<DispatchAction>> {
     with_ctx(GuestContext::recv_h2g_dispatch)
 }
 
@@ -98,12 +99,12 @@ pub fn publish_h2g_result(cid: u32, result: FunctionCallResult) -> Result<()> {
     with_ctx(|ctx| ctx.publish_h2g_result(cid, result))
 }
 
-/// Publish the immediate reply before any records for the readers it transfers.
+/// Publish the immediate replies before any records for the readers they transfer.
 /// Flush streams, report activity and refill H2G even on turns without a reply.
 #[inline]
-pub fn finish_turn(resp: Option<(u32, FunctionCallResult)>) -> Result<()> {
+pub fn finish_turn(results: Vec<(u32, FunctionCallResult)>) -> Result<()> {
     with_ctx(|ctx| {
-        if let Some((cid, result)) = resp {
+        for (cid, result) in results {
             ctx.publish_h2g_result(cid, result)?;
         }
 

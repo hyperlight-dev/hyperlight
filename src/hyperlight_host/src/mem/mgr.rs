@@ -2,8 +2,7 @@
 // Copyright 2025 The Hyperlight Authors.
 
 #[cfg(feature = "async-calls")]
-use std::collections::VecDeque;
-
+use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 #[cfg(feature = "async-calls")]
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 #[cfg(feature = "async-calls")]
@@ -31,6 +30,8 @@ use crate::mem::memory_region::MemoryRegion;
 #[cfg(crashdump)]
 use crate::mem::memory_region::{CrashDumpRegion, MemoryRegionFlags, MemoryRegionType};
 use crate::sandbox::dispatch::Calls;
+#[cfg(feature = "async-calls")]
+use crate::sandbox::guest_calls::GuestCalls;
 use crate::sandbox::snapshot::{NextAction, Snapshot, SnapshotMemoryBacking};
 use crate::{HyperlightError, Result, new_error};
 
@@ -777,24 +778,40 @@ impl SandboxMemoryManager<HostSharedMemory> {
         Ok(())
     }
 
-    /// Write the outbox of `calls`, then pending stream records, into the posted H2G buffers.
+    /// Write the outbox of `calls` and pending stream records into the posted H2G buffers.
     ///
     /// The outbox goes first, so records for the readers its messages transfer can follow in the
-    /// same batch. Returns `true` when the outbox holds messages but none fit.
-    pub(crate) fn flush_h2g(&mut self, _calls: &mut Calls) -> Result<bool> {
-        #[cfg(feature = "async-calls")]
-        let stalled = self.flush_outbox(&mut _calls.outbox)?;
-        #[cfg(not(feature = "async-calls"))]
-        let stalled = false;
+    /// same batch. When it leaves no buffer for waiting records, the records go first in the next
+    /// batch, so a steady flow of messages cannot starve them. Returns `true` when the outbox
+    /// holds messages, none leave it and no record was written.
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn flush_h2g(&mut self, calls: &mut Calls) -> Result<bool> {
+        let mut wrote_records = calls.records_first && self.flush_h2g_streams()?;
+        let stalled = self.flush_outbox(calls)?;
+        wrote_records |= self.flush_h2g_streams()?;
 
+        // A flush that writes nothing keeps the order.
+        if stalled && !wrote_records {
+            return Ok(true);
+        }
+
+        calls.records_first = !wrote_records && self.mux.needs_progress();
+        Ok(false)
+    }
+
+    /// Write pending stream records into the posted H2G buffers. Without async calls there is no
+    /// outbox to stall.
+    #[cfg(not(feature = "async-calls"))]
+    pub(crate) fn flush_h2g(&mut self, _calls: &mut Calls) -> Result<bool> {
         self.flush_h2g_streams()?;
-        Ok(stalled)
+        Ok(false)
     }
 
     /// Write the outbox in order until a message does not fit. Returns `true` when messages wait
-    /// but none fit.
+    /// and none leave the outbox.
     #[cfg(feature = "async-calls")]
-    fn flush_outbox(&mut self, outbox: &mut VecDeque<Message>) -> Result<bool> {
+    fn flush_outbox(&mut self, calls: &mut Calls) -> Result<bool> {
+        let Calls { guest, outbox, .. } = calls;
         let queued = outbox.len();
 
         if queued == 0 {
@@ -819,6 +836,9 @@ impl SandboxMemoryManager<HostSharedMemory> {
         while let Some(message) = outbox.pop_front() {
             let unposted = match message {
                 Message::Response(cid, result) => self.try_write_h2g(cid, result, capacity)?,
+                Message::AsyncRequest(cid, call) => {
+                    self.try_write_guest_call(cid, call, guest, capacity)?
+                }
                 message => self.write_h2g(message, capacity)?,
             };
 
@@ -829,6 +849,42 @@ impl SandboxMemoryManager<HostSharedMemory> {
         }
 
         Ok(outbox.len() == queued)
+    }
+
+    /// Write async guest call `cid` into the posted H2G buffers, or give it back with its readers
+    /// open when too few are posted.
+    ///
+    /// A call whose caller dropped its future is skipped, which closes its readers. A call that
+    /// fails without poisoning fails only its caller.
+    #[cfg(feature = "async-calls")]
+    #[instrument(name = "publish_h2g", err(Debug), skip_all, parent = Span::current(), level = "Trace")]
+    fn try_write_guest_call(
+        &mut self,
+        cid: u32,
+        call: FunctionCall,
+        guest: &mut GuestCalls,
+        capacity: usize,
+    ) -> Result<Option<Message>> {
+        let Some((reply, timer)) = guest.take_unsent(cid) else {
+            return Ok(None);
+        };
+
+        let unposted = match self.write_h2g(Message::AsyncRequest(cid, call), capacity) {
+            Ok(unposted) => unposted,
+            Err(err) if !err.is_poison_error() => {
+                let _ = reply.send(Err(err));
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+
+        if unposted.is_some() {
+            guest.insert_unsent(cid, reply, timer);
+        } else {
+            guest.insert(cid, reply, timer);
+        }
+
+        Ok(unposted)
     }
 
     /// Write the result of the guest's async host call `cid` into the posted H2G buffers, or give
@@ -1959,6 +2015,63 @@ pub(crate) mod tests {
             let header = MsgHeader::from_bytes(&wire[..MsgHeader::SIZE]).unwrap();
             assert_eq!((header.kind, header.cid), (MsgKind::Response, 2));
             assert_eq!(stream_data(&case, 5, buffers[1]), b"hello!");
+        }
+
+        /// Records left without a buffer go first in the next flush. The message left behind them
+        /// goes first in the one after, though more records wait.
+        #[cfg(feature = "streams")]
+        #[test]
+        fn waiting_records_and_messages_take_turns() {
+            let mut case = TestCase::new();
+            let mut mgr = manager(&case);
+            let mut calls = Calls::default();
+            let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
+            let (result, _writer) = stream_result(&[0x5a; H2G_BUFFER_SIZE * 3]);
+
+            // The results take all four buffers.
+            queue(&mut calls, result, 1);
+            queue(&mut calls, bytes_result(H2G_BUFFER_SIZE * 2), 2);
+            assert!(!mgr.flush_h2g(&mut calls).unwrap());
+            assert!(calls.outbox.is_empty());
+
+            // The records take both buffers, which leaves none for the next result.
+            queue(&mut calls, bytes_result(H2G_BUFFER_SIZE), 3);
+            case.repost_h2g(buffers[0]);
+            case.repost_h2g(buffers[1]);
+            assert!(!mgr.flush_h2g(&mut calls).unwrap());
+            assert_eq!(queued_cids(&calls), [3]);
+            assert!(mgr.mux.has_outgoing_records());
+
+            // The waiting result needs both buffers.
+            case.repost_h2g(buffers[2]);
+            case.repost_h2g(buffers[3]);
+            assert!(!mgr.flush_h2g(&mut calls).unwrap());
+            assert!(calls.outbox.is_empty());
+        }
+
+        /// A replay can flush without posted buffers. That does not give records the next turn.
+        #[cfg(feature = "streams")]
+        #[test]
+        fn a_flush_that_writes_nothing_keeps_the_order() {
+            let mut case = TestCase::new();
+            let mut mgr = manager(&case);
+            let mut calls = Calls::default();
+            let buffers: Vec<_> = (0..2).map(|index| case.h2g_desc(index).addr).collect();
+            let (result, _writer) = stream_result(&[0x5a; H2G_BUFFER_SIZE * 3]);
+
+            // The result and most of its data take all four buffers.
+            queue(&mut calls, result, 1);
+            assert!(!mgr.flush_h2g(&mut calls).unwrap());
+
+            queue(&mut calls, bytes_result(H2G_BUFFER_SIZE), 2);
+            assert!(mgr.flush_h2g(&mut calls).unwrap());
+
+            // The waiting result needs both buffers.
+            case.repost_h2g(buffers[0]);
+            case.repost_h2g(buffers[1]);
+            assert!(!mgr.flush_h2g(&mut calls).unwrap());
+            assert!(calls.outbox.is_empty());
+            assert!(mgr.mux.has_outgoing_records());
         }
     }
 

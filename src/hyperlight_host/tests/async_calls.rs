@@ -65,7 +65,8 @@ fn calls_finish_out_of_order() {
     sandbox.snapshot().unwrap();
 }
 
-/// Two results fill the ring and force a wait to publish the idle status.
+/// The delayed call finishes in the synchronous call's turn. Two results fill the ring and force a
+/// wait to publish the idle status.
 #[test]
 fn a_synchronous_call_can_drain_a_dropped_async_call() {
     let mut sandbox = build_rust_sandbox(|builder| builder.guest_to_host_queue_size(2));
@@ -80,6 +81,10 @@ fn a_synchronous_call_can_drain_a_dropped_async_call() {
     });
 
     assert_eq!(fast.unwrap(), 2);
+
+    // The delayed call shared its first turn with the fast call and needs a second.
+    sandbox.block_on(calls.call::<()>("NoOp", ())).unwrap();
+
     assert_matches!(
         sandbox.snapshot().err(),
         Some(HyperlightError::StreamsActive)
@@ -332,8 +337,7 @@ fn async_host_calls_are_capped_at_the_g2h_queue_size() {
     assert!(!sandbox.status().is_poisoned());
 }
 
-/// Each call takes every H2G buffer, so a host call result that does not fit must lead the next
-/// turn.
+/// Each call takes every H2G buffer. A host call result waits only for the calls queued before it.
 #[test]
 fn calls_cannot_starve_a_host_call_result() {
     let mut sandbox = build_rust_sandbox(|builder| {
@@ -348,9 +352,13 @@ fn calls_cannot_starve_a_host_call_result() {
     let value = sandbox.block_on(async {
         let awaited = calls.call::<i32>("AwaitHostEchoI32", 1i32);
         let filling = async {
-            let first = calls.call::<Vec<u8>>("EchoGuestVecBytes", large.clone());
-            let second = calls.call::<Vec<u8>>("EchoGuestVecBytes", large.clone());
-            tokio::join!(biased; first, second)
+            let first = calls
+                .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                .await;
+            let second = calls
+                .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                .await;
+            (first, second)
         };
 
         tokio::select! {
@@ -647,6 +655,54 @@ fn an_aborted_call_records_its_duration() {
     });
 
     assert_matches!(durations, Some(DebugValue::Histogram(samples)) if samples.len() == 1);
+}
+
+/// Each call takes every H2G buffer, so the second waits in the outbox for the next turn.
+#[test]
+fn a_call_that_does_not_fit_waits_for_the_next_turn() {
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .host_to_guest_queue_size(2)
+            .host_to_guest_buffer_size(4096)
+    });
+    let calls = sandbox.call_handle().unwrap();
+
+    let (first, second) = sandbox
+        .block_on(async {
+            let first = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![1u8; 6000]);
+            let second = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![2u8; 6000]);
+            Result::Ok(tokio::join!(first, second))
+        })
+        .unwrap();
+
+    assert_eq!(first.unwrap(), vec![1u8; 6000]);
+    assert_eq!(second.unwrap(), vec![2u8; 6000]);
+}
+
+/// The echo takes every H2G buffer, so the add waits in the outbox until the select drops it.
+#[test]
+fn a_call_dropped_in_the_outbox_never_runs() {
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .host_to_guest_queue_size(2)
+            .host_to_guest_buffer_size(4096)
+    });
+    let calls = sandbox.call_handle().unwrap();
+
+    let echoed = sandbox.block_on(async {
+        tokio::select! {
+            biased;
+            echoed = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![0u8; 6000]) => echoed,
+            _ = calls.call::<i32>("AddToStatic", 1i32) => panic!("the add finished first"),
+        }
+    });
+
+    assert_eq!(echoed.unwrap().len(), 6000);
+
+    let value = sandbox.block_on(calls.call::<i32>("GetStatic", ()));
+
+    assert_eq!(value.unwrap(), 0);
+    sandbox.snapshot().unwrap();
 }
 
 /// The guest can wait for a stream value while the host starts another call.
