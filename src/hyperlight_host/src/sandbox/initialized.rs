@@ -3332,6 +3332,27 @@ mod tests {
         sandbox.snapshot().unwrap();
     }
 
+    /// Real guests repost every H2G buffer each turn, so the test takes the posted buffers itself.
+    #[cfg(feature = "async-calls")]
+    #[test]
+    fn a_progress_turn_without_posted_h2g_buffers_poisons() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let consumer = sandbox.mem_mgr.h2g_consumer.as_mut().unwrap();
+        let posted = consumer.avail_count().unwrap();
+        consumer.poll_batch(posted, 0).unwrap().unwrap();
+
+        let result = FunctionCallResult::new(Ok(Values::new()));
+        sandbox.calls.outbox.push_back(Message::Response(1, result));
+
+        let error = sandbox.run_progress_turn().unwrap_err();
+
+        assert_matches!(&error, HyperlightError::TransportError(message)
+            if message == "Guest did not repost its H2G buffers");
+        assert!(sandbox.status().is_poisoned());
+    }
+
     #[test]
     fn guest_cid_wraps_without_zero() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())

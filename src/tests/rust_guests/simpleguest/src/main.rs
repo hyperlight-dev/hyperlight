@@ -971,6 +971,46 @@ fn round_trip_host_i32(v: i32) -> Result<i32> {
     host_echo_i32(v)
 }
 
+#[host_function("HostEchoI32")]
+async fn host_echo_i32_async(v: i32) -> Result<i32>;
+
+/// Await the host function `HostEchoI32` from a guest task.
+#[guest_function("AwaitHostEchoI32")]
+async fn await_host_echo_i32(v: i32) -> Result<i32> {
+    host_echo_i32_async(v).await
+}
+
+/// Call the host function `HostEchoI32` synchronously while an async call to it waits.
+#[guest_function("AwaitHostEchoI32AroundSyncCall")]
+async fn await_host_echo_i32_around_sync_call(v: i32) -> Result<i32> {
+    let mut call = pin!(host_echo_i32_async(v));
+
+    // The first poll sends the request. Only a failed start finishes it.
+    let first = core::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+
+    if let Poll::Ready(result) = first {
+        return result;
+    }
+
+    let echoed = host_echo_i32(v)?;
+    let awaited = call.await?;
+
+    Ok(echoed + awaited)
+}
+
+/// Start an async call of the host function `HostEchoI32`, then drop it before its result.
+#[guest_function("DropHostEchoI32")]
+fn drop_host_echo_i32(v: i32) -> Result<()> {
+    // `core::task::Context`, since the exception handler's `Context` is in scope.
+    let mut cx = core::task::Context::from_waker(Waker::noop());
+
+    // The first poll sends the request. Only a failed start finishes it.
+    match pin!(host_echo_i32_async(v)).poll(&mut cx) {
+        Poll::Ready(result) => result.map(|_| ()),
+        Poll::Pending => Ok(()),
+    }
+}
+
 #[guest_function("ConvertHostReturnWithHostCall")]
 fn convert_host_return_with_host_call(value: i32) -> Result<i32> {
     struct Converted(i32);

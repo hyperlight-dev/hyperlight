@@ -29,7 +29,29 @@ pub fn call_host<T: ValueTuple>(
     let params = args.into_value();
 
     let values = transport::with_ctx(|ctx| ctx.call_host_function(func, params, T::TYPES))?;
+    host_return(values)
+}
 
+/// Call a host function returning `T` from a guest task.
+///
+/// The call starts on the first poll. The host runs the function while the guest continues, and
+/// the result arrives in a later turn. Dropping the future after the first poll discards the
+/// result, though the function still runs. A call fails at once if as many calls already wait as
+/// G2H has descriptors.
+#[cfg(feature = "async-calls")]
+pub async fn call_host_async<T: ValueTuple>(
+    function_name: impl AsRef<str>,
+    args: impl ValueTuple,
+) -> Result<T> {
+    let func = function_name.as_ref();
+    let params = args.into_value();
+
+    let call = transport::with_ctx(|ctx| ctx.start_host_call(func, params, T::TYPES))?;
+    host_return(call.await?)
+}
+
+/// Convert the values a host function returned to `T`.
+fn host_return<T: ValueTuple>(values: Values) -> Result<T> {
     // `?` would report a host reply mismatch with guest argument error codes.
     T::from_value(values).map_err(|err| {
         HyperlightGuestError::new(
