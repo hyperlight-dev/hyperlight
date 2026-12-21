@@ -9,12 +9,16 @@
 mod backing;
 mod codec;
 pub mod context;
+#[cfg(feature = "async-calls")]
+mod host_calls;
 pub mod mem;
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 pub use context::{DispatchAction, GuestContext, QueueConfig};
+#[cfg(feature = "async-calls")]
+pub use host_calls::HostCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 pub(crate) use mem::GuestMemOps;
 

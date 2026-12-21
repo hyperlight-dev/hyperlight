@@ -7,6 +7,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::result;
+#[cfg(feature = "async-calls")]
+use core::task::{Poll, Waker};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
@@ -26,6 +28,8 @@ use hyperlight_common::virtq::{
 };
 use hyperlight_common::vmem::PAGE_SIZE;
 
+#[cfg(feature = "async-calls")]
+use super::host_calls::{HostCall, HostCalls};
 use super::{GuestMemOps, codec};
 use crate::error::{GuestErrorContext, Result};
 use crate::exit::out32;
@@ -115,6 +119,9 @@ pub struct GuestContext {
     mbx_gva: u64,
     /// Correlation ID assigned to the next host-function request.
     next_cid: u32,
+    /// Async host calls whose results guest tasks await.
+    #[cfg(feature = "async-calls")]
+    host_calls: HostCalls,
     /// Last activity published on G2H.
     last_status: StatusFlags,
     /// Stream state of the session. Function calls and results move readers through it.
@@ -174,6 +181,9 @@ impl GuestContext {
             h2g_slot_size: h2g.buffer_size,
             mbx_gva,
             next_cid: 1,
+            // The host poisons the sandbox above the same limit.
+            #[cfg(feature = "async-calls")]
+            host_calls: HostCalls::new(usize::from(g2h.layout.desc_table_len())),
             last_status: StatusFlags::empty(),
             mux: Mux::new(Side::Guest, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
@@ -290,10 +300,70 @@ impl GuestContext {
         pending.settle(res).with_context(|| "G2H post")
     }
 
+    /// Start a host function call that a guest task awaits, without a VM exit.
+    ///
+    /// The host runs the function while the guest continues, and the result arrives in a later
+    /// turn. `return_types` declares the returned values, as for [`Self::call_host_function`].
+    /// A full queue forces one drain before retrying.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when as many calls are outstanding as G2H has descriptors, or when
+    /// encoding or queue submission fails.
+    #[cfg(feature = "async-calls")]
+    pub fn start_host_call(
+        &mut self,
+        function_name: &str,
+        parameters: Values,
+        return_types: &[ValueType],
+    ) -> Result<HostCall> {
+        ensure!(
+            !self.host_calls.is_full(),
+            "Too many outstanding async host calls"
+        );
+
+        let call = FunctionCall::new(
+            function_name.into(),
+            parameters,
+            FunctionCallType::Host,
+            return_types,
+        );
+
+        let cid = self.allocate_cid();
+
+        let pending = PendingMessage::new_async_call(call, cid, &mut self.mux)
+            .with_context(|| "failed to prepare async host function call")?;
+
+        let message = pending
+            .encode(&mut self.encode_buffer)
+            .with_context(|| "failed to encode async host function call")?;
+
+        let res = Self::send_deferred(&mut self.g2h_producer, &message);
+        drop(message);
+
+        pending.settle(res).with_context(|| "G2H async call")?;
+
+        self.host_calls.insert(cid);
+        Ok(HostCall::new(cid))
+    }
+
+    /// Take the result of async host call `cid`, or wake `waker` when it arrives.
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn poll_host_call(&mut self, cid: u32, waker: &Waker) -> Poll<FunctionCallResult> {
+        self.host_calls.poll(cid, waker)
+    }
+
+    /// Discard the result of async host call `cid`, now or when it arrives.
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn discard_host_result(&mut self, cid: u32) {
+        self.host_calls.discard(cid);
+    }
+
     /// Receive one host-to-guest dispatch action.
     ///
     /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
-    /// `VecBytes` values copy directly into their final `Vec<u8>`.
+    /// `VecBytes` values copy directly into their final `Vec<u8>`. Results of
+    /// async host calls wake the tasks that await them.
     pub fn recv_h2g_dispatch(&mut self) -> Result<DispatchAction> {
         self.g2h_producer
             .reclaim()
@@ -319,12 +389,21 @@ impl GuestContext {
                 self.recv_stream(header, payload)?;
                 DispatchAction::Progress
             }
+            #[cfg(feature = "async-calls")]
+            MsgKind::Response => {
+                self.recv_host_result(header, payload)?;
+                DispatchAction::Progress
+            }
             _ => bail!("H2G buffer has invalid request framing"),
         };
 
-        // Apply the Stream messages that follow.
+        // Apply the results and Stream messages that follow.
         while let Some((header, payload)) = self.recv_h2g_message()? {
-            self.recv_stream(header, payload)?;
+            match header.kind {
+                #[cfg(feature = "async-calls")]
+                MsgKind::Response => self.recv_host_result(header, payload)?,
+                _ => self.recv_stream(header, payload)?,
+            }
         }
 
         Ok(action)
@@ -337,6 +416,19 @@ impl GuestContext {
             "Invalid stream record"
         );
         codec::recv_stream(header.control_len, payload, &mut self.mux)
+    }
+
+    /// Complete the async host call that one H2G `Response` answers.
+    ///
+    /// Check the ID before decoding can transfer stream readers to the guest.
+    #[cfg(feature = "async-calls")]
+    fn recv_host_result(&mut self, header: MsgHeader, payload: Segments) -> Result<()> {
+        self.host_calls.check_result(header.cid)?;
+
+        let result = codec::decode_result(header.control_len, payload, &mut self.mux)?;
+        self.host_calls.complete(header.cid, result);
+
+        Ok(())
     }
 
     /// Receive the next H2G message header and payload, or `None` when no buffer is used.
@@ -737,10 +829,15 @@ impl GuestContext {
         Ok(chain)
     }
 
-    /// Allocate a new correlation ID for a host function request.
+    /// Allocate a new correlation ID for a host function request. Skip the IDs
+    /// of outstanding async host calls.
     fn allocate_cid(&mut self) -> u32 {
         let cid = self.next_cid;
-        self.next_cid = self.next_cid.wrapping_add(1);
+
+        #[cfg(feature = "async-calls")]
+        let cid = self.host_calls.next_free(cid);
+
+        self.next_cid = cid.wrapping_add(1);
 
         if self.next_cid == 0 {
             self.next_cid = 1;
