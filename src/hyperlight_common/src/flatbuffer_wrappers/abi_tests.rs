@@ -9,15 +9,19 @@
 //! `docs/snapshot-versioning.md`.
 
 use alloc::string::ToString;
+#[cfg(feature = "trace_guest")]
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::function_call::{FunctionCall, FunctionCallType};
-use super::function_types::{FunctionCallResult, Value, ValueType, Values, smallvec};
+use super::function_call::{FunctionCallType, OutgoingCall};
+use super::function_types::{
+    Bytes, FunctionCallResult, Value, ValueRef, ValueType, Values, smallvec,
+};
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
 use super::wire::WireValue;
+use crate::func::Readers;
 use crate::stream::{Side, StreamId, Transfer};
 use crate::transport::{ExternalValues, MsgHeader, MsgKind};
 
@@ -52,13 +56,15 @@ fn message_header() {
 
 #[test]
 fn function_call() {
-    let call = FunctionCall::new(
-        "add".to_string(),
-        smallvec![
-            Value::Int(-1),
-            Value::String("hi".to_string()),
-            Value::VecBytes(vec![1, 2, 3]),
-        ],
+    let args = [
+        ValueRef::Int(-1),
+        ValueRef::String("hi"),
+        ValueRef::Bytes(&[1, 2, 3]),
+    ];
+    let call = OutgoingCall::new(
+        "add",
+        &args,
+        Readers::new(),
         FunctionCallType::Host,
         &[ValueType::Long],
     );
@@ -74,7 +80,7 @@ fn function_call() {
         3,                   // parameter count
         0, 1,                // Int(-1), zigzag varint
         6, 2, b'h', b'i',    // String("hi")
-        8, 3, 0,             // ExternalBytes { length: 3, chunked: false }
+        8, 3,                // ExternalBytes { length: 3 }
     ];
     assert_wire_bytes("FunctionCall", encoded, &expected);
     assert_eq!(external_values.total_len(), 3);
@@ -110,6 +116,18 @@ fn function_result() {
     // Ok, 2 values, Int(1), Bool(true).
     assert_wire_bytes("FunctionCallResult::Ok pair", encoded, &[0, 2, 0, 2, 7, 1]);
     assert_eq!(external_values.total_len(), 0);
+
+    let bytes = FunctionCallResult::new(Ok(smallvec![Value::ByteChunks(vec![
+        Bytes::from_static(b"ab"),
+        Bytes::from_static(b"c"),
+    ])]));
+    let mut external_values = ExternalValues::new();
+    let encoded = bytes
+        .encode(&mut buffer, &mut external_values, &[])
+        .unwrap();
+    // Ok, 1 value, ExternalBytes { length: 3 }.
+    assert_wire_bytes("FunctionCallResult::Ok bytes", encoded, &[0, 1, 8, 3]);
+    assert_eq!(external_values.total_len(), 3);
 }
 
 #[test]
@@ -123,13 +141,7 @@ fn value_tags() {
         (WireValue::Double(0.0), 5),
         (WireValue::String(""), 6),
         (WireValue::Bool(false), 7),
-        (
-            WireValue::ExternalBytes {
-                length: 0,
-                chunked: false,
-            },
-            8,
-        ),
+        (WireValue::ExternalBytes { length: 0 }, 8),
         (
             WireValue::StreamReader(Transfer {
                 sid: StreamId::new(Side::Host, 1).unwrap(),
@@ -155,7 +167,6 @@ fn return_type_tags() {
         ValueType::Double,
         ValueType::String,
         ValueType::Bool,
-        ValueType::VecBytes,
         ValueType::ByteChunks,
         ValueType::StreamReader,
     ];

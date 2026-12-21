@@ -70,7 +70,7 @@ use hyperlight_guest_bin::host_function;
 use hyperlight_guest_bin::libc::{errno, EINVAL, EBADF, EIO};
 
 #[host_function("HostPrint")]
-fn host_print(message: String) -> i32;
+fn host_print(message: &str) -> i32;
 
 #[unsafe(no_mangle)]
 extern "C" fn write(fd: c_int, buf: *const c_void, count: usize) -> isize {
@@ -86,12 +86,12 @@ extern "C" fn write(fd: c_int, buf: *const c_void, count: usize) -> isize {
         return -1;
     }
 
-    // Read the buffer and convert to a String
+    // Read the buffer as UTF-8
     let buf = unsafe { core::slice::from_raw_parts(buf as *const u8, count) };
-    let text = String::from_utf8_lossy(buf).into_owned();
+    let text = String::from_utf8_lossy(buf);
 
     // Delegate to the host function
-    host_print(text);
+    host_print(&text);
 
     count as isize
 }

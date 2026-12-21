@@ -2,14 +2,11 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use crate::Result;
-use crate::func::ValueTuple;
+use crate::func::{Arguments, ValueTuple};
 
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 pub trait Callable {
     /// Call a guest function dynamically
-    fn call<Output: ValueTuple>(
-        &mut self,
-        func_name: &str,
-        args: impl ValueTuple,
-    ) -> Result<Output>;
+    fn call<Output: ValueTuple>(&mut self, func_name: &str, args: impl Arguments)
+    -> Result<Output>;
 }

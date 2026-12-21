@@ -28,9 +28,11 @@ let mut sandbox = SandboxBuilder::from_file(guest_path)
     .build()?;
 
 // Call a function inside the VM
-let greeting: String = sandbox.call("SayHello", "World".to_string())?;
+let greeting: String = sandbox.call("SayHello", "World")?;
 println!("{greeting}"); // "Hello, World! Today is Monday."
 ```
+
+Call arguments borrow their data. Pass strings as `&str` and bytes as `&[u8]` or `&[Bytes]`, alone or in a tuple. A tuple of borrowed arguments is `Copy`, so one tuple serves many calls. Functions receive bytes as `Vec<Bytes>`.
 
 Guest state persists across calls. Use `snapshot()` and `restore()` to save and reset VM memory. This avoids recreating the VM while ensuring each call starts from a clean state.
 

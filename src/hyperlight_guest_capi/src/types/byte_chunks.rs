@@ -38,7 +38,7 @@ impl FfiByteChunk {
     /// # Safety
     ///
     /// `data` must reference `len` readable bytes when `len` is nonzero.
-    unsafe fn as_slice(&self) -> &[u8] {
+    pub(crate) unsafe fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             &[]
         } else {
@@ -78,19 +78,42 @@ pub struct FfiByteChunks {
 }
 
 impl FfiByteChunks {
+    /// Borrow each chunk's bytes in place.
+    ///
     /// # Safety
     ///
     /// `chunks` must reference `count` live descriptors when `count` is
     /// nonzero. Each descriptor must reference its declared number of bytes.
-    pub(crate) unsafe fn copy_to_bytes(self) -> Vec<Bytes> {
+    /// Both must stay live and unchanged while the result is borrowed.
+    pub(crate) unsafe fn chunk_slices(&self) -> Vec<&[u8]> {
         // SAFETY: required by the caller.
         unsafe { self.as_slice() }
             .iter()
             .map(|chunk| {
                 // SAFETY: required by the caller.
-                Bytes::copy_from_slice(unsafe { chunk.as_slice() })
+                unsafe { chunk.as_slice() }
             })
             .collect()
+    }
+
+    /// Join the chunks into one owned buffer.
+    ///
+    /// # Safety
+    ///
+    /// `chunks` must reference `count` live descriptors when `count` is
+    /// nonzero. Each descriptor must reference its declared number of bytes.
+    pub(crate) unsafe fn concat(&self) -> Vec<u8> {
+        // SAFETY: required by the caller.
+        let chunks = unsafe { self.as_slice() };
+        let len = chunks
+            .iter()
+            .fold(0, |len: usize, chunk| len.saturating_add(chunk.len));
+        let mut joined = Vec::with_capacity(len);
+        for chunk in chunks {
+            // SAFETY: required by the caller.
+            joined.extend_from_slice(unsafe { chunk.as_slice() });
+        }
+        joined
     }
 
     /// # Safety
@@ -112,8 +135,8 @@ impl FfiByteChunks {
 
     /// # Safety
     ///
-    /// This value must have been created by [`Self::copy_owned`] and must not
-    /// have been consumed before.
+    /// This value must have been created by [`Self::from_owned_chunks`], directly or through
+    /// [`Self::copy_owned`], and must not have been consumed before.
     pub(crate) unsafe fn into_owned_bytes(self) -> Vec<Bytes> {
         // SAFETY: required by the caller.
         let chunks = unsafe { self.into_owned_descriptors() };
@@ -130,8 +153,8 @@ impl FfiByteChunks {
 
     /// # Safety
     ///
-    /// This value must have been created by [`Self::copy_owned`] and must not
-    /// have been consumed before.
+    /// This value must have been created by [`Self::from_owned_chunks`], directly or through
+    /// [`Self::copy_owned`], and must not have been consumed before.
     pub(crate) unsafe fn drop_owned(self) {
         // SAFETY: required by the caller.
         let chunks = unsafe { self.into_owned_descriptors() };
@@ -155,7 +178,7 @@ impl FfiByteChunks {
         }
     }
 
-    fn from_owned_chunks(chunks: Vec<Vec<u8>>) -> Self {
+    pub(crate) fn from_owned_chunks(chunks: Vec<Vec<u8>>) -> Self {
         let chunks: Vec<_> = chunks
             .into_iter()
             .map(FfiByteChunk::from_owned_vec)

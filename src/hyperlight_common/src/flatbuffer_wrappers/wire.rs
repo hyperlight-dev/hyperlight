@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use smallvec::SmallVec;
 
 use super::codec::ExternalValueSource;
-use super::function_types::{Value, ValueType, ValueTypes, Values, decode_wire_value};
+use super::function_types::{Value, ValueRef, ValueType, ValueTypes, Values, decode_wire_value};
 use super::guest_error::GuestError;
 use super::util::byte_chunks_len;
 use crate::stream::{MAX_TRANSFERS, Mux, ProtocolError, StreamReader, Transfer};
@@ -34,7 +34,7 @@ pub(super) enum WireValue<'a> {
     Double(f64),
     String(&'a str),
     Bool(bool),
-    ExternalBytes { length: u64, chunked: bool },
+    ExternalBytes { length: u64 },
     StreamReader(Transfer),
 }
 
@@ -46,27 +46,58 @@ impl<'a> WireValue<'a> {
         value: &'a Value,
         xfers: &mut impl Iterator<Item = Transfer>,
     ) -> Result<Self> {
-        Ok(match value {
-            Value::Int(v) => Self::Int(*v),
-            Value::UInt(v) => Self::UInt(*v),
-            Value::Long(v) => Self::Long(*v),
-            Value::ULong(v) => Self::ULong(*v),
-            Value::Float(v) => Self::Float(*v),
-            Value::Double(v) => Self::Double(*v),
-            Value::String(v) => Self::String(v),
-            Value::Bool(v) => Self::Bool(*v),
-            Value::VecBytes(v) => Self::ExternalBytes {
+        Self::from_arg(ValueRef::from(value), xfers)
+    }
+
+    /// Encode `arg` with the next prepared transfer for a reader slot.
+    ///
+    /// Byte lengths must have been checked by the caller.
+    pub(super) fn from_arg(
+        arg: ValueRef<'a>,
+        xfers: &mut impl Iterator<Item = Transfer>,
+    ) -> Result<Self> {
+        Ok(match arg {
+            ValueRef::Int(v) => Self::Int(v),
+            ValueRef::UInt(v) => Self::UInt(v),
+            ValueRef::Long(v) => Self::Long(v),
+            ValueRef::ULong(v) => Self::ULong(v),
+            ValueRef::Float(v) => Self::Float(v),
+            ValueRef::Double(v) => Self::Double(v),
+            ValueRef::String(v) => Self::String(v),
+            ValueRef::Bool(v) => Self::Bool(v),
+            ValueRef::Bytes(v) => Self::ExternalBytes {
                 length: v.len() as u64,
-                chunked: false,
             },
-            Value::ByteChunks(v) => Self::ExternalBytes {
+            ValueRef::Chunks(v) => Self::ExternalBytes {
                 length: byte_chunks_len(v) as u64,
-                chunked: true,
             },
-            Value::StreamReader(_) => {
+            ValueRef::ByteSlices(v) => Self::ExternalBytes {
+                length: v.iter().map(|slice| slice.len()).sum::<usize>() as u64,
+            },
+            ValueRef::StreamReader => {
                 Self::StreamReader(xfers.next().ok_or_else(|| anyhow!("Missing transfer"))?)
             }
         })
+    }
+}
+
+/// Serializes call arguments as a sequence without collecting them first.
+pub(super) struct ArgsOut<'a> {
+    pub(super) args: &'a [ValueRef<'a>],
+    pub(super) xfers: &'a [Transfer],
+}
+
+impl Serialize for ArgsOut<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.args.len()))?;
+        let mut xfers = self.xfers.iter().copied();
+
+        for &arg in self.args {
+            let val = WireValue::from_arg(arg, &mut xfers).map_err(S::Error::custom)?;
+            seq.serialize_element(&val)?;
+        }
+
+        seq.end()
     }
 }
 
@@ -128,7 +159,7 @@ fn max_value_len(ty: ValueType) -> Option<usize> {
         ValueType::Bool => 1,
         // A transfer's stream ID and position.
         ValueType::StreamReader => 20,
-        ValueType::String | ValueType::VecBytes | ValueType::ByteChunks => return None,
+        ValueType::String | ValueType::ByteChunks => return None,
     };
 
     // The tag takes one byte.

@@ -14,7 +14,6 @@ use hyperlight_common::func::ValueTuple;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition;
 use hyperlight_guest_bin::guest_function::register::GuestFunctionRegister;
-use hyperlight_guest_bin::host_comm::call_host_function;
 
 use crate::error::take_guest_error;
 use crate::types::{FfiFunctionCall, FfiReturnValue, FfiValueType, OwnedFfiFunctionCall};
@@ -77,7 +76,7 @@ pub fn guest_dispatch_function(function_call: FunctionCall) -> Result<Values> {
 
     let Some(function_result) = function_result else {
         // SAFETY: The call owner keeps the NUL-terminated name alive.
-        let function_name = unsafe { ffi_func_call.as_ffi().copy_function_name() };
+        let function_name = unsafe { ffi_func_call.as_ffi().function_name() }.into_owned();
         let error = match registered_func {
             Some(_) => HyperlightGuestError::new(
                 ErrorCode::GuestError,
@@ -123,15 +122,23 @@ pub extern "C" fn hl_register_function_definition(
     unsafe { (&mut *registry).register(func_def) };
 }
 
-/// Call a host function. The return value can be retrieved with
-/// `hl_get_host_return_value_as_*` immediately after.
+/// Call a host function, reading its arguments from the C buffers in place. The return value
+/// can be retrieved with `hl_get_host_return_value_as_*` immediately after.
+///
+/// # Safety
+///
+/// `function_call` must have a valid return type. When `parameters_len` is nonzero,
+/// `parameters` must point to an aligned array of `parameters_len` initialized parameters
+/// whose tags match their values. The name and every string argument must be readable through
+/// their NUL terminator. A byte parameter with a nonzero `count` must point to an aligned
+/// array of `count` initialized descriptors, even when every `len` is zero. Every descriptor
+/// with a nonzero `len` must point to `len` readable bytes. Each string, array and span must
+/// lie within one allocation of at most `isize::MAX` bytes. All must stay valid and unchanged
+/// until this call returns.
 #[unsafe(no_mangle)]
-pub extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
-    let parameters = unsafe { function_call.copy_parameters() };
-    let func_name = unsafe { function_call.copy_function_name() };
-    let return_type = unsafe { function_call.copy_return_type() };
-
-    let result = call_host_function(&func_name, parameters, return_type.value_type().as_slice());
+pub unsafe extern "C" fn hl_call_host_function(function_call: &FfiFunctionCall) {
+    // SAFETY: required by the caller.
+    let result = unsafe { function_call.call_host() };
     // SAFETY: Single vCPU guest execution serializes access to this slot.
     let _ = unsafe { (&raw mut LAST_HOST_RESULT).replace(Some(result)) };
 }

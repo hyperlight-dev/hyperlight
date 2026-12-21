@@ -12,11 +12,11 @@ use crate::future::{FutureReader, FutureValue};
 /// A type that a function takes or returns as one value. [`ValueTuple`] combines them into
 /// arguments or a result.
 ///
-/// `Vec<u8>` and `Vec<Bytes>` both represent one logical byte sequence.
-/// `Vec<u8>` stores it contiguously. `Vec<Bytes>` represents it as chunks and
-/// may avoid flattening them into one allocation. Chunk boundaries are a
-/// storage detail and may change during transport. They do not delimit messages
-/// or values.
+/// Bytes are one logical `Vec<Bytes>`. Chunk boundaries are a storage detail and may change
+/// during transport. They do not delimit messages or values. Call `concat()` for one buffer.
+#[diagnostic::on_unimplemented(
+    note = "for bytes, use `Vec<Bytes>`. Call `concat()` for one buffer"
+)]
 pub trait SupportedType: Sized + Send + Sync + 'static {
     /// The [`ValueType`] of this type's value.
     const TYPE: ValueType;
@@ -40,7 +40,6 @@ macro_rules! for_each_value_type {
         $macro!(f32, Float);
         $macro!(f64, Double);
         $macro!(bool, Bool);
-        $macro!(Vec<u8>, VecBytes);
         $macro!(Vec<$crate::func::Bytes>, ByteChunks);
         $macro!($crate::stream::StreamReader<u8>, StreamReader);
     };

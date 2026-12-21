@@ -41,6 +41,13 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .iter()
                         .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
                         .collect::<Vec<_>>();
+                    // `()` has no fields to borrow.
+                    let args = if marshal.is_empty() {
+                        quote! { marshalled }
+                    } else {
+                        let fields = (0..marshal.len()).map(syn::Index::from);
+                        quote! { (#(marshalled.#fields.as_slice(),)*) }
+                    };
                     let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
                     quote! {
                         fn #n(&mut self, #(#param_decls),*) -> #result_decl {
@@ -52,10 +59,11 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                                 #[allow(clippy::unused_unit)]
                                 (#(#marshal,)*)
                             };
-                            let #ret = ::hyperlight_host::sandbox::Callable::call::<::std::vec::Vec::<u8>>(&mut self.sb,
+                            let #ret = ::hyperlight_host::sandbox::Callable::call::<::std::vec::Vec::<::hyperlight_common::flatbuffer_wrappers::function_types::Bytes>>(&mut self.sb,
                                 #hln,
-                                marshalled,
+                                #args,
                             )?;
+                            let #ret = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#ret);
                             #[allow(clippy::unused_unit)]
                             let mut rts = self.rt
                                 .lock()
@@ -222,17 +230,20 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             tracing::debug!("providing host function {}", hln);
-            let (pds, pus) = ft
+            let ((pds, flats), pus) = ft
                 .params
                 .iter()
                 .map(|p| {
                     let id = kebab_to_var(p.name.name);
                     (
-                        quote! { #id: ::std::vec::Vec<u8> },
+                        (
+                            quote! { #id: ::std::vec::Vec<::hyperlight_common::flatbuffer_wrappers::function_types::Bytes> },
+                            quote! { let #id = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#id); },
+                        ),
                         emit_hl_unmarshal_param(s, id, &p.ty),
                     )
                 })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
+                .unzip::<_, _, (Vec<_>, Vec<_>), Vec<_>>();
             let tp = s.cur_trait_path();
             let callname = match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => quote! { #tp::#n },
@@ -261,6 +272,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 sb.register_host_function(#hln, move |#(#pds),*| {
                     let mut rts = captured_rts.lock()
                         .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+                    #(#flats)*
                     #inner_preamble
                     let #ret = #callname(
                         ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
@@ -268,7 +280,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                         ),
                         #(#pus),*
                     );
-                    Ok(#marshal_result)
+                    Ok(::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_from_vec(#marshal_result))
                 })?;
             }
         }
@@ -345,7 +357,8 @@ fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
 
     Some(quote! {
         let captured_rts = rts.clone();
-        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<u8>| {
+        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<::hyperlight_common::flatbuffer_wrappers::function_types::Bytes>| {
+            let handle = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&handle);
             let mut rts = captured_rts.lock()
                 .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
 
@@ -360,7 +373,7 @@ fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
             ::std::mem::drop(rts);
 
             value
-                .map(|_| ::std::vec::Vec::<u8>::new())
+                .map(|_| ::std::vec::Vec::<::hyperlight_common::flatbuffer_wrappers::function_types::Bytes>::new())
                 .ok_or_else(|| ::hyperlight_host::new_error!("invalid resource handle"))
         })?;
     })

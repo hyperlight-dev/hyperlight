@@ -113,6 +113,7 @@ sealed unsafe class TestSandbox : IGuestCaller, IHostFunctionRegistry, IDisposab
 
     public void Evolve() => Check(hltest_evolve(_sandbox));
 
+    /// <summary>The call reads <paramref name="args"/> in place. They stay pinned and must stay unchanged until it returns.</summary>
     public byte[] Call(string function, byte[][] args)
     {
         var pins = args.Select(a => GCHandle.Alloc(a, GCHandleType.Pinned)).ToArray();

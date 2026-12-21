@@ -246,7 +246,8 @@ pub fn dispatch(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// If a name is provided as an argument, that name will be used to call the host function.
 /// Otherwise, the function's identifier will be used.
 ///
-/// The function arguments must be supported parameter types, and the return type must be
+/// The function arguments must be call arguments, such as `&str` for strings and `&[u8]` or
+/// `&[Bytes]` for bytes. See `hyperlight_guest::types::Arguments`. The return type must be
 /// a supported return type or a `Result<T, HyperlightGuestError>` with T being a supported
 /// return type.
 ///
@@ -258,14 +259,14 @@ pub fn dispatch(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```ignore
 /// use hyperlight_guest_bin::host_function;
 /// #[host_function]
-/// fn my_host_function(arg1: i32, arg2: String) -> i32;
+/// fn my_host_function(arg1: i32, arg2: &str) -> i32;
 /// ```
 ///
 /// or with a custom name:
 /// ```ignore
 /// use hyperlight_guest_bin::host_function;
 /// #[host_function("custom_name")]
-/// fn my_host_function(arg1: i32, arg2: String) -> i32;
+/// fn my_host_function(arg1: i32, arg2: &str) -> i32;
 /// ```
 ///
 /// or with a Result return type:
@@ -273,7 +274,7 @@ pub fn dispatch(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// use hyperlight_guest_bin::host_function;
 /// use hyperlight_guest::error::HyperlightGuestError;
 /// #[host_function]
-/// fn my_host_function(arg1: i32, arg2: String) -> Result<i32, HyperlightGuestError>;
+/// fn my_host_function(arg1: i32, arg2: &[u8]) -> Result<i32, HyperlightGuestError>;
 /// ```
 #[proc_macro_attribute]
 pub fn host_function(attr: TokenStream, item: TokenStream) -> TokenStream {

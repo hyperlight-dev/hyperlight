@@ -11,6 +11,7 @@ use std::ptr;
 
 #[allow(deprecated)]
 use hyperlight_host::UninitializedSandbox;
+use hyperlight_host::func::Bytes as Chunk;
 use hyperlight_host::{GuestBinary, HyperlightError, Sandbox};
 
 /// Bytes the caller owns.
@@ -212,7 +213,9 @@ pub unsafe extern "C" fn hltest_register(
     macro_rules! register {
         ($($n:literal => ($($a:ident),*)),*) => {
             match count {
-                $($n => uninit.register(&name, move |$($a: Vec<u8>),*| cb.call(vec![$($a),*])),)*
+                $($n => uninit.register(&name, move |$($a: Vec<Chunk>),*| {
+                    cb.call(vec![$($a.concat()),*]).map(|bytes| vec![Chunk::from(bytes)])
+                }),)*
                 n => return report(format!("host functions take at most 2 parameters, not {n}")),
             }
         };
@@ -278,7 +281,8 @@ pub unsafe extern "C" fn hltest_evolve(sandbox: *mut TestSandbox) -> OwnedBytes 
 ///
 /// `sandbox` must be live and not in use by another call. `name` and
 /// `count` elements of `args` must be valid for reads, and `out` valid for
-/// writes.
+/// writes. The call reads each argument's bytes in place, so they must stay
+/// live and unchanged until this call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hltest_call(
     sandbox: *mut TestSandbox,
@@ -299,8 +303,9 @@ pub unsafe extern "C" fn hltest_call(
         Err(e) => return e,
     };
     let args = (0..count)
-        // SAFETY: the caller guarantees `args` has `count` valid elements.
-        .map(|i| unsafe { slice(*args.add(i)) }.to_vec())
+        // SAFETY: the caller guarantees `args` has `count` valid elements whose bytes stay live
+        // and unchanged until this call returns.
+        .map(|i| unsafe { slice(*args.add(i)) })
         .collect::<Vec<_>>();
     let mut args = args.into_iter();
     macro_rules! call {
@@ -308,7 +313,7 @@ pub unsafe extern "C" fn hltest_call(
             match count {
                 $($n => {
                     $(let $a = args.next().unwrap();)*
-                    sb.call::<Vec<u8>>(&name, ($($a,)*))
+                    sb.call::<Vec<Chunk>>(&name, ($($a,)*)).map(|chunks| chunks.concat())
                 })*
                 n => return report(format!("guest functions take at most 2 parameters, not {n}")),
             }

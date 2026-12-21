@@ -13,9 +13,15 @@ for (uintptr_t i = 0; i < value.count; i++) {
 }
 ```
 
+A small value usually arrives as one chunk. `hl_byte_chunks_concat` copies the
+chunks once into one `hl_Vec` when a contiguous buffer is needed. Free it with
+`hl_free_vec`, with its `data` and `len` unchanged.
+
 The parameter view is valid until the guest function returns. A value from
 `hl_get_host_return_value_as_ByteChunks` remains valid until
 `hl_free_byte_chunks`. `hl_result_from_ByteChunks` copies the supplied spans.
+`hl_call_host_function` reads the caller's name, parameters, strings and byte
+spans in place. They must stay valid and unchanged until it returns.
 
 # Important
 

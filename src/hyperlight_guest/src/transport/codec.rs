@@ -33,8 +33,7 @@ pub(super) fn decode_request(
 /// Decode one G2H host-function response, accepting a returned reader
 /// through `mux`.
 ///
-/// Contiguous byte values are flattened into `Vec<u8>`. Chunked values retain
-/// their transport-backed [`Bytes`] owners.
+/// Byte values keep their transport-backed [`Bytes`] owners.
 pub(super) fn decode_response(
     segments: Segments,
     cid: u32,
@@ -67,10 +66,6 @@ pub(super) fn recv_stream(control_len: u32, segments: Segments, mux: &mut Mux) -
 struct StreamSource(Segments);
 
 impl ExternalValueSource for StreamSource {
-    fn take_bytes(&mut self, length: usize) -> anyhow::Result<Vec<u8>> {
-        self.0.take_bytes(length)
-    }
-
     fn take_chunks(&mut self, length: usize) -> anyhow::Result<Vec<Bytes>> {
         let mut chunks = self.0.take_chunks(length)?;
 
@@ -203,7 +198,7 @@ mod tests {
             .into_inner()
             .unwrap();
         let [Value::ByteChunks(chunks)] = decoded.as_slice() else {
-            panic!("expected ByteChunks response");
+            panic!("expected bytes response");
         };
 
         assert_eq!(chunks.len(), 1);
@@ -254,14 +249,19 @@ mod tests {
 
     #[test]
     fn request_byte_chunks_retain_transport_storage() {
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-        use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCallType, OutgoingCall,
+        };
+        use hyperlight_common::flatbuffer_wrappers::function_types::{ValueRef, ValueType};
+        use hyperlight_common::func::Readers;
 
         let external = Bytes::from(vec![1, 2, 3, 4]);
         let external_ptr = external.as_ptr();
-        let call = FunctionCall::new(
-            "echo".into(),
-            vec![external.clone()].into_value(),
+        let args = [ValueRef::Chunks(core::slice::from_ref(&external))];
+        let call = OutgoingCall::new(
+            "echo",
+            &args,
+            Readers::new(),
             FunctionCallType::Guest,
             &[ValueType::ByteChunks],
         );
@@ -270,12 +270,12 @@ mod tests {
         let pending = PendingMessage::new_call(call, 1, &mut host).unwrap();
         let msg = pending.encode(&mut buffer).unwrap();
         let control_len = msg.header().control_len;
-        let segments = Segments::new([Bytes::copy_from_slice(msg.control()), external]);
+        let segments = Segments::new([Bytes::copy_from_slice(msg.control()), external.clone()]);
 
         let decoded = decode_request(control_len, segments, &mut mux(Side::Guest)).unwrap();
         assert_eq!(decoded.function_name, "echo");
         let Value::ByteChunks(chunks) = decoded.parameters.into_iter().next().unwrap() else {
-            panic!("expected ByteChunks parameter");
+            panic!("expected bytes parameter");
         };
 
         assert_eq!(chunks.len(), 1);
@@ -289,7 +289,10 @@ mod tests {
         use core::pin::pin;
         use core::task::{Context, Poll, Waker};
 
-        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCallType, OutgoingCall,
+        };
+        use hyperlight_common::flatbuffer_wrappers::function_types::{ValueRef, smallvec};
         use hyperlight_common::stream;
 
         let mut host = mux(Side::Host);
@@ -311,9 +314,11 @@ mod tests {
             Poll::Ready(Ok(large_data.len()))
         );
 
-        let call = FunctionCall::new(
-            "read".into(),
-            (small, large).into_value(),
+        let args = [ValueRef::StreamReader; 2];
+        let call = OutgoingCall::new(
+            "read",
+            &args,
+            smallvec![small, large],
             FunctionCallType::Guest,
             &[],
         );

@@ -31,7 +31,7 @@ use self::media_types::{
 };
 pub(super) use self::media_types::{
     MT_CONFIG_CURRENT, MT_CONFIG_V1, MT_CONFIG_V2, MT_CONFIG_V3, MT_CONFIG_V4, MT_CONFIG_V5,
-    MT_CONFIG_V6, MT_CONFIG_V7, MT_CONFIG_V8, MT_SNAPSHOT_CURRENT, MT_SNAPSHOT_V2,
+    MT_CONFIG_V6, MT_CONFIG_V7, MT_CONFIG_V8, MT_CONFIG_V9, MT_SNAPSHOT_CURRENT, MT_SNAPSHOT_V2,
     SNAPSHOT_ABI_VERSION,
 };
 use self::reference::{OciDigest, OciReference, OciTag};
@@ -798,7 +798,7 @@ impl Snapshot {
     /// let tag = OciTag::new("latest")?;
     /// let snapshot = Arc::new(Snapshot::load("./guest_snapshot", tag)?);
     /// let mut sandbox = SandboxBuilder::from_snapshot(snapshot).build()?;
-    /// let result: String = sandbox.call("Echo", "hello".to_string())?;
+    /// let result: String = sandbox.call("Echo", "hello")?;
     /// # Ok(())
     /// # }
     /// ```
@@ -895,9 +895,9 @@ impl Snapshot {
         // Loader dispatch on config media type.
         let cfg_media = cfg_desc.media_type().to_string();
         match cfg_media.as_str() {
-            MT_CONFIG_V8 => {}
+            MT_CONFIG_V9 => {}
             MT_CONFIG_V1 | MT_CONFIG_V2 | MT_CONFIG_V3 | MT_CONFIG_V4 | MT_CONFIG_V5
-            | MT_CONFIG_V6 | MT_CONFIG_V7 => {
+            | MT_CONFIG_V6 | MT_CONFIG_V7 | MT_CONFIG_V8 => {
                 return Err(crate::new_error!(
                     "snapshot config media type {:?} is incompatible with current config schema {:?}",
                     cfg_media,
@@ -908,7 +908,7 @@ impl Snapshot {
                 return Err(crate::new_error!(
                     "unexpected config media type {:?} (supported: {:?})",
                     other,
-                    MT_CONFIG_V8
+                    MT_CONFIG_V9
                 ));
             }
         }
