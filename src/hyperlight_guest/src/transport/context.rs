@@ -7,8 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::Range;
 use core::result;
-#[cfg(feature = "async-calls")]
-use core::task::{Poll, Waker};
+use core::task::Waker;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
@@ -117,9 +116,11 @@ pub struct GuestContext {
     mbx_gva: u64,
     /// Correlation ID assigned to the next host-function request.
     next_cid: u32,
-    /// Async host calls whose results guest tasks await.
+    /// Async host calls whose results have not arrived.
     #[cfg(feature = "async-calls")]
     host_calls: HostCalls,
+    /// Wakers of finished host calls. [`with_ctx`](super::with_ctx) wakes them after its borrow.
+    pub(crate) wakes: Vec<Waker>,
     /// Last activity published on G2H.
     last_status: StatusFlags,
     /// Stream state of the session. Function calls and results move readers through it.
@@ -182,6 +183,7 @@ impl GuestContext {
             // The host poisons the sandbox above the same limit.
             #[cfg(feature = "async-calls")]
             host_calls: HostCalls::new(usize::from(g2h.layout.desc_table_len())),
+            wakes: Vec::new(),
             last_status: StatusFlags::empty(),
             mux: Mux::new(Side::Guest, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
@@ -341,20 +343,7 @@ impl GuestContext {
 
         pending.settle(res).with_context(|| "G2H async call")?;
 
-        self.host_calls.insert(cid);
-        Ok(HostCall::new(cid))
-    }
-
-    /// Take the result of async host call `cid`, or wake `waker` when it arrives.
-    #[cfg(feature = "async-calls")]
-    pub(crate) fn poll_host_call(&mut self, cid: u32, waker: &Waker) -> Poll<FunctionCallResult> {
-        self.host_calls.poll(cid, waker)
-    }
-
-    /// Discard the result of async host call `cid`, now or when it arrives.
-    #[cfg(feature = "async-calls")]
-    pub(crate) fn discard_host_result(&mut self, cid: u32) {
-        self.host_calls.discard(cid);
+        Ok(self.host_calls.insert(cid))
     }
 
     /// Receive every message of the H2G batch and return its calls in order. A batch without
@@ -362,7 +351,8 @@ impl GuestContext {
     ///
     /// Stream records and results apply before any handler runs. External `ByteChunks` retain
     /// their owner-backed H2G slots. Contiguous `VecBytes` values copy directly into their final
-    /// `Vec<u8>`. Results of async host calls wake the tasks that await them.
+    /// `Vec<u8>`. Results of async host calls wake their tasks once
+    /// [`with_ctx`](super::with_ctx) ends its borrow.
     pub fn recv_h2g_dispatch(&mut self) -> Result<Vec<DispatchAction>> {
         self.g2h_producer
             .reclaim()
@@ -408,7 +398,8 @@ impl GuestContext {
         self.host_calls.check_result(header.cid)?;
 
         let result = codec::decode_result(header.control_len, payload, &mut self.mux)?;
-        self.host_calls.complete(header.cid, result);
+        let waker = self.host_calls.complete(header.cid, result);
+        self.wakes.extend(waker);
 
         Ok(())
     }

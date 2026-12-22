@@ -31,7 +31,7 @@ const INITIALIZED: u8 = 1;
 static INIT_STATE: AtomicU8 = AtomicU8::new(UNINITIALIZED);
 static GLOBAL_CONTEXT: SyncWrap<RefCell<Option<GuestContext>>> = SyncWrap(RefCell::new(None));
 
-/// A static's value, shared without synchronization.
+/// A value shared without synchronization.
 pub(crate) struct SyncWrap<T>(pub(crate) T);
 
 // SAFETY: Hyperlight guests have one vCPU and serialize guest entry.
@@ -44,13 +44,27 @@ pub fn is_initialized() -> bool {
 
 /// Run a closure with the global virtqueue context.
 ///
+/// Tasks whose host calls finish in the closure wake after the borrow, since a waker can use the
+/// context.
+///
 /// # Panics
 ///
 /// Panics if the context is uninitialized or already borrowed.
 pub fn with_ctx<R>(f: impl FnOnce(&mut GuestContext) -> R) -> R {
     assert!(is_initialized(), "transport context not initialized");
-    let mut ctx = GLOBAL_CONTEXT.0.borrow_mut();
-    f(ctx.as_mut().expect("transport context missing"))
+
+    let (out, wakes) = {
+        let mut ctx = GLOBAL_CONTEXT.0.borrow_mut();
+        let ctx = ctx.as_mut().expect("transport context missing");
+
+        (f(ctx), core::mem::take(&mut ctx.wakes))
+    };
+
+    for waker in wakes {
+        waker.wake();
+    }
+
+    out
 }
 
 /// Install the global transport context.

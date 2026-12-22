@@ -165,7 +165,7 @@ mod tests {
 
     use super::initialize_sandbox;
     use crate::hypervisor::hyperlight_vm::{HyperlightVmError, InitializeError};
-    use crate::sandbox::dispatch::DispatchError;
+    use crate::sandbox::session::DispatchError;
     use crate::sandbox::snapshot::Snapshot;
     use crate::sandbox::uninitialized::GuestBinary;
     use crate::{HyperlightError, Result, SandboxBuilder, UninitializedSandbox};

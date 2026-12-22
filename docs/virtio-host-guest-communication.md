@@ -470,11 +470,10 @@ waits only for the messages queued before it. The guest reads results
 anywhere in a batch and rejects unknown or repeated IDs.
 
 The G2H queue size caps outstanding host calls. The guest counts a call until
-its future takes the result, or until the result of a dropped call arrives.
-It fails a call over the cap at once and never reuses the ID of an
-outstanding call. The host poisons the sandbox on ID zero, a reused ID or a
-call over the cap. Error replies would let a guest grow host memory without
-bound.
+its result arrives, even if its future drops first. It fails a call over the
+cap at once and never reuses the ID of an outstanding call. The host poisons
+the sandbox on ID zero, a reused ID or a call over the cap. Error replies
+would let a guest grow host memory without bound.
 
 A result that cannot transfer its readers, fails to encode or exceeds the H2G
 capacity becomes a host function error. An error that cannot be sent poisons
@@ -708,6 +707,6 @@ and VIRTIO feature negotiation are not supported.
 * Arena layout: [`src/hyperlight_common/src/layout.rs`](../src/hyperlight_common/src/layout.rs)
 * Guest transport: [`src/hyperlight_guest/src/transport`](../src/hyperlight_guest/src/transport)
 * Guest initialization: [`src/hyperlight_guest_bin/src/transport.rs`](../src/hyperlight_guest_bin/src/transport.rs)
-* Host G2H dispatch: [`src/hyperlight_host/src/sandbox/dispatch.rs`](../src/hyperlight_host/src/sandbox/dispatch.rs)
+* Host session, G2H dispatch and H2G writes: [`src/hyperlight_host/src/sandbox/session`](../src/hyperlight_host/src/sandbox/session)
 * Host runtime transport: [`src/hyperlight_host/src/mem/mgr.rs`](../src/hyperlight_host/src/mem/mgr.rs)
 * Host validation and snapshots: [`src/hyperlight_host/src/mem/virtq`](../src/hyperlight_host/src/mem/virtq)

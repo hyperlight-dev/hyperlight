@@ -4,14 +4,15 @@
 //! Async host calls, which guest tasks await across turns.
 
 use alloc::collections::BTreeMap;
-use alloc::collections::btree_map::Entry;
+use alloc::sync::{Arc, Weak};
+use core::cell::Cell;
 use core::pin::Pin;
-use core::task::{Context, Poll, Waker, ready};
+use core::task::{Context, Poll, Waker};
 
 use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
 
-use super::with_ctx;
-use crate::bail;
+use super::SyncWrap;
+use crate::ensure;
 use crate::error::Result;
 
 /// A started async host call. Await it in a guest task for the function's result.
@@ -20,57 +21,45 @@ use crate::error::Result;
 /// Dropping the call before then discards its result, though the function still runs.
 #[must_use = "dropping a host call discards its result"]
 pub struct HostCall {
-    /// The call's correlation ID, until the future returns its result.
-    cid: Option<u32>,
+    /// The call owns its state, so polling or dropping it never borrows the transport context.
+    /// `Arc` and `SyncWrap` keep it `Send`, which some executors require.
+    state: Arc<SyncWrap<State>>,
 }
 
-impl HostCall {
-    /// Await the result of call `cid`, which the guest just sent.
-    pub(crate) fn new(cid: u32) -> Self {
-        Self { cid: Some(cid) }
-    }
+/// The state of one async host call.
+#[derive(Default)]
+struct State {
+    /// The result, from its arrival until the future takes it.
+    result: Cell<Option<FunctionCallResult>>,
+    /// The future's latest waker, until the result arrives.
+    waker: Cell<Option<Waker>>,
 }
 
 impl Future for HostCall {
     type Output = Result<Values>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let cid = self.cid.expect("host call polled after completion");
-        let result = ready!(with_ctx(|ctx| ctx.poll_host_call(cid, cx.waker())));
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let state = &self.state.0;
 
-        self.cid = None;
+        let Some(result) = state.result.take() else {
+            state.waker.set(Some(cx.waker().clone()));
+            return Poll::Pending;
+        };
+
         Poll::Ready(Ok(result.into_inner()?))
     }
 }
 
-impl Drop for HostCall {
-    fn drop(&mut self) {
-        if let Some(cid) = self.cid {
-            with_ctx(|ctx| ctx.discard_host_result(cid));
-        }
-    }
-}
-
-/// The async host calls the guest started, by correlation ID.
+/// The async host calls whose results have not arrived, by correlation ID.
 ///
-/// Every call counts toward the limit until its future takes the result, or until the result of
-/// a discarded call arrives. So the guest never counts fewer calls than the host, which poisons
-/// the sandbox over the same limit.
+/// A call counts toward the limit until its result arrives, even if its future drops first. The
+/// host stops counting it when it sends the result. So the guest never counts fewer calls than
+/// the host, which poisons the sandbox over the same limit.
 pub(crate) struct HostCalls {
-    /// Each outstanding call's state.
-    calls: BTreeMap<u32, State>,
+    /// The state of each call, unless its future dropped.
+    calls: BTreeMap<u32, Weak<SyncWrap<State>>>,
     /// Most calls outstanding at once.
     limit: usize,
-}
-
-/// The state of one async host call.
-enum State {
-    /// The result has not arrived. Its arrival wakes the future's latest waker.
-    Waiting(Waker),
-    /// The result arrived before the future took it.
-    Done(FunctionCallResult),
-    /// The future dropped before the result arrived, so the result drops on arrival.
-    Discarded,
 }
 
 impl HostCalls {
@@ -97,64 +86,37 @@ impl HostCalls {
         cid
     }
 
-    /// Track call `cid`, which the guest just sent.
-    pub(crate) fn insert(&mut self, cid: u32) {
-        self.calls
-            .insert(cid, State::Waiting(Waker::noop().clone()));
+    /// Track call `cid`, which the guest just sent, and return its future.
+    pub(crate) fn insert(&mut self, cid: u32) -> HostCall {
+        let state = Arc::new(SyncWrap(State::default()));
+        self.calls.insert(cid, Arc::downgrade(&state));
+
+        HostCall { state }
     }
 
     /// Check that call `cid` awaits a result, before decoding can transfer its readers.
     pub(crate) fn check_result(&self, cid: u32) -> Result<()> {
-        match self.calls.get(&cid) {
-            Some(State::Waiting(_) | State::Discarded) => Ok(()),
-            Some(State::Done(_)) => bail!("H2G has more than one result for host call {cid}"),
-            None => bail!("H2G has a result for unknown host call {cid}"),
-        }
+        ensure!(
+            self.calls.contains_key(&cid),
+            "H2G has a result for unknown host call {cid}"
+        );
+
+        Ok(())
     }
 
-    /// Store the result of call `cid`, which [`Self::check_result`] accepted, and wake its
-    /// future. A discarded call drops the result, which closes the readers it transfers.
-    pub(crate) fn complete(&mut self, cid: u32, result: FunctionCallResult) {
-        if let Some(State::Waiting(waker)) = self.calls.insert(cid, State::Done(result)) {
-            waker.wake();
-        } else {
-            self.calls.remove(&cid);
-        }
-    }
+    /// Give the future of call `cid` its result, and return the waker to wake outside the
+    /// transport borrow. Without a future the result drops, which closes the readers it
+    /// transfers.
+    pub(crate) fn complete(&mut self, cid: u32, result: FunctionCallResult) -> Option<Waker> {
+        let state = self.calls.remove(&cid)?.upgrade()?;
 
-    /// Take the result of call `cid`, or wake `waker` when it arrives.
-    pub(crate) fn poll(&mut self, cid: u32, waker: &Waker) -> Poll<FunctionCallResult> {
-        let Entry::Occupied(mut entry) = self.calls.entry(cid) else {
-            unreachable!("host call {cid} is not outstanding");
-        };
-
-        if let State::Waiting(latest) = entry.get_mut() {
-            latest.clone_from(waker);
-            return Poll::Pending;
-        }
-
-        let State::Done(result) = entry.remove() else {
-            unreachable!("host call {cid} was discarded");
-        };
-
-        Poll::Ready(result)
-    }
-
-    /// Discard the result of call `cid`, now or when it arrives.
-    pub(crate) fn discard(&mut self, cid: u32) {
-        match self.calls.get_mut(&cid) {
-            Some(State::Done(_)) => {
-                self.calls.remove(&cid);
-            }
-            Some(state) => *state = State::Discarded,
-            None => {}
-        }
+        state.0.result.set(Some(result));
+        state.0.waker.take()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -186,24 +148,33 @@ mod tests {
         FunctionCallResult::new(Ok(value.into_value()))
     }
 
+    fn poll(call: &mut HostCall, wakes: &Arc<WakeCount>) -> Poll<Result<Values>> {
+        let waker = Waker::from(Arc::clone(wakes));
+        Pin::new(call).poll(&mut Context::from_waker(&waker))
+    }
+
+    /// The value of a call whose result arrived.
+    fn take(mut call: HostCall) -> Value {
+        let Poll::Ready(values) = poll(&mut call, &WakeCount::new()) else {
+            panic!("expected the result");
+        };
+
+        values.unwrap().remove(0)
+    }
+
     #[test]
     fn a_result_wakes_the_waiting_call() {
         let mut calls = HostCalls::new(4);
         let wakes = WakeCount::new();
-        let waker = Waker::from(Arc::clone(&wakes));
 
-        calls.insert(7);
-        assert!(calls.poll(7, &waker).is_pending());
+        let mut call = calls.insert(7);
+        assert!(poll(&mut call, &wakes).is_pending());
 
         calls.check_result(7).unwrap();
-        calls.complete(7, result(17));
+        calls.complete(7, result(17)).unwrap().wake();
+
         assert_eq!(wakes.get(), 1);
-
-        let Poll::Ready(result) = calls.poll(7, &waker) else {
-            panic!("expected the result");
-        };
-
-        assert_eq!(result.into_inner().unwrap().as_slice(), [Value::UInt(17)]);
+        assert_eq!(take(call), Value::UInt(17));
     }
 
     #[test]
@@ -212,70 +183,63 @@ mod tests {
         let first = WakeCount::new();
         let latest = WakeCount::new();
 
-        calls.insert(7);
-        assert!(calls.poll(7, &Waker::from(Arc::clone(&first))).is_pending());
-        assert!(
-            calls
-                .poll(7, &Waker::from(Arc::clone(&latest)))
-                .is_pending()
-        );
+        let mut call = calls.insert(7);
+        assert!(poll(&mut call, &first).is_pending());
+        assert!(poll(&mut call, &latest).is_pending());
 
-        calls.complete(7, result(17));
+        calls.complete(7, result(17)).unwrap().wake();
+
         assert_eq!(first.get(), 0);
         assert_eq!(latest.get(), 1);
     }
 
     #[test]
-    fn taking_a_result_frees_the_call() {
-        let mut calls = HostCalls::new(1);
+    fn a_result_can_arrive_before_the_first_poll() {
+        let mut calls = HostCalls::new(4);
+        let call = calls.insert(7);
 
-        calls.insert(7);
-        calls.complete(7, result(17));
-        assert!(calls.is_full());
-
-        assert!(calls.poll(7, Waker::noop()).is_ready());
-        assert!(!calls.is_full());
-        assert!(calls.check_result(7).is_err());
+        assert!(calls.complete(7, result(17)).is_none());
+        assert_eq!(take(call), Value::UInt(17));
     }
 
     #[test]
-    fn a_discarded_call_counts_until_its_result_arrives() {
+    fn a_call_counts_until_its_result_arrives() {
+        let mut calls = HostCalls::new(2);
+
+        let _first = calls.insert(1);
+        assert!(!calls.is_full());
+
+        let _second = calls.insert(2);
+        assert!(calls.is_full());
+
+        calls.complete(1, result(17));
+        assert!(!calls.is_full());
+    }
+
+    #[test]
+    fn a_dropped_call_counts_until_its_result_arrives() {
         let mut calls = HostCalls::new(1);
 
-        calls.insert(7);
-        calls.discard(7);
+        drop(calls.insert(7));
         assert!(calls.is_full());
 
         calls.check_result(7).unwrap();
-        calls.complete(7, result(17));
+        assert!(calls.complete(7, result(17)).is_none());
         assert!(!calls.is_full());
-        assert!(calls.check_result(7).is_err());
     }
 
     #[test]
-    fn discarding_a_finished_call_frees_it() {
+    fn a_later_call_can_reuse_the_id_of_an_unread_result() {
         let mut calls = HostCalls::new(1);
 
-        calls.insert(7);
+        let first = calls.insert(7);
         calls.complete(7, result(17));
-        calls.discard(7);
 
-        assert!(!calls.is_full());
-        assert!(calls.check_result(7).is_err());
-    }
+        let second = calls.insert(7);
+        calls.complete(7, result(23));
 
-    #[test]
-    fn every_outstanding_call_counts_toward_the_limit() {
-        let mut calls = HostCalls::new(3);
-
-        calls.insert(1);
-        calls.insert(2);
-        calls.complete(2, result(17));
-        assert!(!calls.is_full());
-
-        calls.insert(3);
-        calls.discard(3);
-        assert!(calls.is_full());
+        assert_eq!(take(first), Value::UInt(17));
+        assert_eq!(take(second), Value::UInt(23));
     }
 
     #[test]
@@ -288,7 +252,7 @@ mod tests {
     fn a_second_result_fails() {
         let mut calls = HostCalls::new(4);
 
-        calls.insert(7);
+        let _call = calls.insert(7);
         calls.complete(7, result(17));
 
         assert!(calls.check_result(7).is_err());
@@ -298,8 +262,8 @@ mod tests {
     fn free_ids_skip_zero_and_outstanding_calls() {
         let mut calls = HostCalls::new(4);
 
-        calls.insert(u32::MAX);
-        calls.insert(1);
+        let _last = calls.insert(u32::MAX);
+        let _first = calls.insert(1);
 
         assert_eq!(calls.next_free(u32::MAX - 1), u32::MAX - 1);
         assert_eq!(calls.next_free(u32::MAX), 2);

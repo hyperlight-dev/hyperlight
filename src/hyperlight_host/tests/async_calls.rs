@@ -297,6 +297,50 @@ fn dropped_host_calls_run_and_free_their_slots() {
     assert_eq!(value.unwrap(), 3);
 }
 
+/// A failed start drops the calls before it while the guest still borrows its transport.
+#[test]
+fn host_calls_can_drop_inside_a_transport_borrow() {
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .guest_to_host_queue_size(2)
+            .host_function_async("HostEchoI32", |value: i32| async move { value })
+    });
+    let calls = sandbox.call_handle().unwrap();
+
+    let result = sandbox.call::<()>("StartHostEchoI32PastLimit", 1i32);
+
+    assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::GuestError, message))
+        if message.starts_with("Too many outstanding async host calls"));
+
+    // The next turn delivers both results, which the guest discards.
+    sandbox.block_on(calls.call::<()>("NoOp", ())).unwrap();
+
+    let value = sandbox.block_on(calls.call::<i32>("AwaitHostEchoI32", 3i32));
+
+    assert_eq!(value.unwrap(), 3);
+}
+
+/// The guest wakes the task after it releases its transport, so the waker can call the host.
+#[test]
+fn a_waker_can_call_the_host_when_a_result_arrives() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = wakes.clone();
+
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .host_function_async("HostEchoI32", |value: i32| async move { value })
+            .host_function("HostNoOp", move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            })
+    });
+    let calls = sandbox.call_handle().unwrap();
+
+    let value = sandbox.block_on(calls.call::<i32>("AwaitHostEchoI32WithCallingWaker", 7i32));
+
+    assert_eq!(value.unwrap(), 7);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+}
+
 /// A guest task cannot start more async host calls than G2H has descriptors.
 #[test]
 fn async_host_calls_are_capped_at_the_g2h_queue_size() {

@@ -14,6 +14,8 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::task::Wake;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::alloc::Layout;
@@ -39,6 +41,7 @@ use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::exit::{abort_with_code, abort_with_code_and_message};
 use hyperlight_guest::future::{self, FutureReader};
 use hyperlight_guest::stream::{self, StreamError, StreamReader, StreamWriter};
+use hyperlight_guest::transport::with_ctx;
 #[cfg(target_arch = "x86_64")]
 use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
@@ -1009,6 +1012,45 @@ fn drop_host_echo_i32(v: i32) -> Result<()> {
         Poll::Ready(result) => result.map(|_| ()),
         Poll::Pending => Ok(()),
     }
+}
+
+/// Start async calls of the host function `HostEchoI32` until the limit rejects one. The error
+/// drops the started calls inside the transport borrow.
+#[guest_function("StartHostEchoI32PastLimit")]
+fn start_host_echo_i32_past_limit(v: i32) -> Result<()> {
+    with_ctx(|ctx| {
+        let mut calls = Vec::new();
+
+        loop {
+            let args = smallvec![Value::Int(v)];
+            calls.push(ctx.start_host_call("HostEchoI32", args, &[ValueType::Int])?);
+        }
+    })
+}
+
+/// Calls the host function `HostNoOp`, then wakes the task.
+struct CallingWaker(Waker);
+
+impl Wake for CallingWaker {
+    fn wake(self: Arc<Self>) {
+        host_noop().unwrap();
+        self.0.wake_by_ref();
+    }
+}
+
+/// Await the host function `HostEchoI32` with a [`CallingWaker`].
+#[guest_function("AwaitHostEchoI32WithCallingWaker")]
+async fn await_host_echo_i32_with_calling_waker(v: i32) -> Result<i32> {
+    let mut call = pin!(host_echo_i32_async(v));
+
+    core::future::poll_fn(|cx| {
+        let waker = Waker::from(Arc::new(CallingWaker(cx.waker().clone())));
+        // `core::task::Context`, since the exception handler's `Context` is in scope.
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        call.as_mut().poll(&mut cx)
+    })
+    .await
 }
 
 #[guest_function("ConvertHostReturnWithHostCall")]

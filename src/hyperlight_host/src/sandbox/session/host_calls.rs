@@ -51,11 +51,6 @@ impl HostCalls {
             false
         });
     }
-
-    /// Drop every call.
-    pub(crate) fn clear(&mut self) {
-        self.calls.clear();
-    }
 }
 
 /// Host function errors reach the guest as guest errors, like synchronous host calls.
@@ -141,26 +136,5 @@ mod tests {
         let error = result.into_inner().unwrap_err();
         assert_eq!(error.code, ErrorCode::HostFunctionError);
         assert!(error.message.contains("boom"), "{}", error.message);
-    }
-
-    #[test]
-    fn clear_drops_calls() {
-        let (held, mut dropped) = oneshot::channel::<()>();
-        let mut calls = HostCalls::default();
-
-        calls.insert(
-            1,
-            Box::pin(async move {
-                let _held = held;
-                pending::<()>().await;
-                Ok::<_, HyperlightError>(Values::new())
-            }),
-        );
-
-        assert!(poll(&mut calls).is_empty());
-        calls.clear();
-
-        assert!(calls.is_empty());
-        assert_eq!(dropped.try_recv(), Err(oneshot::Canceled));
     }
 }

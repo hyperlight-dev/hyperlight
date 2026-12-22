@@ -5,7 +5,6 @@
 pub mod builder;
 /// Configuration needed to establish a sandbox.
 pub mod config;
-pub(crate) mod dispatch;
 /// Host-side file mapping preparation for `map_file_cow`.
 pub(crate) mod file_mapping;
 /// Functionality for reading, but not modifying host functions
@@ -21,6 +20,7 @@ pub mod initialized_multi_use {
     pub use super::initialized::{PtRootFinder, Sandbox, SandboxStatus};
 }
 pub(crate) mod outb;
+pub(crate) mod session;
 /// Functionality for creating uninitialized sandboxes, manipulating them,
 /// and converting them to initialized sandboxes.
 pub mod uninitialized;
@@ -33,10 +33,6 @@ pub mod snapshot;
 
 /// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 mod callable;
-#[cfg(feature = "async-calls")]
-pub(crate) mod guest_calls;
-#[cfg(feature = "async-calls")]
-mod host_calls;
 
 /// Module for tracing guest execution
 #[cfg(feature = "trace_guest")]
@@ -51,13 +47,13 @@ pub use config::QueueConfig;
 /// Re-export for `SandboxConfiguration` type
 #[allow(deprecated)]
 pub use config::SandboxConfiguration;
-#[cfg(feature = "async-calls")]
-pub use guest_calls::CallHandle;
 /// Re-export for the deprecated `MultiUseSandbox` name
 #[allow(deprecated)]
 pub use initialized::MultiUseSandbox;
 /// Re-export for the `Sandbox` type
 pub use initialized::{PtRootFinder, Sandbox, SandboxStatus, SnapshotMemoryReader};
+#[cfg(feature = "async-calls")]
+pub use session::CallHandle;
 /// Re-export for `GuestBinary` type
 pub use uninitialized::GuestBinary;
 /// Re-export for `UninitializedSandbox` type

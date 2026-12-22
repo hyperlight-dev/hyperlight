@@ -32,10 +32,9 @@ pub(crate) struct QueuedGuestCall {
 pub(crate) struct GuestCalls {
     /// Allocated on the first call to [`Sandbox::call_handle`](crate::Sandbox::call_handle).
     queue: Option<CallQueue>,
-    /// Calls in the outbox hold their IDs until they are written or skipped. The timer records
+    /// A call reserves its ID from joining the outbox until the guest replies, even if the caller
+    /// drops. A call that a flush skips or fails to write releases it earlier. The timer records
     /// the call when it drops.
-    unsent: HashMap<u32, (ReplySender, GuestCallTimer)>,
-    /// A published call reserves its ID until the guest replies, even if the caller drops.
     replies: HashMap<u32, (ReplySender, GuestCallTimer)>,
 }
 
@@ -61,44 +60,24 @@ impl GuestCalls {
         }
     }
 
-    /// Whether an unsent or published call holds `cid`.
+    /// Whether an outstanding call holds `cid`.
     pub(crate) fn contains(&self, cid: u32) -> bool {
-        self.unsent.contains_key(&cid) || self.replies.contains_key(&cid)
+        self.replies.contains_key(&cid)
     }
 
     /// Queued calls do not count until they join the outbox.
     pub(crate) fn is_empty(&self) -> bool {
-        self.unsent.is_empty() && self.replies.is_empty()
+        self.replies.is_empty()
     }
 
     /// Track a call that joins the outbox. The caller checks that `cid` is free.
-    pub(crate) fn insert_unsent(&mut self, cid: u32, reply: ReplySender, timer: GuestCallTimer) {
-        self.unsent.insert(cid, (reply, timer));
-    }
-
-    /// Release the ID of unsent call `cid` and return its reply sender and timer. Returns `None`
-    /// when the caller dropped its future, so the call can be skipped.
-    pub(crate) fn take_unsent(&mut self, cid: u32) -> Option<(ReplySender, GuestCallTimer)> {
-        self.unsent
-            .remove(&cid)
-            .filter(|(reply, _)| !reply.is_canceled())
-    }
-
-    /// Track a published call. The caller checks that `cid` is free.
     pub(crate) fn insert(&mut self, cid: u32, reply: ReplySender, timer: GuestCallTimer) {
         self.replies.insert(cid, (reply, timer));
     }
 
-    /// Release the ID of published call `cid` and return its reply sender and timer.
+    /// Release the ID of call `cid` and return its reply sender and timer.
     pub(crate) fn remove(&mut self, cid: u32) -> Option<(ReplySender, GuestCallTimer)> {
         self.replies.remove(&cid)
-    }
-
-    /// Close every handle and fail every queued, unsent or published call.
-    pub(crate) fn clear(&mut self) {
-        self.queue = None;
-        self.unsent.clear();
-        self.replies.clear();
     }
 }
 
