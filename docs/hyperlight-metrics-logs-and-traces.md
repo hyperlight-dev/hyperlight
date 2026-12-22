@@ -20,7 +20,7 @@ The following metrics are provided and are enabled by default:
 The following metrics are provided but are disabled by default:
 
 * `guest_call_duration_seconds` - Histogram that tracks the execution time of guest functions in seconds by function name. The histogram also tracks the number of calls to each function. An async call is timed from when the host starts it until it ends, including the time it waits.
-* `host_call_duration_seconds` - Histogram that tracks the execution time of host functions in seconds by function name. The histogram also tracks the number of calls to each function.
+* `host_call_duration_seconds` - Histogram that tracks the execution time of host functions in seconds by function name. The histogram also tracks the number of calls to each function. A call to an async host function is timed from when the host starts it until it ends, including the time it waits.
 
 The rationale for disabling the function call metrics by default is that:
 * A Hyperlight host may wish to provide its own metrics for function calls.

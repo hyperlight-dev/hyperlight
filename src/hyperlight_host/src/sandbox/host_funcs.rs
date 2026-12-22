@@ -177,7 +177,7 @@ impl FunctionRegistry {
     #[cfg(feature = "async-calls")]
     pub(crate) fn start_host_function(&self, name: &str, args: Values) -> HostFuture {
         match self.functions_map.get(name) {
-            Some(entry) => entry.function.start(args),
+            Some(entry) => entry.function.start(name, args),
             None => Box::pin(ready(Err(HostFunctionNotFound(name.to_string())))),
         }
     }

@@ -12,6 +12,8 @@ use hyperlight_common::for_each_tuple;
 use hyperlight_common::func::{Error as FuncError, Function, ResultType};
 
 use super::ValueTuple;
+#[cfg(feature = "async-calls")]
+use crate::metrics::{maybe_time_and_emit_async_host_call, maybe_time_and_emit_host_call};
 #[allow(deprecated)]
 use crate::sandbox::UninitializedSandbox;
 use crate::sandbox::host_funcs::FunctionEntry;
@@ -233,11 +235,19 @@ impl TypeErasedHostFunction {
 
     /// Start an async call. A sync function runs to completion here. Its result, like a failed
     /// start, is a ready future.
+    ///
+    /// The call's duration is recorded under `name`. For a sync function, it excludes the wait
+    /// until the result is polled.
     #[cfg(feature = "async-calls")]
-    pub(crate) fn start(&self, args: Values) -> HostFuture {
+    pub(crate) fn start(&self, name: &str, args: Values) -> HostFuture {
         match self {
-            Self::Sync(func) => Box::pin(ready(func(args))),
-            Self::Async(start) => start(args).unwrap_or_else(|err| Box::pin(ready(Err(err)))),
+            Self::Sync(func) => {
+                let result = maybe_time_and_emit_host_call(name, || func(args));
+                Box::pin(ready(result))
+            }
+            Self::Async(start) => maybe_time_and_emit_async_host_call(name, || {
+                start(args).unwrap_or_else(|err| Box::pin(ready(Err(err))))
+            }),
         }
     }
 }
@@ -368,11 +378,29 @@ pub(crate) fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
 #[cfg(all(test, feature = "async-calls"))]
 mod tests {
     use std::assert_matches;
+    #[cfg(feature = "function_call_metrics")]
+    use std::future::pending;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::HostFunction;
-    use crate::HyperlightError;
+    #[cfg(feature = "function_call_metrics")]
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+
+    use super::*;
+
+    /// The number of durations recorded since the last snapshot.
+    #[cfg(feature = "function_call_metrics")]
+    fn new_durations(snapshotter: &Snapshotter) -> usize {
+        let metrics = snapshotter.snapshot().into_vec();
+
+        metrics
+            .into_iter()
+            .map(|(.., value)| match value {
+                DebugValue::Histogram(samples) => samples.len(),
+                _ => 0,
+            })
+            .sum()
+    }
 
     #[test]
     fn a_synchronous_call_does_not_start_an_async_function() {
@@ -389,5 +417,37 @@ mod tests {
             Err(HyperlightError::Error(message)) if message.contains("requires an async call")
         );
         assert!(!started.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "function_call_metrics")]
+    #[test]
+    fn a_synchronous_function_records_its_duration_before_the_first_poll() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let func = TypeErasedHostFunction::from(HostFunction::from(|value: i32| value));
+
+        metrics::with_local_recorder(&recorder, || {
+            let result = func.start("Echo", 1i32.into_value());
+            assert_eq!(new_durations(&snapshotter), 1);
+
+            drop(result);
+            assert_eq!(new_durations(&snapshotter), 0);
+        });
+    }
+
+    #[cfg(feature = "function_call_metrics")]
+    #[test]
+    fn an_async_function_records_its_duration_when_dropped() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let func = TypeErasedHostFunction::from(HostFunction::new_async(pending::<i32>));
+
+        metrics::with_local_recorder(&recorder, || {
+            let running = func.start("Wait", ().into_value());
+            assert_eq!(new_durations(&snapshotter), 0);
+
+            drop(running);
+            assert_eq!(new_durations(&snapshotter), 1);
+        });
     }
 }

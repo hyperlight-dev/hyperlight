@@ -4,6 +4,9 @@
 #[cfg(feature = "function_call_metrics")]
 use std::time::Instant;
 
+#[cfg(feature = "async-calls")]
+use crate::func::host_functions::HostFuture;
+
 // Counter metric that counter number of times a guest error occurred
 pub(crate) static METRIC_GUEST_ERROR: &str = "guest_errors_total";
 pub(crate) static METRIC_GUEST_ERROR_LABEL_CODE: &str = "code";
@@ -75,22 +78,65 @@ impl Drop for GuestCallTimer {
 ///
 /// If the feature is not enabled, the given closure is executed without any additional metrics being emitted,
 /// and the result of the closure is returned directly.
-pub(crate) fn maybe_time_and_emit_host_call<T, F: FnOnce() -> T>(
+pub(crate) fn maybe_time_and_emit_host_call<T, F: FnOnce() -> T>(name: &str, f: F) -> T {
+    let _timer = HostCallTimer::start(name);
+    f()
+}
+
+/// Like [`maybe_time_and_emit_host_call`], but the call runs until the future that `f` returns
+/// completes or drops.
+///
+/// Without the `function_call_metrics` feature, this returns the future as it is.
+#[cfg(feature = "async-calls")]
+pub(crate) fn maybe_time_and_emit_async_host_call<F: FnOnce() -> HostFuture>(
     #[allow(unused_variables)] name: &str,
     f: F,
-) -> T {
+) -> HostFuture {
     cfg_if::cfg_if! {
         if #[cfg(feature = "function_call_metrics")] {
-            let start = Instant::now();
-            let result = f();
-            let duration = start.elapsed();
+            let timer = HostCallTimer::start(name);
+            let future = f();
 
-            static LABEL_HOST_FUNC_NAME: &str = "function_name";
-            metrics::histogram!(METRIC_HOST_FUNC_DURATION, LABEL_HOST_FUNC_NAME => name.to_string()).record(duration);
-            result
+            Box::pin(async move {
+                let _timer = timer;
+                future.await
+            })
         } else {
             f()
         }
+    }
+}
+
+/// Records the duration of a host call when dropped, even if the call failed.
+/// Compiles to nothing without the `function_call_metrics` feature.
+struct HostCallTimer {
+    #[cfg(feature = "function_call_metrics")]
+    name: String,
+    #[cfg(feature = "function_call_metrics")]
+    start: Instant,
+}
+
+impl HostCallTimer {
+    /// Start timing a call to the host function `name`.
+    fn start(#[allow(unused_variables)] name: &str) -> Self {
+        Self {
+            #[cfg(feature = "function_call_metrics")]
+            name: name.to_string(),
+            #[cfg(feature = "function_call_metrics")]
+            start: Instant::now(),
+        }
+    }
+}
+
+#[cfg(feature = "function_call_metrics")]
+impl Drop for HostCallTimer {
+    fn drop(&mut self) {
+        let duration = self.start.elapsed();
+        let name = std::mem::take(&mut self.name);
+
+        static LABEL_HOST_FUNC_NAME: &str = "function_name";
+        metrics::histogram!(METRIC_HOST_FUNC_DURATION, LABEL_HOST_FUNC_NAME => name)
+            .record(duration);
     }
 }
 

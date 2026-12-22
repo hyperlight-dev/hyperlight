@@ -701,6 +701,24 @@ fn an_aborted_call_records_its_duration() {
     assert_matches!(durations, Some(DebugValue::Histogram(samples)) if samples.len() == 1);
 }
 
+#[cfg(feature = "function_call_metrics")]
+#[test]
+fn an_awaited_host_call_records_one_duration() {
+    let function = ("function_name", "HostEchoI32");
+
+    let durations = recorded("host_call_duration_seconds", function, || {
+        let mut sandbox = build_rust_sandbox(|builder| {
+            builder.host_function_async("HostEchoI32", |value: i32| async move { value })
+        });
+        let calls = sandbox.call_handle().unwrap();
+        let value = sandbox.block_on(calls.call::<i32>("AwaitHostEchoI32", 7i32));
+
+        assert_eq!(value.unwrap(), 7);
+    });
+
+    assert_matches!(durations, Some(DebugValue::Histogram(samples)) if samples.len() == 1);
+}
+
 /// Each call takes every H2G buffer, so the second waits in the outbox for the next turn.
 #[test]
 fn a_call_that_does_not_fit_waits_for_the_next_turn() {
