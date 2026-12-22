@@ -363,14 +363,11 @@ enum WalkNextLevelRequest<Op: TableReadOps, P: UpdateParent<Op>> {
     AlreadySeen(SpaceReferenceMapping),
 }
 fn walk_check_request_seen<Op: TableReadOps, P: UpdateParent<Op>>(
-    seen_pts: &Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>>,
+    seen_pts: &RefCell<BTreeMap<u64, SpaceReferenceMapping>>,
     space: SpaceId,
     depth: usize,
     rq: MapRequest<Op, P>,
 ) -> WalkNextLevelRequest<Op, P> {
-    let Some(seen_pts) = seen_pts else {
-        return WalkNextLevelRequest::WalkNextLevel(rq);
-    };
     match seen_pts.borrow_mut().entry(Op::to_phys(rq.table_base)) {
         Entry::Vacant(ve) => {
             ve.insert(SpaceReferenceMapping {
@@ -400,7 +397,7 @@ fn walk_next_level_table<Op: TableReadOps, P: UpdateParent<Op>>(
     x: WalkNextLevelResponse<Op, P>,
     next_depth: usize,
     space: SpaceId,
-    seen_pts: &Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>>,
+    seen_pts: &RefCell<BTreeMap<u64, SpaceReferenceMapping>>,
 ) -> Option<WalkNextLevelRequest<Op, P::ChildType>>
 where
     P::ChildType: UpdateParent<Op>,
@@ -506,26 +503,31 @@ pub unsafe fn virt_to_phys<'a, Op: TableReadOps + 'a>(
     address: u64,
     len: u64,
 ) -> impl Iterator<Item = Mapping> + 'a {
-    let roots = core::iter::once(op.as_ref().root_table());
-    unsafe {
-        internal_walk_va_spaces(op, roots, false, address, len)
-            .flat_map(|(_, mappings)| mappings)
-            .filter_map(|saw| match saw {
-                SpaceAwareMapping::ThisSpace(m) => Some(m),
-                // this is guaranteed to never actually happen, both since
-                // we only passed one root and since we passed do_dedup =
-                // false
-                SpaceAwareMapping::AnotherSpace(_) => None,
-            })
-    }
+    // The guest fault handler runs this on a small stack. The multi-space walk
+    // below needs much larger frames in debug builds.
+    let addr = address & ((1u64 << VA_BITS) - 1);
+    let vmin = addr & !((PAGE_SIZE as u64) - 1);
+    let vmax = core::cmp::min(addr + len, 1u64 << VA_BITS);
+
+    modify_ptes::<47, 39, Op, _>(MapRequest {
+        table_base: op.as_ref().root_table(),
+        vmin,
+        len: vmax.saturating_sub(vmin),
+        update_parent: UpdateParentNone {},
+    })
+    .filter_map(move |r| unsafe { require_table_exist(op.as_ref(), r) })
+    .flat_map(modify_ptes::<38, 30, Op, _>)
+    .filter_map(move |r| unsafe { require_table_exist(op.as_ref(), r) })
+    .flat_map(modify_ptes::<29, 21, Op, _>)
+    .filter_map(move |r| unsafe { require_table_exist(op.as_ref(), r) })
+    .flat_map(modify_ptes::<20, 12, Op, _>)
+    .filter_map(move |r| unsafe { read_final_level_descriptor(op.as_ref(), &r) })
 }
 
 #[allow(clippy::missing_safety_doc)]
 unsafe fn internal_walk_va_spaces<'a, Op: TableReadOps + 'a>(
     op: impl core::convert::AsRef<Op> + Copy + 'a,
     roots: impl Iterator<Item = Op::TableAddr> + 'a,
-    // todo - type magic could unify virt_to_phys and walk_va_spaces
-    do_dedup: bool,
     address: u64,
     len: u64,
 ) -> impl Iterator<
@@ -537,11 +539,7 @@ unsafe fn internal_walk_va_spaces<'a, Op: TableReadOps + 'a>(
     let addr = address & ((1u64 << VA_BITS) - 1);
     let vmin = addr & !((PAGE_SIZE as u64) - 1);
     let vmax = core::cmp::min(addr + len, 1u64 << VA_BITS);
-    let seen_pts: Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>> = if do_dedup {
-        Some(Rc::new(RefCell::new(BTreeMap::new())))
-    } else {
-        None
-    };
+    let seen_pts = Rc::new(RefCell::new(BTreeMap::new()));
     roots.into_iter().map(move |root| {
         let root_id = Op::to_phys(root);
         let root_req = walk_check_request_seen(
@@ -588,7 +586,7 @@ pub unsafe fn walk_va_spaces<Op: TableReadOps>(
     len: u64,
 ) -> Vec<(SpaceId, Vec<crate::vmem::SpaceAwareMapping>)> {
     unsafe {
-        internal_walk_va_spaces(&op, roots.iter().cloned(), true, address, len)
+        internal_walk_va_spaces(&op, roots.iter().cloned(), address, len)
             .map(|(id, mappings)| {
                 let mut collected = Vec::new();
                 for mapping in mappings {
