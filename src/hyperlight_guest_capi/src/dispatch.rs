@@ -178,7 +178,7 @@ pub unsafe extern "C" fn hl_post_host_function(function_call: &FfiFunctionCall) 
         .collect::<Vec<_>>();
     let parameters = arguments.iter().map(FfiArgument::as_parameter).collect();
 
-    transport::with_ctx(|ctx| ctx.post_host(name, parameters))
+    transport::with_ctx(|ctx| ctx.post_host(&name, parameters))
         .expect("Failed to post a host function call");
 }
 
