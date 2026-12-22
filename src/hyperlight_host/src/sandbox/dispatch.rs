@@ -254,15 +254,11 @@ fn recv_request(
     let resp_capacity = resp.capacity();
 
     // A reader that cannot transfer fails the call. Dropping the result closes it.
-    let mut pending = match PendingMessage::new_result(result, cid, mux) {
-        Ok(pending) => pending,
-        Err(err) => {
-            let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
-            let error = FunctionCallResult::new(Err(inner));
-
-            PendingMessage::new_result(error, cid, mux).map_err(GuestRequestError::write)?
-        }
-    };
+    let mut pending = PendingMessage::new_result_or_else(result, cid, mux, |err| {
+        let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
+        Ok(FunctionCallResult::new(Err(inner)))
+    })
+    .map_err(GuestRequestError::write)?;
 
     // Capacity is checked before writing, so an oversized result leaves the chain untouched.
     let published = {
@@ -355,14 +351,15 @@ fn check_one_way(message: &RecvMessage, reply: &G2hReply) -> Result<(), Dispatch
 
 #[cfg(test)]
 mod tests {
-    use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+    use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
+    use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
     use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
     use hyperlight_common::stream::{DEFAULT_WINDOW, Side};
     use hyperlight_common::transport::MsgHeader;
     use hyperlight_common::virtq::{BufferChainBuilder, MemOps, RingProducer};
 
     use super::*;
-    use crate::func::{Registerable, ValueTuple};
+    use crate::func::{Arguments, Registerable, ValueTuple};
     use crate::mem::mgr::tests::manager;
     use crate::mem::virtq::tests::TestCase;
     use crate::sandbox::initialized::{drain_after_halt, on_call_halt, on_wait};
@@ -409,12 +406,7 @@ mod tests {
     /// Pass the correlation ID to the callback so it can record call order.
     fn request(cid: u32) -> Vec<u8> {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            cid.into_value(),
-            FunctionCallType::Host,
-            &[],
-        );
+        let call = OutgoingCall::new("record", cid.into_parameters(), FunctionCallType::Host, &[]);
         encode(PendingMessage::new_call(call, cid, &mut guest).unwrap())
     }
 
@@ -537,12 +529,7 @@ mod tests {
     #[test]
     fn post_rejects_a_guest_target() {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            ().into_value(),
-            FunctionCallType::Guest,
-            &[],
-        );
+        let call = OutgoingCall::new("record", ().into_parameters(), FunctionCallType::Guest, &[]);
         let post = encode(PendingMessage::new_post(call, &mut guest).unwrap());
         let mut mgr = queued(&[(post, 0)]);
         let result = drain_after_halt(&mut mgr, &Mutex::default(), None);
@@ -553,9 +540,9 @@ mod tests {
     #[test]
     fn post_rejects_declared_return_types() {
         let mut guest = Mux::new(Side::Guest, DEFAULT_WINDOW);
-        let call = FunctionCall::new(
-            "record".into(),
-            ().into_value(),
+        let call = OutgoingCall::new(
+            "record",
+            ().into_parameters(),
             FunctionCallType::Host,
             i32::TYPES,
         );

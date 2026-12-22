@@ -67,7 +67,7 @@ unsafe extern "C" fn write(fd: c_int, buf: *const c_void, count: usize) -> isize
         unsafe { core::slice::from_raw_parts(buf as *const u8, count) }
     };
     let s = String::from_utf8_lossy(slice);
-    match call_host::<i32>("HostPrint", (s.into_owned(),)) {
+    match call_host::<i32>("HostPrint", s.as_ref()) {
         Ok(_) => count as isize,
         Err(_) => {
             set_errno(EIO);

@@ -8,11 +8,14 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::result;
 
-use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+use hyperlight_common::flatbuffer_wrappers::function_call::{
+    FunctionCall, FunctionCallType, OutgoingCall,
+};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueType, Values, max_result_len,
 };
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
+use hyperlight_common::func::Parameters;
 use hyperlight_common::layout::scratch_transport_end_gva;
 use hyperlight_common::outb::VmAction;
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -199,24 +202,40 @@ impl GuestContext {
     pub fn call_host_function(
         &mut self,
         function_name: &str,
-        parameters: Values,
+        mut parameters: Values,
         return_types: &[ValueType],
     ) -> Result<Values> {
-        let fc = FunctionCall::new(
-            function_name.into(),
+        self.send_call(OutgoingCall::from_values(
+            function_name,
+            &mut parameters,
+            FunctionCallType::Host,
+            return_types,
+        ))
+    }
+
+    /// Call a host function with borrowed arguments.
+    pub fn call_host(
+        &mut self,
+        function_name: &str,
+        parameters: Parameters<'_>,
+        return_types: &[ValueType],
+    ) -> Result<Values> {
+        self.send_call(OutgoingCall::new(
+            function_name,
             parameters,
             FunctionCallType::Host,
             return_types,
-        );
+        ))
+    }
 
+    fn send_call(&mut self, call: OutgoingCall<'_>) -> Result<Values> {
+        let reply_cap = ReplyCapacity::for_return_types(call.return_types());
         let cid = self.allocate_cid();
-        let pending = PendingMessage::new_call(fc, cid, &mut self.mux)
+        let pending = PendingMessage::new_call(call, cid, &mut self.mux)
             .with_context(|| "failed to prepare host function call")?;
         let message = pending
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode host function call")?;
-
-        let reply_cap = ReplyCapacity::for_return_types(return_types);
 
         // Submit once more after forcing the host to drain on backpressure.
         let mut res = Self::try_send(&mut self.g2h_producer, &message, reply_cap);
@@ -267,14 +286,30 @@ impl GuestContext {
 
     /// Queue a host call without reserving a reply or notifying the host.
     /// A full queue forces one drain before retrying.
-    pub fn post_host_function(&mut self, function_name: &str, parameters: Values) -> Result<()> {
-        let call = FunctionCall::new(
-            function_name.into(),
+    pub fn post_host_function(
+        &mut self,
+        function_name: &str,
+        mut parameters: Values,
+    ) -> Result<()> {
+        self.send_post(OutgoingCall::from_values(
+            function_name,
+            &mut parameters,
+            FunctionCallType::Host,
+            &[],
+        ))
+    }
+
+    /// Queue a host call with borrowed arguments and no reply.
+    pub fn post_host(&mut self, function_name: &str, parameters: Parameters<'_>) -> Result<()> {
+        self.send_post(OutgoingCall::new(
+            function_name,
             parameters,
             FunctionCallType::Host,
             &[],
-        );
+        ))
+    }
 
+    fn send_post(&mut self, call: OutgoingCall<'_>) -> Result<()> {
         let pending = PendingMessage::new_post(call, &mut self.mux)
             .with_context(|| "failed to prepare host function post")?;
 
@@ -290,8 +325,7 @@ impl GuestContext {
 
     /// Receive one host-to-guest dispatch action.
     ///
-    /// External `ByteChunks` retain their owner-backed H2G slots. Contiguous
-    /// `VecBytes` values copy directly into their final `Vec<u8>`.
+    /// External `ByteChunks` retain their owner-backed H2G slots.
     pub fn recv_h2g_dispatch(&mut self) -> Result<DispatchAction> {
         self.g2h_producer
             .reclaim()
@@ -951,7 +985,7 @@ mod tests {
 
     #[test]
     fn tuple_reply_with_bytes_takes_available_capacity() {
-        let cap = ReplyCapacity::for_return_types(&[ValueType::VecBytes, ValueType::UInt]);
+        let cap = ReplyCapacity::for_return_types(&[ValueType::ByteChunks, ValueType::UInt]);
         assert_matches!(cap, ReplyCapacity::Available);
     }
 

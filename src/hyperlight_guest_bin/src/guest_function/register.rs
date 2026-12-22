@@ -65,6 +65,8 @@ impl GuestFunctionRegister<GuestFunc> {
     }
 }
 
+/// Register a function with an explicit signature and call decoder.
+#[deprecated(note = "Use register_fn to derive the signature and decoder from a function.")]
 pub fn register_function(function_definition: GuestFunctionDefinition<GuestFunc>) {
     unsafe {
         // This is currently safe, because we are single threaded, but we
@@ -75,6 +77,7 @@ pub fn register_function(function_definition: GuestFunctionDefinition<GuestFunc>
     }
 }
 
+/// Register a function with its parameter and return types.
 pub fn register_fn<Output, Args>(
     name: impl Into<String>,
     f: impl AsGuestFunctionDefinition<Output, Args>,

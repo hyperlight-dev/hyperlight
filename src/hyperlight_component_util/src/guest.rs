@@ -38,14 +38,16 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             let result_decl = rtypes::emit_func_result(s, &ft.result);
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             let ret = format_ident!("ret");
-            let marshal = ft
+            let (marshal, arg_refs): (Vec<_>, Vec<_>) = ft
                 .params
                 .iter()
-                .map(|p| {
+                .enumerate()
+                .map(|(i, p)| {
+                    let arg_id = format_ident!("__hl_arg_{i}");
                     let me = emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty);
-                    quote! { args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#me)); }
+                    (quote! { let #arg_id = #me; }, quote! { #arg_id.as_slice() })
                 })
-                .collect::<Vec<_>>();
+                .unzip();
             let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
             let fnname = kebab_to_fn(ed.kebab_name);
             let n = match &fnname {
@@ -56,17 +58,19 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     ResourceItemName::Static(mn) => quote! { #mn },
                 },
             };
+            let concat_ret = ft
+                .result
+                .as_ref()
+                .map(|_| quote! { let #ret = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#ret); });
             let decl = quote! {
                 fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                    let mut args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
                     #(#marshal)*
-                    let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
+                    let #ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<::hyperlight_common::func::Bytes>>(
                         #hln,
-                        args,
-                        &[::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
-                    )
-                    .and_then(|values| ::core::result::Result::Ok(<::alloc::vec::Vec<u8> as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
+                        (#(#arg_refs,)*),
+                    );
                     let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
+                    #concat_ret
                     #[allow(clippy::unused_unit)]
                     #unmarshal
                 }
@@ -168,11 +172,20 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     panic!("resources exported from wasm not yet supported")
                 }
             };
-            let pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
+            assert!(
+                ft.params.len() <= 32,
+                "guest exports support at most 32 parameters"
+            );
+            let mut params = Vec::new();
             let (pds, pus) = ft.params.iter().enumerate()
                 .map(|(i, p)| {
-                    let id = kebab_to_var(p.name.name);
-                    let pd = quote! { let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#id) = &fc.parameters[#i] else { panic!("invariant violation: host passed non-VecBytes core hyperlight argument"); }; };
+                    let id = format_ident!("__hl_arg_{i}");
+                    params.push(quote! {
+                        #id: ::alloc::vec::Vec<::hyperlight_common::func::Bytes>
+                    });
+                    let pd = quote! {
+                        let #id = ::hyperlight_common::flatbuffer_wrappers::util::byte_chunks_to_bytes(&#id);
+                    };
                     let pu = emit_hl_unmarshal_param(s, id, &p.ty);
                     (pd, pu)
                 })
@@ -195,21 +208,17 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
             let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
             let trait_path = s.cur_trait_path();
             quote! {
-                fn #n<T: Guest>(fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                fn #n<T: Guest>(#(#params),*) -> ::alloc::vec::Vec<::hyperlight_common::func::Bytes> {
                     <T as Guest>::with_guest_state(|state| {
                         #(#pds)*
                         #(#get_instance)*
                         let #ret = #trait_path::#n(state, #(#pus,)*);
-                        ::core::result::Result::Ok(::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result)])
+                        ::alloc::vec![::hyperlight_common::func::Bytes::from(#marshal_result)]
                     })
                 }
-                ::hyperlight_guest_bin::guest_function::register::register_function(
-                    ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
-                        ::alloc::string::ToString::to_string(#fname),
-                        ::alloc::vec![#(#pts),*],
-                        ::alloc::vec![::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
-                        #n::<T>
-                    )
+                ::hyperlight_guest_bin::guest_function::register::register_fn(
+                    #fname,
+                    #n::<T>
                 );
             }
         }
@@ -298,9 +307,9 @@ fn emit_component<'a, 'b, 'c>(
                 quote! {
                     impl ::core::ops::Drop for #id {
                         fn drop(&mut self) {
-                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<u8>>(
+                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<::hyperlight_common::func::Bytes>>(
                                 #hln,
-                                (::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),),
+                                (&u32::to_le_bytes(self.rep),),
                             );
 
                             if let ::core::result::Result::Err(e) = ret {
@@ -378,7 +387,7 @@ pub fn emit_toplevel<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, n: &str, ct: &'c Comp
             fn with_guest_state<R, F: FnOnce(&mut Self) -> R>(f: F) -> R;
         }
         /// Register all guest functions.
-        pub fn hyperlight_guest_init<T: Guest>() {
+        pub fn hyperlight_guest_init<T: Guest + 'static>() {
             #tokens
         }
     });
