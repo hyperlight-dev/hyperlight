@@ -402,6 +402,14 @@ fn print_four_args_c_guest() {
     });
 }
 
+#[test]
+fn c_guest_receives_string_with_nul() {
+    with_c_sandbox(|mut sbox| {
+        let bytes: Vec<u8> = sbox.call("StringBytes", "ha\0lo".to_string()).unwrap();
+        assert_eq!(bytes, b"ha\0lo\0");
+    });
+}
+
 // Checks that guest can abort with a specific code.
 #[test]
 fn guest_abort() {

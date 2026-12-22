@@ -65,6 +65,14 @@ impl From<ValueType> for FfiValueType {
     }
 }
 
+/// May contain NUL. `data[len]` is NUL when Hyperlight made the string.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct FfiString {
+    pub data: *mut c_char,
+    pub len: usize,
+}
+
 /// The payload of a C value. An [`FfiValueType`] tag selects the initialized field.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -77,7 +85,7 @@ pub union FfiValue {
     pub Float: f32,
     pub Double: f64,
     pub Bool: bool,
-    pub String: *mut c_char,
+    pub String: FfiString,
     pub VecBytes: FfiVec,
     pub ByteChunks: FfiByteChunks,
 }

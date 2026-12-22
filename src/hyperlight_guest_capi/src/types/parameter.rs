@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use alloc::ffi::CString;
+use alloc::slice;
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::CStr;
 
 use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
 
-use crate::types::{FfiByteChunksOwner, FfiValue, FfiValueType, FfiVec};
+use crate::types::{FfiByteChunksOwner, FfiString, FfiValue, FfiValueType, FfiVec};
 
 /// An FFI view of a [`Value`].
 #[repr(C)]
@@ -22,7 +22,6 @@ pub struct FfiParameter {
 
 enum FfiParameterOwner {
     None,
-    String { _value: CString },
     VecBytes { _value: Vec<u8> },
     ByteChunks { _value: FfiByteChunksOwner },
 }
@@ -71,12 +70,17 @@ impl OwnedFfiParameter {
                 FfiParameterOwner::None,
             ),
             Value::String(v) => {
-                let value = CString::new(v.as_str()).expect("Unable to make CString from String");
-                let ptr = value.as_ptr().cast_mut();
+                let len = v.len();
+                let mut bytes = v.into_bytes();
+                bytes.push(0);
+                let view = FfiString {
+                    data: bytes.as_mut_ptr().cast(),
+                    len,
+                };
                 (
                     FfiValueType::String,
-                    FfiValue { String: ptr },
-                    FfiParameterOwner::String { _value: value },
+                    FfiValue { String: view },
+                    FfiParameterOwner::VecBytes { _value: bytes },
                 )
             }
             Value::VecBytes(mut v) => {
@@ -129,11 +133,17 @@ impl FfiParameter {
             FfiValueType::Float => Value::Float(unsafe { self.value.Float }),
             FfiValueType::Double => Value::Double(unsafe { self.value.Double }),
             FfiValueType::Bool => Value::Bool(unsafe { self.value.Bool }),
-            FfiValueType::String => Value::String(
-                unsafe { CStr::from_ptr(self.value.String) }
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            FfiValueType::String => {
+                // SAFETY: the tag is `String`.
+                let FfiString { data, len } = unsafe { self.value.String };
+                let bytes = if len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: required by the caller.
+                    unsafe { slice::from_raw_parts(data.cast::<u8>(), len) }
+                };
+                Value::String(String::from_utf8_lossy(bytes).into_owned())
+            }
             FfiValueType::VecBytes => Value::VecBytes(unsafe { self.value.VecBytes.copy_to_vec() }),
             FfiValueType::ByteChunks => {
                 // SAFETY: required by the caller.
