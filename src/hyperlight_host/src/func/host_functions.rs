@@ -176,10 +176,6 @@ where
 #[cfg(feature = "async-calls")]
 pub(crate) type HostFuture = Pin<Box<dyn Future<Output = Result<Values>> + Send + 'static>>;
 
-/// The error for a synchronous call or post to an async host function.
-#[cfg(feature = "async-calls")]
-const ASYNC_CALL_REQUIRED: &str = "Host function requires an async call";
-
 /// A host function with its argument and result types erased.
 pub(crate) enum TypeErasedHostFunction {
     Sync(Box<dyn Fn(Values) -> Result<Values> + Send + Sync + 'static>),
@@ -220,7 +216,7 @@ where
             Callback::Sync(func) => func.call(args),
 
             #[cfg(feature = "async-calls")]
-            Callback::Async(_) => Err(HyperlightError::Error(ASYNC_CALL_REQUIRED.into())),
+            Callback::Async(_) => Err(new_error!("Host function requires an async call")),
         }
     }
 }
@@ -231,7 +227,7 @@ impl TypeErasedHostFunction {
             Self::Sync(func) => func(args),
 
             #[cfg(feature = "async-calls")]
-            Self::Async(_) => Err(HyperlightError::Error(ASYNC_CALL_REQUIRED.into())),
+            Self::Async(_) => Err(new_error!("Host function requires an async call")),
         }
     }
 
@@ -375,7 +371,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{ASYNC_CALL_REQUIRED, HostFunction};
+    use super::HostFunction;
     use crate::HyperlightError;
 
     #[test]
@@ -390,7 +386,7 @@ mod tests {
 
         assert_matches!(
             func.call((1,)),
-            Err(HyperlightError::Error(message)) if message == ASYNC_CALL_REQUIRED
+            Err(HyperlightError::Error(message)) if message.contains("requires an async call")
         );
         assert!(!started.load(Ordering::Relaxed));
     }
