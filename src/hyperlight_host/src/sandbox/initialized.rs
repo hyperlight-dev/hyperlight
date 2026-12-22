@@ -3396,7 +3396,7 @@ mod tests {
     }
 
     /// A post and a result fill G2H before the result's reader transfer commits.
-    /// The guest must wait for space to report the pending records.
+    /// The guest must wait for space to send the pending records in the same turn.
     #[cfg(feature = "streams")]
     #[test]
     fn backpressure_after_a_result_preserves_the_returned_reader() {
@@ -3416,11 +3416,6 @@ mod tests {
         writer.write("hello".to_string()).unwrap();
         let done: FutureReader<()> = sandbox.call("PostFutureOnProgress", start).unwrap();
         let posted = recv.try_recv().unwrap();
-
-        let status = StatusFlags::READY | StatusFlags::ACTIVE;
-        assert_eq!(sandbox.mem_mgr.guest_status, status);
-
-        sandbox.run_progress_turn().unwrap();
 
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(pin!(done.into_future()).poll(&mut cx), Poll::Ready(Ok(())));
