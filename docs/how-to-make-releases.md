@@ -70,6 +70,8 @@ When this job is done, a new [GitHub release](https://github.com/hyperlight-dev/
 ## Patching a release
 > Note: for this example we'll assume `v0.4.0` is already released, and you want to release a `v0.4.1` patch for it.
 
+> For a security fix, merge to the patch release branch before `main`. See the [security response checklist](security-response.md).
+
 1. Make sure the patch/patches you want include are already merged to `main` branch.
 2. Make sure `CHANGELOG.md` is updated with the changes you want to include in the patch release (see instructions above) and is merged to `main` branch.
 3. Make sure the `Cargo.toml` versions are updated to the new patch version (e.g. `v0.4.1`), and is merged to `main` branch.

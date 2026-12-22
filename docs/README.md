@@ -28,7 +28,7 @@ This project is composed internally of several components, depicted in the below
 * [Glossary](./glossary.md)
 * [How code gets executed in a VM](./hyperlight-execution-details.md)
 * [How to build a Hyperlight guest binary](./how-to-build-a-hyperlight-guest-binary.md)
-* [Security considerations](./security.md)
+* [Hyperlight threat model](./threat-model.md)
 * [Technical requirements document](./technical-requirements-document.md)
 
 ## For developers
@@ -39,6 +39,7 @@ This project is composed internally of several components, depicted in the below
 * [Component wire format](./component-wire-format.md)
 * [How to debug a Hyperlight guest](./how-to-debug-a-hyperlight-guest.md)
 * [How to make a Hyperlight release](./how-to-make-releases.md)
+* [Security response checklist](./security-response.md)
 * [Getting Hyperlight Metrics, Logs, and Traces](./hyperlight-metrics-logs-and-traces.md)
 * [Benchmarking Hyperlight](./benchmarking-hyperlight.md)
 * [Hyperlight Surrogate Development Notes](./hyperlight-surrogate-development-notes.md)

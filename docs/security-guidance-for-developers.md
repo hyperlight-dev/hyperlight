@@ -10,6 +10,7 @@ This document discusses the security requirements and best practices for service
 * All host functions that receive parameters from a guest, or operate indirectly on guest data _MUST_ be continuously fuzzed
 * Host functions _MUST NOT_ call APIs or be used to expose functionality deemed risky in a multi-tenant context
 * Guests and host processes _MUST_ use compatible Hyperlight versions
+* The host _MUST_ successfully restore the sandbox before [switching tenants](#reusing-a-sandbox-for-another-tenant).
 
 More detailed guidance on the requirements and best practices is detailed below.
 
@@ -42,6 +43,26 @@ In a multi-tenant context, the following operations are considered security sens
 * Managing encryption keys
 
 If any of these operations is performed in a host process, a security audit _MUST_ occur.
+
+## Budgeting memory for guest binaries
+
+Hyperlight reads the whole guest binary into host memory. The loaded image can be much larger than the file. Limit both sizes before loading an untrusted binary.
+
+## Keeping secrets out of snapshots
+
+Take snapshots before the guest receives secrets. Overwriting a secret in the guest does not remove it from later snapshots.
+
+If a snapshot must contain secrets, protect it like the secrets themselves. Restore it only for the tenant that owns them.
+
+## Reusing a sandbox for another tenant
+
+[Snapshots](snapshot-oci-format.md) may contain secrets. [Restore isolation](threat-model.md#restore-isolation) applies to sandbox state managed by Hyperlight. Registered host functions persist across restore, as do external effects such as file writes.
+
+Before running the next tenant's code:
+
+1. Choose a snapshot from a trusted source. Check that the tenant may access its contents and use every registered host function.
+2. Restore the snapshot. If restore fails, stop the handoff.
+3. Reset any application state that could expose the previous tenant's data, including state held by host functions.
 
 ## Guests and host processes _MUST_ use compatible Hyperlight versions
 
