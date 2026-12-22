@@ -40,7 +40,12 @@ pub extern "C" fn hl_abort_with_code(err: i32) {
     hyperlight_guest::exit::abort_with_code(&[err as u8]);
 }
 
+/// Abort the guest with an error code and message.
+///
+/// # Safety
+/// `message` must point to a live NUL-terminated string.
 #[unsafe(no_mangle)]
-pub extern "C" fn hl_abort_with_code_and_message(err: i32, message: *const c_char) {
+pub unsafe extern "C" fn hl_abort_with_code_and_message(err: i32, message: *const c_char) {
+    // SAFETY: The caller supplies a live NUL-terminated string.
     unsafe { hyperlight_guest::exit::abort_with_code_and_message(&[err as u8], message) };
 }

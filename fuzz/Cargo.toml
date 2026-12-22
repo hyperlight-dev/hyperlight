@@ -16,6 +16,7 @@ hyperlight-common = { workspace = true, features = ["fuzzing", "streams"] }
 [[bin]]
 name = "fuzz_guest_trace_decode"
 path = "fuzz_targets/guest_trace_decode.rs"
+required-features = ["trace"]
 test = false
 doc = false
 bench = false
@@ -30,6 +31,7 @@ bench = false
 [[bin]]
 name = "fuzz_guest_trace"
 path = "fuzz_targets/guest_trace.rs"
+required-features = ["trace"]
 test = false
 doc = false
 bench = false
