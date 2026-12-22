@@ -37,12 +37,14 @@ through disclosure.
    fork, so run its checks locally. Resolve any release blockers and
    confirm the advisory is ready.
    Do the rest on the same day:
-   * Open public pull requests with the fix, first for the
+   * Open one combined public pull request with all fixes for the
      [patch release branch](how-to-make-releases.md#patching-a-release),
-     such as `release/v0.4.1`, and then for `main`. Do not use the merge
-     button on the GitHub advisory page. It merges the private pull requests
-     directly, without CI, and branch protection can block it.
-   * Merge the public pull requests once CI passes and publish the patch.
+     such as `release/v0.4.1`, so CI runs once. Open separate pull requests
+     for `main` afterwards, one per fix. Do not use the merge button on the
+     GitHub advisory page. It merges the private pull requests directly,
+     without CI, and branch protection can block it.
+   * Merge the patch release pull request once CI passes and publish the
+     patch, then merge the `main` pull requests.
    * Verify that users can obtain the fixes.
    * Close the private pull requests without merging them and publish the
      GitHub advisory.
