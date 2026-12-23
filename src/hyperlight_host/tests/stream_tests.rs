@@ -29,7 +29,7 @@ use hyperlight_host::stream::{self, StreamError, StreamReader, StreamWriter};
 use hyperlight_host::{
     GuestBinary, HyperlightError, Sandbox, SandboxBuilder, UninitializedSandbox,
 };
-use hyperlight_testing::wit_guest_as_pathbuf;
+use hyperlight_testing::{simple_guest_as_pathbuf, wit_guest_as_pathbuf};
 
 pub mod common; // pub to disable dead_code warning
 use crate::common::{poll_once, with_c_sandbox, with_rust_sandbox, with_rust_sandbox_from};
@@ -1373,6 +1373,7 @@ async fn yield_once() {
 struct WitToken(u32);
 
 /// The host functions of `streams.wit`.
+#[derive(Default)]
 struct WitHost {
     /// Receives the futures that `keep-token` keeps.
     kept_tokens: Option<mpsc::Sender<FutureReader<WitToken>>>,
@@ -1740,6 +1741,22 @@ fn wit_host_function_returns_a_token_future() {
         poll_once(output.into_future()),
         Poll::Ready(Ok(WitToken(7)))
     );
+}
+
+/// A guest can send an index that its reader list does not have.
+#[test]
+#[allow(deprecated)]
+fn wit_host_function_rejects_an_invalid_stream_index() {
+    let guest = GuestBinary::FilePath(simple_guest_as_pathbuf());
+    let mut uninit = UninitializedSandbox::new(guest, None).unwrap();
+    wit_bindings::register_host_functions(&mut uninit, WitHost::default()).unwrap();
+    let mut sandbox: Sandbox = uninit.evolve().unwrap();
+
+    let name = "test:streams/host-streams#keep-token".to_string();
+    let result = sandbox.call::<Vec<u8>>("SendStreamIndex", (name, 0u32));
+
+    assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+        if message == "invalid stream index");
 }
 
 /// The token follows the Response, so the test reads it after the call.

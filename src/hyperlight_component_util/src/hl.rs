@@ -512,7 +512,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             }
         }
         Value::Stream(_) => {
-            let (take, reader) = emit_hl_take_reader(&id);
+            let (take, reader) = emit_hl_take_reader(s, &id);
 
             // A stream bridge converts the Hyperlight reader to one of its module.
             let reader = match emit_stream_bridge(s) {
@@ -1101,16 +1101,25 @@ fn emit_hl_push_future(s: &mut State, future: &Ident, vt: Option<&Value>) -> Tok
 /// `id` out of `__hl_readers`, and the name of the local they bind it to.
 ///
 /// A slot holds its reader until the first take, so an index that is out of range or already
-/// taken panics.
-fn emit_hl_take_reader(id: &Ident) -> (TokenStream, Ident) {
+/// taken is malformed input.
+fn emit_hl_take_reader(s: &State, id: &Ident) -> (TokenStream, Ident) {
     let index = format_ident!("{}_index", id);
     let reader = format_ident!("{}_reader", id);
+    let index_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+
+    let slot = emit_check(
+        s,
+        quote! {
+            __hl_readers
+                .get_mut(#index as usize)
+                .and_then(::core::option::Option::take)
+        },
+        "invalid stream index",
+    );
 
     let take = quote! {
-        let #index = u32::from_le_bytes(#id[0..4].try_into().unwrap());
-        let Some(#reader) = __hl_readers.get_mut(#index as usize).and_then(::core::option::Option::take) else {
-            panic!("invalid stream index {}", #index);
-        };
+        let #index = u32::from_le_bytes(*#index_bytes);
+        let #reader = #slot;
     };
 
     (take, reader)
@@ -1125,7 +1134,7 @@ fn emit_hl_take_future(
     vt: Option<&Value>,
 ) -> (TokenStream, TokenStream) {
     let decode = emit_future_decode(s, vt);
-    let (take, reader) = emit_hl_take_reader(id);
+    let (take, reader) = emit_hl_take_reader(s, id);
 
     let future = quote! {
         ::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode)

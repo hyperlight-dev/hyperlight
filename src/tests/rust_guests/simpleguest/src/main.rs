@@ -920,6 +920,14 @@ fn forward_host_streams() -> Result<(Vec<u8>, Vec<StreamReader<u8>>)> {
     host_streams()
 }
 
+/// Call the host function `name` with a stream parameter as bindings marshal it: `index`, then
+/// the reader list that it indexes, which is empty.
+#[guest_function("SendStreamIndex")]
+fn send_stream_index(name: String, index: u32) -> Result<Vec<u8>> {
+    let readers = Vec::<StreamReader<u8>>::new();
+    call_host(name, (index.to_le_bytes().to_vec(), readers))
+}
+
 #[guest_function("EchoI32")]
 fn echo_i32(v: i32) -> i32 {
     v
