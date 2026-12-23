@@ -5,9 +5,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{ResolvedBoundVar, State, kebab_to_cons, kebab_to_flags_const, kebab_to_var};
-use crate::etypes::{
-    self, Defined, ExternDecl, ExternDesc, Func, Handleable, IntWidth, Tyvar, Value,
-};
+use crate::etypes::{self, Defined, ExternDecl, ExternDesc, Func, Handleable, Tyvar, Value};
 use crate::rtypes;
 
 /// Construct the string that identifies a function on the wire
@@ -293,6 +291,15 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 (#string, #len + 4)
             }
         }
+        Value::List(vt) if rtypes::is_u8(vt) => {
+            let len = format_ident!("{}_len", id);
+            let len_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let bytes = emit_check(s, quote! { #id[4..].get(..#len) }, "truncated value");
+            quote! {
+                let #len = u32::from_le_bytes(*#len_bytes) as usize;
+                (#bytes.to_vec(), #len + 4)
+            }
+        }
         Value::List(vt) => {
             let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
@@ -563,23 +570,11 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
     }
 }
 
-/// Emit code to marshal a value from a toplevel type (i.e. types that
-/// cannot be represented inline in a valtype).
-/// - `id`: an ident of a Rust value of the Rust type (as defined by
-///   the [`crate::rtypes`] module) of the given value type that is
-///   being marshaled from; also used as the beginning of any other
-///   identifiers that this code declares
+/// Emit statements that marshal a value from a toplevel type (i.e.
+/// types that cannot be represented inline in a valtype), as
+/// [`emit_hl_marshal_value`] does
 /// - `tv`: the tyvar that we followed to get to this type
-/// - `vt`: the value type that we are marshaling
-///
-/// The token stream produced will be an expression which typechecks
-/// as `Vec<u8`>`.
-pub fn emit_hl_marshal_toplevel_value(
-    s: &mut State,
-    id: Ident,
-    tv: Tyvar,
-    vt: &Value,
-) -> TokenStream {
+fn emit_hl_marshal_toplevel_value(s: &mut State, id: Ident, tv: Tyvar, vt: &Value) -> TokenStream {
     let tname = rtypes::emit_var_ref_value(s, &tv);
     let mut s = s.clone();
     let Tyvar::Bound(n) = tv else {
@@ -588,88 +583,65 @@ pub fn emit_hl_marshal_toplevel_value(
     s.var_offset += n as usize + 1;
     let s = &mut s;
     match vt {
-        Value::Record(rfs) => {
-            let retid = format_ident!("{}_record", id);
-            let fields = rfs
-                .iter()
-                .map(|rf| {
-                    let field_name = kebab_to_var(rf.name.name);
-                    let fieldid = format_ident!("{}_field_{}", id, field_name);
-                    let vtun = emit_hl_marshal_value(s, fieldid.clone(), &rf.ty);
-                    quote! {
-                        let #fieldid = #id.#field_name;
-                        #retid.extend({ #vtun });
-                    }
-                })
-                .collect::<Vec<_>>();
-            quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                #(#fields)*
-                #retid
-            }
-        }
+        Value::Record(rfs) => rfs
+            .iter()
+            .map(|rf| {
+                let field_name = kebab_to_var(rf.name.name);
+                let fieldid = format_ident!("{}_field_{}", id, field_name);
+                let vtun = emit_hl_marshal_value(s, fieldid.clone(), &rf.ty);
+                quote! {
+                    let #fieldid = #id.#field_name;
+                    #vtun
+                }
+            })
+            .collect(),
         Value::Flags(ns) => {
             let bytes = usize::div_ceil(ns.len(), 8);
             let bytesid = format_ident!("{}_bytes", id);
-            let fields = ns
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let byte_offset = i / 8;
-                    let bit_offset = i % 8;
-                    let is_set = if s.is_wasmtime_guest {
-                        let const_name = kebab_to_flags_const(n.name);
-                        quote! { #id.contains(#tname::#const_name) }
-                    } else {
-                        let fieldid = kebab_to_var(n.name);
-                        quote! { #id.#fieldid }
-                    };
-                    quote! {
-                        #bytesid[#byte_offset] |= (if #is_set { 1 } else { 0 }) << #bit_offset;
-                    }
-                })
-                .collect::<Vec<_>>();
+            let fields = ns.iter().enumerate().map(|(i, n)| {
+                let byte_offset = i / 8;
+                let bit_offset = i % 8;
+                let is_set = if s.is_wasmtime_guest {
+                    let const_name = kebab_to_flags_const(n.name);
+                    quote! { #id.contains(#tname::#const_name) }
+                } else {
+                    let fieldid = kebab_to_var(n.name);
+                    quote! { #id.#fieldid }
+                };
+                quote! {
+                    #bytesid[#byte_offset] |= (if #is_set { 1 } else { 0 }) << #bit_offset;
+                }
+            });
             quote! {
-                let mut #bytesid = [0; #bytes];
+                let mut #bytesid = [0u8; #bytes];
                 #(#fields)*
-                alloc::vec::Vec::from(#bytesid)
+                __hl_out.extend_from_slice(&#bytesid);
             }
         }
         Value::Variant(vcs) => {
-            let retid = format_ident!("{}_ret", id);
             let bodyid = format_ident!("{}_body", id);
-            let vcs = vcs
-                .iter()
-                .enumerate()
-                .map(|(i, vc)| {
-                    let i = i as u32;
-                    let case_name = kebab_to_cons(vc.name.name);
-                    match &vc.ty {
-                        Some(ty) => {
-                            let vtun = emit_hl_marshal_value(s, bodyid.clone(), ty);
-                            quote! {
-                               #tname::#case_name(#bodyid) => {
-                                    #retid.extend(u32::to_le_bytes(#i));
-                                    #retid.extend({ #vtun })
-                                }
-                            }
-                        }
-                        None => {
-                            quote! {
-                                #tname::#case_name => {
-                                    #retid.extend(u32::to_le_bytes(#i));
-                                }
+            let vcs = vcs.iter().enumerate().map(|(i, vc)| {
+                let i = i as u32;
+                let case_name = kebab_to_cons(vc.name.name);
+                let tag = quote! { __hl_out.extend_from_slice(&u32::to_le_bytes(#i)); };
+
+                match &vc.ty {
+                    Some(ty) => {
+                        let vtun = emit_hl_marshal_value(s, bodyid.clone(), ty);
+                        quote! {
+                            #tname::#case_name(#bodyid) => {
+                                #tag
+                                #vtun
                             }
                         }
                     }
-                })
-                .collect::<Vec<_>>();
+                    None => quote! { #tname::#case_name => { #tag } },
+                }
+            });
             quote! {
-                let mut #retid = alloc::vec::Vec::new();
                 match #id {
                     #(#vcs)*
                 }
-                #retid
             }
         }
         Value::Enum(ns) => {
@@ -679,137 +651,111 @@ pub fn emit_hl_marshal_toplevel_value(
                 quote! { #tname::#case_name => #i }
             });
             quote! {
-                alloc::vec::Vec::from(u32::to_le_bytes(match #id {
+                __hl_out.extend_from_slice(&u32::to_le_bytes(match #id {
                     #(#vcs,)*
-                }))
+                }));
             }
         }
         _ => emit_hl_marshal_value(s, id, vt),
     }
 }
 
-/// Emit code to marshal a value from an inline-able value type
+/// Emit statements that marshal a value from an inline-able value
+/// type and append it to the `Vec<u8>` named `__hl_out`
 /// - `id`: an ident of a Rust value of the Rust type (as defined by
 ///   the [`crate::rtypes`] module) of the given value type that is
 ///   being marshaled from; also used as the beginning of any other
 ///   identifiers that this code declares
 /// - `vt`: the value type that we are marshaling
-///
-/// The token stream produced will be an expression which typechecks
-/// as `Vec<u8>`.
-pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
+fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
     match vt {
-        Value::Bool => quote! {
-            alloc::vec![if #id { 1u8 } else { 0u8 }]
-        },
+        Value::Bool => quote! { __hl_out.push(if #id { 1u8 } else { 0u8 }); },
         Value::S(_) | Value::U(_) | Value::F(_) => {
             let (tid, _) = rtypes::numeric_rtype(vt);
-            quote! { alloc::vec::Vec::from(#tid::to_le_bytes(#id)) }
+            quote! { __hl_out.extend_from_slice(&#tid::to_le_bytes(#id)); }
         }
         Value::Char => quote! {
-            alloc::vec::Vec::from((#id as u32).to_le_bytes())
+            __hl_out.extend_from_slice(&u32::to_le_bytes(#id as u32));
         },
-        Value::String => {
-            let retid = format_ident!("{}_string", id);
-            let bytesid = format_ident!("{}_bytes", id);
-            quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                let #bytesid = #id.into_bytes();
-                #retid.extend(alloc::vec::Vec::from(u32::to_le_bytes(#bytesid.len() as u32)));
-                #retid.extend(#bytesid);
-                #retid
-            }
-        }
+        Value::String => quote! {
+            __hl_out.reserve(4 + #id.len());
+            __hl_out.extend_from_slice(&u32::to_le_bytes(#id.len() as u32));
+            __hl_out.extend_from_slice(#id.as_bytes());
+        },
+        Value::List(vt) if rtypes::is_u8(vt) => quote! {
+            __hl_out.reserve(4 + #id.len());
+            __hl_out.extend_from_slice(&u32::to_le_bytes(#id.len() as u32));
+            __hl_out.extend_from_slice(&#id);
+        },
         Value::List(vt) => {
-            let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
-            let len = format_ident!("{}_len", id);
             let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
             quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                let #len = #id.len();
-                #retid.extend(alloc::vec::Vec::from(u32::to_le_bytes(#len as u32)));
+                __hl_out.extend_from_slice(&u32::to_le_bytes(#id.len() as u32));
                 for #inid in #id {
-                    #retid.extend({ #vtun })
+                    #vtun
                 }
-                #retid
             }
         }
         Value::FixList(vt, _size) => {
-            let retid = format_ident!("{}_fixlist", id);
             let inid = format_ident!("{}_elem", id);
             let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
             quote! {
-                let mut #retid = alloc::vec::Vec::new();
                 for #inid in #id {
-                    #retid.extend({ #vtun })
+                    #vtun
                 }
-                #retid
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),
         Value::Tuple(vts) => {
-            let retid = format_ident!("{}_tuple", id);
             let inid = format_ident!("{}_elem", id);
-            let vtuns = vts.iter().enumerate().map(|(i, vt)| {
-                let i = syn::Index::from(i);
-                let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
-                quote! {
-                    let #inid = #id.#i;
-                    #retid.extend({ #vtun });
-                }
-            });
-            quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                #(#vtuns)*
-                #retid
-            }
+
+            vts.iter()
+                .enumerate()
+                .map(|(i, vt)| {
+                    let i = syn::Index::from(i);
+                    let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
+                    quote! {
+                        let #inid = #id.#i;
+                        #vtun
+                    }
+                })
+                .collect()
         }
         Value::Flags(_) => panic!("flags not at top level of valtype"),
         Value::Variant(_) => panic!("flags not at top level of valtype"),
         Value::Enum(_) => panic!("flags not at top level of valtype"),
         Value::Option(vt) => {
             let bodyid = format_ident!("{}_body", id);
-            let retid = format_ident!("{}_ret", id);
             let vtun = emit_hl_marshal_value(s, bodyid.clone(), vt);
             quote! {
                 match #id {
                     ::core::option::Option::Some(#bodyid) => {
-                        let mut #retid = alloc::vec::Vec::from(u8::to_le_bytes(1));
-                        #retid.extend({ #vtun });
-                        #retid
-                    },
-                    ::core::option::Option::None => alloc::vec::Vec::from(u8::to_le_bytes(0))
+                        __hl_out.push(1);
+                        #vtun
+                    }
+                    ::core::option::Option::None => __hl_out.push(0),
                 }
             }
         }
         Value::Result(vt1, vt2) => {
             let bodyid = format_ident!("{}_body", id);
-            let retid = format_ident!("{}_ret", id);
-            let vtun1 = if let Some(ref vt1) = **vt1 {
-                let vtun = emit_hl_marshal_value(s, bodyid.clone(), vt1);
-                quote! { #retid.extend({ #vtun }); }
-            } else {
-                quote! {}
-            };
-            let vtun2 = if let Some(ref vt2) = **vt2 {
-                let vtun = emit_hl_marshal_value(s, bodyid.clone(), vt2);
-                quote! { #retid.extend({ #vtun }); }
-            } else {
-                quote! {}
-            };
+            let [vtun1, vtun2] = [vt1, vt2].map(|vt| {
+                let vt = vt.as_ref().as_ref()?;
+
+                Some(emit_hl_marshal_value(s, bodyid.clone(), vt))
+            });
+
             quote! {
                 match #id {
                     ::core::result::Result::Ok(#bodyid) => {
-                        let mut #retid = alloc::vec::Vec::from(u8::to_le_bytes(0));
+                        __hl_out.push(0);
                         #vtun1
-                        #retid
-                    },
+                    }
                     ::core::result::Result::Err(#bodyid) => {
-                        let mut #retid = alloc::vec::Vec::from(u8::to_le_bytes(1));
+                        __hl_out.push(1);
                         #vtun2
-                        #retid
-                    },
+                    }
                 }
             }
         }
@@ -825,7 +771,7 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                     quote! { ::core::mem::ManuallyDrop::new(#id).rep }
                 };
                 quote! {
-                    alloc::vec::Vec::from(u32::to_le_bytes(#rep))
+                    __hl_out.extend_from_slice(&u32::to_le_bytes(#rep));
                 }
             } else {
                 emit_table_push(
@@ -844,7 +790,7 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                     quote! {}
                 };
                 quote! {
-                    alloc::vec::Vec::from(u32::to_le_bytes(#id.rep #call))
+                    __hl_out.extend_from_slice(&u32::to_le_bytes(#id.rep #call));
                 }
             } else {
                 let guard = format_ident!("{}_guard", id);
@@ -956,8 +902,17 @@ pub fn emit_hl_unmarshal_result(s: &mut State, id: Ident, rt: &etypes::Result<'_
 /// Rust value named by `id`. The resultant token stream will be an
 /// expression which typechecks as `Vec<u8>`.
 pub fn emit_hl_marshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStream {
-    let toks = emit_hl_marshal_value(s, id, pt);
-    quote! { { #toks } }
+    emit_hl_out(emit_hl_marshal_value(s, id, pt))
+}
+
+/// Emit an expression of type `Vec<u8>` that holds what the statements in `append` append to
+/// `__hl_out`.
+fn emit_hl_out(append: TokenStream) -> TokenStream {
+    quote! {{
+        let mut __hl_out = ::alloc::vec::Vec::<u8>::new();
+        #append
+        __hl_out
+    }}
 }
 
 /// Emit code to marshal the result of a function with result type
@@ -969,10 +924,7 @@ pub fn emit_hl_marshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStrea
 pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> TokenStream {
     match rt {
         None => quote! { ::alloc::vec::Vec::<u8>::new() },
-        Some(vt) => {
-            let toks = emit_hl_marshal_value(s, id, vt);
-            quote! { { #toks } }
-        }
+        Some(vt) => emit_hl_marshal_param(s, id, vt),
     }
 }
 
@@ -998,9 +950,7 @@ pub fn emit_hl_marshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> To
         return emit_hl_marshal_result(s, id, &ft.result);
     }
 
-    let push = emit_hl_push_future(s, &id, ft.result.as_ref());
-
-    quote! { { #push } }
+    emit_hl_out(emit_hl_push_future(s, &id, ft.result.as_ref()))
 }
 
 /// Emit code to unmarshal the lowered result of `ft`, as [`lowered_result`] gives it, from a
@@ -1097,23 +1047,17 @@ pub fn emit_hl_unmarshal_readers() -> TokenStream {
     }
 }
 
-/// Emit code that pushes the Hyperlight reader named by `reader` to `__hl_readers`. The
-/// resultant token stream will be an expression which typechecks as `Vec<u8>`, the u32 index of
-/// the reader in the list.
+/// Emit statements that push the Hyperlight reader named by `reader` to `__hl_readers` and
+/// append its u32 index in the list to `__hl_out`.
 fn emit_hl_push_reader(reader: &Ident) -> TokenStream {
-    let index = format_ident!("{}_index", reader);
-
     quote! {
-        let #index = __hl_readers.len();
+        __hl_out.extend_from_slice(&u32::to_le_bytes(__hl_readers.len() as u32));
         __hl_readers.push(#reader);
-        alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
     }
 }
 
-/// Emit code that turns the Hyperlight future reader named by `future` with payload `vt` into the
-/// reader of the stream that carries its value, and pushes that to `__hl_readers`. The resultant
-/// token stream will be an expression which typechecks as `Vec<u8>`, the u32 index of the reader
-/// in the list.
+/// Emit statements that turn the Hyperlight future reader named by `future` with payload `vt` into
+/// the reader of the stream that carries its value, and push that as [`emit_hl_push_reader`] does.
 fn emit_hl_push_future(s: &mut State, future: &Ident, vt: Option<&Value>) -> TokenStream {
     let stream = format_ident!("{}_stream", future);
     let into_stream_with = emit_future_into_stream_with(s, future.clone(), vt);
@@ -1196,13 +1140,13 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
     };
 
     let name = payload_type_name(s, vt);
-    let marshal = emit_hl_marshal_value(s, format_ident!("__hl_value"), vt);
+    let marshal = emit_hl_out(emit_hl_marshal_value(s, format_ident!("__hl_value"), vt));
 
     let encode = emit_future_codec(
         s,
         vt,
         quote! { __hl_value },
-        quote! { ::core::option::Option::Some(::core::convert::From::from({ #marshal })) },
+        quote! { ::core::option::Option::Some(::core::convert::From::from(#marshal)) },
     );
 
     quote! {
@@ -1392,17 +1336,16 @@ pub(crate) fn has_borrow(vt: &Value) -> bool {
     }
 }
 
-/// Emit an expression that adds `entry` to the host's table of the resource with index `vi`. It
-/// typechecks as `Vec<u8>`, the u32 handle of the entry.
+/// Emit a block that adds `entry` to the host's table of the resource with index `vi`, and appends
+/// the u32 handle of the entry to `__hl_out`. The table unlocks at the end of the block.
 fn emit_table_push(vi: u32, entry: TokenStream) -> TokenStream {
     let rid = format_ident!("resource{}", vi);
 
-    quote! {
+    quote! {{
         let __hl_table = &mut ::hyperlight_host::sandbox::lock_table(&__hl_rt)?.#rid;
-        let __hl_handle = __hl_table.len() as u32;
+        __hl_out.extend_from_slice(&u32::to_le_bytes(__hl_table.len() as u32));
         __hl_table.push_back(#entry);
-        alloc::vec::Vec::from(u32::to_le_bytes(__hl_handle))
-    }
+    }}
 }
 
 /// Whether the Rust type of the future payload `vt` is `String` or `Vec<u8>`, which implement
@@ -1412,7 +1355,7 @@ fn emit_table_push(vi: u32, entry: TokenStream) -> TokenStream {
 fn is_future_value(vt: &Value) -> bool {
     match unwrap_value(vt) {
         Value::String => true,
-        Value::List(vt) => matches!(unwrap_value(vt), Value::U(IntWidth::I8)),
+        Value::List(vt) => rtypes::is_u8(vt),
         _ => false,
     }
 }

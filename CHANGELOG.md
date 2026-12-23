@@ -116,10 +116,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Compacting without a base clears ancestry.
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
+* Component bindings marshal each parameter and result into one buffer, and copy `list<u8>` values in bulk.
 
 ### Removed
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
+* **Breaking:** `hyperlight_component_util::hl::emit_hl_marshal_value` and `emit_hl_marshal_toplevel_value`. Use `emit_hl_marshal_param` or `emit_hl_marshal_result`.
 
 ### Fixed
 * GDB memory reads and writes translate each guest page on hosts with larger pages.

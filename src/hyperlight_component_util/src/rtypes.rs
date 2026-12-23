@@ -432,7 +432,7 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
 }
 
 /// Whether `vt` is `u8`, possibly through type aliases.
-fn is_u8(vt: &Value) -> bool {
+pub(crate) fn is_u8(vt: &Value) -> bool {
     match vt {
         Value::U(etypes::IntWidth::I8) => true,
         Value::Var(_, vt) => is_u8(vt),

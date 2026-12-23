@@ -851,6 +851,26 @@ mod wit_test {
     }
 
     #[test]
+    fn host_rejects_a_byte_list_longer_than_its_buffer() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/roundtrip#roundtrip-list".to_string(),
+                    u32::MAX.to_le_bytes().to_vec(),
+                ),
+            )
+        });
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "truncated value"
+        ));
+    }
+
+    #[test]
     fn host_rejects_invalid_utf8_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
@@ -1236,6 +1256,86 @@ mod wit_test {
 
             assert!(target.guest().swap(Item { table, unlocked }).is_err());
             assert_eq!(receiver.try_recv(), Ok(true));
+        }
+    }
+
+    /// Two resources in one value. The glue locks the table once for each of them.
+    mod two_resources {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use hyperlight_common::component::Negative;
+
+        use super::{Callable, HostFunctions, ValueTuple};
+
+        mod bindings {
+            hyperlight_component_macro::host_bindgen!(
+                inline: r#"
+                    package test:two-resources;
+
+                    world test {
+                        import resources;
+                        export guest;
+                    }
+
+                    interface resources {
+                        resource item;
+                    }
+
+                    interface guest {
+                        use resources.{item};
+                        echo: func(x: tuple<item, item>) -> tuple<item, item>;
+                    }
+                "#
+            );
+        }
+
+        use bindings::test::two_resources::{
+            Guest, Resources, TestExports, TestImports, resources,
+        };
+
+        struct Host;
+
+        #[allow(refining_impl_trait)]
+        impl TestImports<Negative> for Host {
+            type Resources = Self;
+
+            fn resources(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl resources::Item<Negative> for Host {
+            type T = u32;
+        }
+
+        impl Resources<Negative> for Host {}
+
+        /// Stands in for a guest that returns its argument.
+        struct Echo;
+
+        impl Callable for Echo {
+            fn call<Output: ValueTuple>(
+                &mut self,
+                _func_name: &str,
+                args: impl ValueTuple,
+            ) -> hyperlight_host::Result<Output> {
+                Ok(Output::from_value(args.into_value())?)
+            }
+        }
+
+        #[test]
+        fn cross_in_one_value() {
+            let table =
+                bindings::register_host_functions(&mut HostFunctions::empty(), Host).unwrap();
+            let mut target = bindings::TestSandbox::new(Echo, table);
+            let (sender, receiver) = mpsc::channel();
+
+            // A second lock hangs the thread that holds the first one.
+            thread::spawn(move || sender.send(target.guest().echo((1, 2)).unwrap()));
+
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok((1, 2)));
         }
     }
 
