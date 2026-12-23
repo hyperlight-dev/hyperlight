@@ -24,19 +24,19 @@ impl<T> SyncHandle<T> {
 
     /// Set the lent pointer to `t` while `f` runs, then restore the previous one, also on unwind.
     fn with_raw<R>(&self, t: *mut T, f: impl FnOnce() -> R) -> R {
-        struct DropGuard<T> {
-            cell: Slot<T>,
+        struct DropGuard<'a, T> {
+            cell: &'a Slot<T>,
             orig: *mut T,
         }
 
-        impl<T> Drop for DropGuard<T> {
+        impl<T> Drop for DropGuard<'_, T> {
             fn drop(&mut self) {
                 self.cell.set(self.orig);
             }
         }
 
         let _guard = DropGuard {
-            cell: self.ptr.clone(),
+            cell: &self.ptr,
             orig: self.ptr.get(),
         };
 

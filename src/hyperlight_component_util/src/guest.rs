@@ -50,8 +50,9 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 FnName::Plain(n) => quote! { #n },
                 FnName::Associated(_, m) => match m {
                     ResourceItemName::Constructor => quote! { new },
-                    ResourceItemName::Method(mn) => quote! { #mn },
-                    ResourceItemName::Static(mn) => quote! { #mn },
+                    ResourceItemName::Method(mn) | ResourceItemName::Static(mn) => {
+                        quote! { #mn }
+                    }
                 },
             };
             let decl = if ft.async_ {
@@ -370,14 +371,6 @@ fn emit_component<'a, 'b, 'c>(
         .map(|ed| emit_import_extern_decl(&mut s, ed))
         .collect::<Vec<_>>();
     s.var_offset = 0;
-    s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
-    // We don't set s.self_param_var or s.import_param_var at all
-    // here, because it is currently obviated by the (s.is_guest &&
-    // s.is_impl) hack in rtypes::emit_resource_ref. For when we
-    // eventually do:
-    //
-    // See Note [Origin paths and self parameters in impl codegen for higher-order components]
-    // in emit.rs
     s.cur_trait = Some(export_trait.clone());
     let exports = ct
         .instance

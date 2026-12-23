@@ -60,10 +60,17 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                             }
                         }
                     } else {
+                        // Dropping the guards ends the lends.
+                        let to_cleanup = ft.params.iter().any(|p| has_borrow(&p.ty)).then(|| {
+                            quote! {
+                                let mut __to_cleanup = ::std::vec::Vec::<::hyperlight_common::resource::LentResourceGuard<'_>>::new();
+                            }
+                        });
+
                         quote! {
                             fn #n(&mut self, #(#param_decls),*) -> #result_decl {
                                 let __hl_rt = &self.rt;
-                                let mut __to_cleanup = Vec::<Box<dyn Drop>>::new();
+                                #to_cleanup
                                 let __marshalled = #args;
                                 let #ret = self.sb.with_sync(|__sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(__sb,
                                     #hln,
@@ -270,8 +277,9 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     let hp = s.helper_path();
                     match m {
                         ResourceItemName::Constructor => quote! { #hp #r::new },
-                        ResourceItemName::Method(mn) => quote! { #hp #r::#mn },
-                        ResourceItemName::Static(mn) => quote! { #hp #r::#mn },
+                        ResourceItemName::Method(mn) | ResourceItemName::Static(mn) => {
+                            quote! { #hp #r::#mn }
+                        }
                     }
                 }
             };
@@ -485,8 +493,6 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
 
     s.root_component_name = Some((ns.clone(), wn.name));
     s.cur_trait = Some(export_trait.clone());
-    s.import_param_var = Some(format_ident!("I"));
-    s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
     // See Note [Origin paths and self parameters in impl codegen for higher-order components]
     // in emit.rs
     s.self_param_var =

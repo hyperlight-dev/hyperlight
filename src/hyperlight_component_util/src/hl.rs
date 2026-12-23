@@ -804,7 +804,7 @@ fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
                         // unconditionally dropped at the end of this function
                         ::hyperlight_common::resource::ResourceEntry::lend(#id)
                     };
-                    __to_cleanup.push(Box::new(#guard));
+                    __to_cleanup.push(#guard);
                     #push
                 }
             }
@@ -863,16 +863,11 @@ fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
 /// fails as in [`emit_hl_unmarshal_value`].
 pub fn emit_hl_unmarshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStream {
     let toks = emit_hl_unmarshal_value(s, id, pt);
+    let is_borrow = matches!(unwrap_value(pt), Value::Borrow(_));
+
     // Slight hack to avoid rust complaints about deserialised
     // resource borrow lifetimes.
-    fn is_borrow(vt: &Value) -> bool {
-        match vt {
-            Value::Borrow(_) => true,
-            Value::Var(_, vt) => is_borrow(vt),
-            _ => false,
-        }
-    }
-    if s.is_guest && !s.is_wasmtime_guest && is_borrow(pt) {
+    if s.is_guest && !s.is_wasmtime_guest && is_borrow {
         quote! { &*({ #toks }.0) }
     } else {
         quote! { { #toks }.0 }

@@ -56,41 +56,23 @@ unsafe impl<T: Send> Send for ResourceEntry<T> {}
 
 pub struct LentResourceGuard<'a> {
     flag: Arc<RwLock<bool>>,
-    already_revoked: bool,
     _phantom: core::marker::PhantomData<&'a mut ()>,
-}
-impl<'a> LentResourceGuard<'a> {
-    pub fn revoke_nonblocking(&mut self) -> bool {
-        #[cfg(feature = "std")]
-        let Ok(mut flag) = self.flag.try_write() else {
-            return false;
-        };
-        #[cfg(not(feature = "std"))]
-        let Some(mut flag) = self.flag.try_write() else {
-            return false;
-        };
-        *flag = false;
-        self.already_revoked = true;
-        true
-    }
 }
 impl<'a> Drop for LentResourceGuard<'a> {
     fn drop(&mut self) {
-        if !self.already_revoked {
-            #[allow(unused_mut)] // it isn't actually unused
-            let mut guard = self.flag.write();
-            #[cfg(feature = "std")]
-            // If a mutex that is just protecting us from our own
-            // mistakes is poisoned, something is so seriously
-            // wrong that dying is a sensible response.
-            #[allow(clippy::unwrap_used)]
-            {
-                *guard.unwrap() = false;
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                *guard = false;
-            }
+        #[allow(unused_mut)] // it isn't actually unused
+        let mut guard = self.flag.write();
+        #[cfg(feature = "std")]
+        // If a mutex that is just protecting us from our own
+        // mistakes is poisoned, something is so seriously
+        // wrong that dying is a sensible response.
+        #[allow(clippy::unwrap_used)]
+        {
+            *guard.unwrap() = false;
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            *guard = false;
         }
     }
 }
@@ -131,7 +113,6 @@ impl<T> ResourceEntry<T> {
         (
             LentResourceGuard {
                 flag: flag.clone(),
-                already_revoked: false,
                 _phantom: PhantomData {},
             },
             ResourceEntry::Borrowed(flag, x as *const T),
@@ -167,8 +148,8 @@ impl<T> ResourceEntry<T> {
                         _flag: Some(flag),
                         // SAFETY: `lend` requires `*t` to outlive its
                         // `LentResourceGuard`. The flag is true, so that guard
-                        // is not revoked or dropped. Both need the write lock,
-                        // which the read guard in `_flag` holds off.
+                        // is alive. Its drop needs the write lock, which the
+                        // read guard in `_flag` holds off.
                         reference: Reference::Lent(unsafe { &**t }),
                     })
                 } else {

@@ -93,8 +93,6 @@ pub(crate) fn park<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
 
     loop {
-        wake.notified.swap(false, Ordering::Acquire);
-
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return output;
         }

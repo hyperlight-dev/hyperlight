@@ -812,14 +812,7 @@ fn emit_extern_decl<'a, 'b, 'c>(
                                 fn new(&mut self, #(#params),*) -> Self::T;
                             });
                         }
-                        ResourceItemName::Method(n) => {
-                            let result = emit_func_result(&mut sv, &ft.result);
-                            let result = make_future_if_async(result);
-                            sv.cur_trait().items.extend(quote! {
-                                fn #n(#self_, #(#params),*) -> #result #where_;
-                            });
-                        }
-                        ResourceItemName::Static(n) => {
+                        ResourceItemName::Method(n) | ResourceItemName::Static(n) => {
                             let result = emit_func_result(&mut sv, &ft.result);
                             let result = make_future_if_async(result);
                             sv.cur_trait().items.extend(quote! {
