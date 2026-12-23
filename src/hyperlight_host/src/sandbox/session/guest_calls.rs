@@ -27,13 +27,14 @@ pub(crate) struct QueuedGuestCall {
     pub(crate) reply: ReplySender,
 }
 
-/// Async guest calls of one session, keyed by the host's correlation ID once published.
+/// Async guest calls of one session, keyed by the host's correlation ID once they join the outbox.
 #[derive(Default)]
 pub(crate) struct GuestCalls {
     /// Allocated on the first call to [`Sandbox::call_handle`](crate::Sandbox::call_handle).
     queue: Option<CallQueue>,
-    /// A published call reserves its ID until the guest replies, even if the caller drops.
-    /// The timer records the call when its entry drops.
+    /// A call reserves its ID from joining the outbox until the guest replies, even if the caller
+    /// drops. A call that a flush skips or fails to write releases it earlier. The timer records
+    /// the call when it drops.
     replies: HashMap<u32, (ReplySender, GuestCallTimer)>,
 }
 
@@ -59,17 +60,17 @@ impl GuestCalls {
         }
     }
 
-    /// Whether a published call holds `cid`.
+    /// Whether an outstanding call holds `cid`.
     pub(crate) fn contains(&self, cid: u32) -> bool {
         self.replies.contains_key(&cid)
     }
 
-    /// Queued calls do not count until they are published.
+    /// Queued calls do not count until they join the outbox.
     pub(crate) fn is_empty(&self) -> bool {
         self.replies.is_empty()
     }
 
-    /// Track a published call. The caller checks that `cid` is free.
+    /// Track a call that joins the outbox. The caller checks that `cid` is free.
     pub(crate) fn insert(&mut self, cid: u32, reply: ReplySender, timer: GuestCallTimer) {
         self.replies.insert(cid, (reply, timer));
     }
@@ -77,12 +78,6 @@ impl GuestCalls {
     /// Release the ID of call `cid` and return its reply sender and timer.
     pub(crate) fn remove(&mut self, cid: u32) -> Option<(ReplySender, GuestCallTimer)> {
         self.replies.remove(&cid)
-    }
-
-    /// Close every handle and fail every queued or published call.
-    pub(crate) fn clear(&mut self) {
-        self.queue = None;
-        self.replies.clear();
     }
 }
 
@@ -108,8 +103,9 @@ pub struct CallHandle {
 impl CallHandle {
     /// Call a synchronous or async guest function. The first poll queues the call.
     ///
-    /// Calls can finish in any order. Dropping the future after dispatch discards
-    /// its result but does not cancel the guest task.
+    /// Calls can finish in any order. Dropping the future before dispatch skips the
+    /// call. Dropping it after dispatch discards its result but does not cancel the
+    /// guest task.
     pub async fn call<Output: ValueTuple>(
         &self,
         func_name: &str,

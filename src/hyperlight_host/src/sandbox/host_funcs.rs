@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(feature = "async-calls")]
+use std::future::ready;
 use std::io::{IsTerminal, Write};
 
 use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
@@ -13,6 +15,8 @@ use tracing::{Span, instrument};
 
 use crate::HyperlightError::HostFunctionNotFound;
 use crate::Result;
+#[cfg(feature = "async-calls")]
+use crate::func::host_functions::HostFuture;
 use crate::func::host_functions::TypeErasedHostFunction;
 
 #[derive(Default)]
@@ -166,6 +170,16 @@ impl FunctionRegistry {
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn call_host_function(&self, name: &str, args: Values) -> Result<Values> {
         self.call_host_func_impl(name, args)
+    }
+
+    /// Start an async call to the host function `name`. A missing function is a ready error.
+    /// The returned future runs without the registry lock.
+    #[cfg(feature = "async-calls")]
+    pub(crate) fn start_host_function(&self, name: &str, args: Values) -> HostFuture {
+        match self.functions_map.get(name) {
+            Some(entry) => entry.function.start(name, args),
+            None => Box::pin(ready(Err(HostFunctionNotFound(name.to_string())))),
+        }
     }
 
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]

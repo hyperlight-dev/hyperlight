@@ -14,6 +14,8 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::task::Wake;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::alloc::Layout;
@@ -39,6 +41,7 @@ use hyperlight_guest::error::{HyperlightGuestError, Result};
 use hyperlight_guest::exit::{abort_with_code, abort_with_code_and_message};
 use hyperlight_guest::future::{self, FutureReader};
 use hyperlight_guest::stream::{self, StreamError, StreamReader, StreamWriter};
+use hyperlight_guest::transport::with_ctx;
 #[cfg(target_arch = "x86_64")]
 use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
@@ -969,6 +972,94 @@ fn host_noop() -> Result<()>;
 #[guest_function("RoundTripHostI32")]
 fn round_trip_host_i32(v: i32) -> Result<i32> {
     host_echo_i32(v)
+}
+
+#[host_function("HostEchoI32")]
+async fn host_echo_i32_async(v: i32) -> Result<i32>;
+
+/// Await the host function `HostEchoI32` from a guest task.
+#[guest_function("AwaitHostEchoI32")]
+async fn await_host_echo_i32(v: i32) -> Result<i32> {
+    host_echo_i32_async(v).await
+}
+
+#[host_function("HostEchoVecBytes")]
+async fn host_echo_vec_bytes_async(v: Vec<u8>) -> Result<Vec<u8>>;
+
+/// Await the host function `HostEchoVecBytes` from a guest task.
+#[guest_function("AwaitHostEchoVecBytes")]
+async fn await_host_echo_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
+    host_echo_vec_bytes_async(v).await
+}
+
+/// Call the host function `HostEchoI32` synchronously while an async call to it waits.
+#[guest_function("AwaitHostEchoI32AroundSyncCall")]
+async fn await_host_echo_i32_around_sync_call(v: i32) -> Result<i32> {
+    let mut call = pin!(host_echo_i32_async(v));
+
+    // The first poll sends the request. Only a failed start finishes it.
+    let first = core::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+
+    if let Poll::Ready(result) = first {
+        return result;
+    }
+
+    let echoed = host_echo_i32(v)?;
+    let awaited = call.await?;
+
+    Ok(echoed + awaited)
+}
+
+/// Start an async call of the host function `HostEchoI32`, then drop it before its result.
+#[guest_function("DropHostEchoI32")]
+fn drop_host_echo_i32(v: i32) -> Result<()> {
+    // `core::task::Context`, since the exception handler's `Context` is in scope.
+    let mut cx = core::task::Context::from_waker(Waker::noop());
+
+    // The first poll sends the request. Only a failed start finishes it.
+    match pin!(host_echo_i32_async(v)).poll(&mut cx) {
+        Poll::Ready(result) => result.map(|_| ()),
+        Poll::Pending => Ok(()),
+    }
+}
+
+/// Start async calls of the host function `HostEchoI32` with the values below `count`, then drop
+/// them inside the transport borrow.
+#[guest_function("DropHostEchoI32InTransportBorrow")]
+fn drop_host_echo_i32_in_transport_borrow(count: i32) {
+    with_ctx(|ctx| {
+        let start = |v| {
+            let args = smallvec![Value::Int(v)];
+            ctx.start_host_call("HostEchoI32", args, &[ValueType::Int])
+        };
+
+        drop((0..count).map(start).collect::<Vec<_>>());
+    })
+}
+
+/// Calls the host function `HostNoOp`, then wakes the task.
+struct CallingWaker(Waker);
+
+impl Wake for CallingWaker {
+    fn wake(self: Arc<Self>) {
+        host_noop().unwrap();
+        self.0.wake_by_ref();
+    }
+}
+
+/// Await the host function `HostEchoI32` with a [`CallingWaker`].
+#[guest_function("AwaitHostEchoI32WithCallingWaker")]
+async fn await_host_echo_i32_with_calling_waker(v: i32) -> Result<i32> {
+    let mut call = pin!(host_echo_i32_async(v));
+
+    core::future::poll_fn(|cx| {
+        let waker = Waker::from(Arc::new(CallingWaker(cx.waker().clone())));
+        // `core::task::Context`, since the exception handler's `Context` is in scope.
+        let mut cx = core::task::Context::from_waker(&waker);
+
+        call.as_mut().poll(&mut cx)
+    })
+    .await
 }
 
 #[guest_function("ConvertHostReturnWithHostCall")]

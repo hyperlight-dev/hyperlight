@@ -49,8 +49,17 @@ pub(super) fn decode_response(
         bail!("Host function response correlation ID mismatch");
     }
 
-    let (control, mut external_values) = decode_payload(header.control_len, payload)?;
-    FunctionCallResult::decode(&control, &mut external_values, mux)
+    decode_result(header.control_len, payload, mux)
+}
+
+/// Decode one host function result payload, accepting a returned reader through `mux`.
+pub(crate) fn decode_result(
+    control_len: u32,
+    segments: Segments,
+    mux: &mut Mux,
+) -> Result<FunctionCallResult> {
+    let (control, mut exts) = decode_payload(control_len, segments)?;
+    FunctionCallResult::decode(&control, &mut exts, mux)
         .with_context(|| "failed to decode host function response")
 }
 

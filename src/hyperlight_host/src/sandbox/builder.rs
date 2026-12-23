@@ -8,6 +8,8 @@ use std::time::Duration;
 use hyperlight_common::func::ValueTuple;
 use tracing_core::LevelFilter;
 
+#[cfg(feature = "async-calls")]
+use crate::func::AsyncHostFunction;
 use crate::func::HostFunction;
 use crate::mem::memory_region::MemoryRegion;
 use crate::sandbox::MemoryResetStrategy;
@@ -289,6 +291,41 @@ impl SandboxBuilder {
             .inner_mut()
             .register_host_function(name, entry);
         self
+    }
+
+    /// Registers an async host function that guest tasks can await.
+    ///
+    /// Synchronous guest calls and posts fail without running it.
+    /// [`Sandbox::block_on`](crate::Sandbox::block_on) polls its futures on the calling thread.
+    /// Restoring, recreating, poisoning or dropping the sandbox drops them.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use std::sync::atomic::{AtomicU64, Ordering};
+    /// # use hyperlight_host::{Result, SandboxBuilder};
+    /// # fn example() -> Result<()> {
+    /// let calls = Arc::new(AtomicU64::new(0));
+    ///
+    /// let mut sandbox = SandboxBuilder::from_file("guest.bin")
+    ///     .host_function_async("Double", move |x: u64| {
+    ///         let calls = calls.clone();
+    ///
+    ///         async move {
+    ///             calls.fetch_add(1, Ordering::Relaxed);
+    ///             Ok(x * 2)
+    ///         }
+    ///     })
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "async-calls")]
+    pub fn host_function_async<Args: ValueTuple, Output: ValueTuple>(
+        self,
+        name: impl AsRef<str>,
+        host_func: impl AsyncHostFunction<Output, Args>,
+    ) -> Self {
+        self.host_function(name, HostFunction::new_async(host_func))
     }
 
     /// Registers the special "HostPrint" function for guest printing.

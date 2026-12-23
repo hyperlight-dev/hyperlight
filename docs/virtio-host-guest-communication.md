@@ -32,9 +32,9 @@ describe the direction in which payload bytes move.
   stream records and guest activity. Readable descriptors carry bytes to
   the host. A synchronous host call also includes writable descriptors
   in the same chain for the reply.
-* **H2G** carries host requests to guest functions and internal control
-  requests. The guest preposts writable buffers. The host fills and completes
-  them before entering the VM.
+* **H2G** carries host requests to guest functions, results of async host
+  calls and internal control requests. The guest preposts writable buffers.
+  The host fills and completes them before entering the VM.
 
 Two queues keep directional validation and capacity independent. H2G always
 contains uniform preposted receive buffers. G2H supports readable messages and
@@ -212,13 +212,14 @@ Every logical message has this byte layout:
 `payload_len` covers the control data and all external bytes. `control_len`
 covers the control data and never exceeds `payload_len`. The host reads it
 first so it can copy exactly the control data out of guest memory in one read
-before parsing. Request IDs are nonzero. Responses echo the request ID.
+before parsing. Request IDs are nonzero. Each side numbers its own requests.
+Responses echo the request ID.
 Posts, logs, stream records and `Status` messages use ID zero.
 
 The active message kinds are:
 
 * `Request`
-* `AsyncRequest` (H2G)
+* `AsyncRequest`
 * `Response`
 * `Post`
 * `Log`
@@ -387,19 +388,27 @@ waits once before the flush. A steady flow of results cannot starve streams.
 ### Async guest calls
 
 `AsyncRequest` (`0x09`) carries the same payload as `Request`. It allows
-the guest to send `Response(cid)` in a later turn. Each request leads
-one H2G batch. A synchronous function replies in that turn. An async
-function runs as a guest task and publishes its reply when it finishes.
+the guest to send `Response(cid)` in a later turn. A synchronous function
+replies in that turn. An async function runs as a guest task and publishes
+its reply when it finishes.
 
-Stream records follow the call, so a reader's data can share the batch of
-the call that transfers it. When the call leaves no buffer for waiting
-records, they get the next turn.
+Async calls wait in the host outbox with the results of async host calls.
+Before each turn the host writes the outbox in order into posted H2G buffers.
+The message that does not fit and those behind it wait for the next turn
+with their readers open. A call that exceeds the H2G capacity fails only its
+caller. A synchronous `Request` leads its batch. The guest reads the whole
+batch, then runs its calls in order.
+
+Stream records follow the outbox, so a reader's data can share the batch of
+the message that transfers it. When the outbox leaves no buffer for waiting
+records, they go before it in the next batch.
 
 The host matches responses by ID at every wait and halt, including during
 a synchronous call. Responses can arrive in any order. `Status` reports
 whether the guest needs another turn, not which calls have finished.
 
-The host skips calls dropped before dispatch. After publication the host
+A call takes its ID when it joins the outbox. The host skips a call whose
+caller dropped its future before the write. After publication the host
 reserves the ID until it receives the response, even if the caller drops
 its future. It decodes the response and releases the chain in either case.
 
@@ -445,6 +454,39 @@ Logs use readable G2H chains without writable response capacity. Each log
 triggers a wait. The host acknowledges it before resuming the guest.
 A wait for queue space can find an empty queue and still resume the guest.
 Only `VmAction::Halt` ends the dispatch.
+
+### Async host calls
+
+With `async-calls`, a guest task sends a G2H `AsyncRequest(cid)` and keeps
+running. It takes the send path of a `Post`, so its chain has no writable
+buffers and needs no VM exit. The host acknowledges it at the next wait or
+halt and starts the host function. A synchronous function runs at once.
+Only `Sandbox::block_on` polls the futures of host calls, between turns and in
+call order, and collects their results.
+
+The host writes results as H2G `Response(cid)` messages into posted buffers
+before a turn. Results share the outbox with async guest calls, so a result
+waits only for the messages queued before it. The guest reads results
+anywhere in a batch and rejects unknown or repeated IDs.
+
+The G2H queue size caps outstanding host calls. The guest counts a call until
+its result arrives, even if its future drops first. A call over the cap waits
+in the guest. Waiting calls go out in call order as results arrive, so an
+outstanding call must not depend on a waiting one.
+
+The guest never reuses the ID of an outstanding call. The host poisons the
+sandbox on ID zero, a reused ID or a call over the cap. Error replies would let
+a guest grow host memory without bound.
+
+A result that cannot transfer its readers, fails to encode or exceeds the H2G
+capacity becomes a host function error. An error that cannot be sent poisons
+the sandbox. A synchronous `Request` to an async function returns a guest
+error without running it. A `Post` to one fails like other posts.
+
+Dropping the guest future cancels a call that waits in the guest. A sent call
+has no cancel message, so its host function still runs. The guest discards the
+result on arrival, which closes its readers. A host built without `async-calls`
+rejects `AsyncRequest` and poisons the sandbox.
 
 ## Guest posts a host call
 
@@ -550,9 +592,11 @@ without reading the live rings. Retained aliases map live payload pages outside
 the scratch map, so capture copies them as ordinary memory.
 
 Capture fails with `HyperlightError::StreamsActive` while cross-boundary
-streams or guest tasks are live, including pending reader closes and
-dispatched calls awaiting replies. It checks the outstanding call IDs,
-the host Mux and the guest's last `ACTIVE` bit.
+streams or guest tasks are live, including pending reader closes, guest
+calls in the outbox or awaiting replies, and host calls that run or whose
+results wait.
+It checks the outstanding calls in both directions, the host Mux and the
+guest's last `ACTIVE` bit.
 
 Capture requires a stopped VM with no unfinished guest calls or live host
 chain handles. It runs entirely on the host. An unchanged sandbox can reuse
@@ -593,7 +637,8 @@ Layout validation and bootstrap generation precede changes to sandbox status,
 the cached snapshot, and memory mappings.
 
 Restore closes existing call handles and fails queued and outstanding calls.
-It starts a fresh host Mux and ends the current cross-boundary streams.
+It drops running host calls and unsent results. It starts a fresh host Mux
+and ends the current cross-boundary streams.
 Host writers fail with `ReaderClosed`. Host readers fail with `Aborted` after
 their buffered bytes, unless their stream already ended.
 
@@ -666,6 +711,6 @@ and VIRTIO feature negotiation are not supported.
 * Arena layout: [`src/hyperlight_common/src/layout.rs`](../src/hyperlight_common/src/layout.rs)
 * Guest transport: [`src/hyperlight_guest/src/transport`](../src/hyperlight_guest/src/transport)
 * Guest initialization: [`src/hyperlight_guest_bin/src/transport.rs`](../src/hyperlight_guest_bin/src/transport.rs)
-* Host G2H dispatch: [`src/hyperlight_host/src/sandbox/dispatch.rs`](../src/hyperlight_host/src/sandbox/dispatch.rs)
+* Host session, G2H dispatch and H2G writes: [`src/hyperlight_host/src/sandbox/session`](../src/hyperlight_host/src/sandbox/session)
 * Host runtime transport: [`src/hyperlight_host/src/mem/mgr.rs`](../src/hyperlight_host/src/mem/mgr.rs)
 * Host validation and snapshots: [`src/hyperlight_host/src/mem/virtq`](../src/hyperlight_host/src/mem/virtq)

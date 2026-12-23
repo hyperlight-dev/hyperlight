@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-//! Each guest turn handles at most one call from the host and polls ready tasks.
+//! Each guest turn runs the calls of one H2G batch in order, then polls ready tasks.
 //! Tasks can complete calls from earlier turns in any order.
+
+use alloc::vec::Vec;
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
@@ -36,12 +38,12 @@ pub(crate) fn internal_dispatch_function() {
     #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
     let trace = DispatchTrace::start();
 
-    let resp = run_guest_work();
+    let results = run_guest_work();
 
     #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
     trace.finish();
 
-    transport::finish_turn(resp).expect("Failed to finish the guest turn");
+    transport::finish_turn(results).expect("Failed to finish the guest turn");
 }
 
 /// Run the handler as a guest task and reply with the original call ID.
@@ -60,29 +62,28 @@ pub(crate) fn spawn_call<R: ResultType<HyperlightGuestError>>(
 }
 
 /// Run handlers and poll ready tasks outside transport borrows so they can call the host.
-fn run_guest_work() -> Option<(u32, FunctionCallResult)> {
-    let dispatch = transport::recv_h2g_dispatch().expect("H2G dispatch deserialization failed");
+fn run_guest_work() -> Vec<(u32, FunctionCallResult)> {
+    let calls = transport::recv_h2g_dispatch().expect("H2G dispatch deserialization failed");
 
     #[cfg(feature = "libc")]
     crate::refresh_libc_rng();
 
-    let resp = dispatch_call(dispatch);
+    let results = calls.into_iter().filter_map(dispatch_call).collect();
 
     // A returned stream's first window can share the response's halt.
     task::run_ready();
-    resp
+    results
 }
 
 /// A synchronous handler can answer either request. Only `AsyncCall` can start
 /// a task that publishes its own reply.
 ///
-/// Return `None` for progress or a successful task start. Lookup and startup
-/// errors need an immediate reply.
+/// Return `None` for a successful task start. Lookup and startup errors need an
+/// immediate reply.
 fn dispatch_call(dispatch: DispatchAction) -> Option<(u32, FunctionCallResult)> {
     let (cid, call, may_defer) = match dispatch {
         DispatchAction::Call(cid, call) => (cid, call, false),
         DispatchAction::AsyncCall(cid, call) => (cid, call, true),
-        DispatchAction::Progress => return None,
     };
 
     let _span = tracing::info_span!("call_guest_function", may_defer).entered();

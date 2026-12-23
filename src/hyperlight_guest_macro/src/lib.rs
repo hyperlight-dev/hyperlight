@@ -246,6 +246,8 @@ pub fn dispatch(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// The function arguments must be supported parameter types, and the return type must be
 /// a supported return type or a `Result<T, HyperlightGuestError>` with T being a supported
 /// return type.
+/// With `async-calls` on `hyperlight-guest-bin`, an `async fn` makes an async host call, which a
+/// guest task awaits.
 ///
 /// # Panic
 /// If the return type is not a Result, the generated function will panic if the host function
@@ -403,13 +405,18 @@ pub fn host_function(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
 
+    let call = if sig.asyncness.is_some() {
+        quote! { #crate_name::host_comm::call_host_async(#exported_name, (#(#args,)*)).await }
+    } else {
+        quote! { #crate_name::host_comm::call_host(#exported_name, (#(#args,)*)) }
+    };
+
     // Take the parts of the function declaration and generate a function definition
     // matching the provided declaration, but with a body that calls the host function.
     let output = quote! {
         #(#attrs)* #vis #sig {
             use #crate_name::__private::FromResult;
-            use #crate_name::host_comm::call_host;
-            <#ret as FromResult>::from_result(call_host(#exported_name, (#(#args,)*)))
+            <#ret as FromResult>::from_result(#call)
         }
     };
 

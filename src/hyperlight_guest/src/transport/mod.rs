@@ -9,12 +9,17 @@
 mod backing;
 mod codec;
 pub mod context;
+#[cfg(feature = "async-calls")]
+mod host_calls;
 pub mod mem;
 
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 pub use context::{DispatchAction, GuestContext, QueueConfig};
+#[cfg(feature = "async-calls")]
+pub use host_calls::HostCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 pub(crate) use mem::GuestMemOps;
 
@@ -26,7 +31,7 @@ const INITIALIZED: u8 = 1;
 static INIT_STATE: AtomicU8 = AtomicU8::new(UNINITIALIZED);
 static GLOBAL_CONTEXT: SyncWrap<RefCell<Option<GuestContext>>> = SyncWrap(RefCell::new(None));
 
-/// A static's value, shared without synchronization.
+/// A value shared without synchronization.
 pub(crate) struct SyncWrap<T>(pub(crate) T);
 
 // SAFETY: Hyperlight guests have one vCPU and serialize guest entry.
@@ -39,13 +44,27 @@ pub fn is_initialized() -> bool {
 
 /// Run a closure with the global virtqueue context.
 ///
+/// Tasks whose host calls finish in the closure wake after the borrow, since a waker can use the
+/// context.
+///
 /// # Panics
 ///
 /// Panics if the context is uninitialized or already borrowed.
 pub fn with_ctx<R>(f: impl FnOnce(&mut GuestContext) -> R) -> R {
     assert!(is_initialized(), "transport context not initialized");
-    let mut ctx = GLOBAL_CONTEXT.0.borrow_mut();
-    f(ctx.as_mut().expect("transport context missing"))
+
+    let (out, wakes) = {
+        let mut ctx = GLOBAL_CONTEXT.0.borrow_mut();
+        let ctx = ctx.as_mut().expect("transport context missing");
+
+        (f(ctx), core::mem::take(&mut ctx.wakes))
+    };
+
+    for waker in wakes {
+        waker.wake();
+    }
+
+    out
 }
 
 /// Install the global transport context.
@@ -82,9 +101,9 @@ pub fn complete_initialization() -> Result<()> {
     with_ctx(GuestContext::complete_initialization)
 }
 
-/// Receive one dispatch action without holding the transport borrow during guest execution.
+/// Receive the calls of one H2G batch without holding the transport borrow during guest execution.
 #[inline]
-pub fn recv_h2g_dispatch() -> Result<DispatchAction> {
+pub fn recv_h2g_dispatch() -> Result<Vec<DispatchAction>> {
     with_ctx(GuestContext::recv_h2g_dispatch)
 }
 
@@ -94,12 +113,12 @@ pub fn publish_h2g_result(cid: u32, result: FunctionCallResult) -> Result<()> {
     with_ctx(|ctx| ctx.publish_h2g_result(cid, result))
 }
 
-/// Publish the immediate reply before any records for the readers it transfers.
+/// Publish the immediate replies before any records for the readers they transfer.
 /// Flush streams, report activity and refill H2G even on turns without a reply.
 #[inline]
-pub fn finish_turn(resp: Option<(u32, FunctionCallResult)>) -> Result<()> {
+pub fn finish_turn(results: Vec<(u32, FunctionCallResult)>) -> Result<()> {
     with_ctx(|ctx| {
-        if let Some((cid, result)) = resp {
+        for (cid, result) in results {
             ctx.publish_h2g_result(cid, result)?;
         }
 
