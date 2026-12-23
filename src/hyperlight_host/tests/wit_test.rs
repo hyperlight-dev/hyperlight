@@ -1127,6 +1127,118 @@ mod wit_test {
         ));
     }
 
+    /// Malformed values that hold a resource before the byte that they lack.
+    ///
+    /// The glue takes the resource out of the table, then drops it. A destructor can lock the
+    /// table, for example to write a future of a resource that crossed.
+    mod truncated_after_a_resource {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use hyperlight_common::component::Negative;
+        use hyperlight_host::Sandbox;
+
+        use super::{
+            Callable, HostFunctions, ReplyWith, SandboxBuilder, ValueTuple, simple_guest_as_pathbuf,
+        };
+
+        mod bindings {
+            hyperlight_component_macro::host_bindgen!(
+                inline: r#"
+                    package test:truncated;
+
+                    world test {
+                        import resources;
+                        export guest;
+                    }
+
+                    interface resources {
+                        resource item;
+                        consume: func(x: tuple<item, bool>);
+                    }
+
+                    interface guest {
+                        use resources.{item};
+                        swap: func(x: item) -> tuple<item, bool>;
+                    }
+                "#
+            );
+        }
+
+        use bindings::test::truncated::{Guest, Resources, TestExports, TestImports, resources};
+
+        /// Sends whether its table is unlocked when it drops.
+        struct Item {
+            table: Arc<Mutex<bindings::TestResources<Host>>>,
+            unlocked: mpsc::Sender<bool>,
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                self.unlocked.send(self.table.try_lock().is_ok()).unwrap();
+            }
+        }
+
+        struct Host;
+
+        #[allow(refining_impl_trait)]
+        impl TestImports<Negative> for Host {
+            type Resources = Self;
+
+            fn resources(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl resources::Item<Negative> for Host {
+            type T = Item;
+        }
+
+        impl Resources<Negative> for Host {
+            fn consume(&mut self, _x: (Item, bool)) {}
+        }
+
+        /// Stands in for a guest that passes its argument, a handle, to `consume`.
+        struct ConsumeHandle(Sandbox);
+
+        impl Callable for ConsumeHandle {
+            fn call<Output: ValueTuple>(
+                &mut self,
+                _func_name: &str,
+                args: impl ValueTuple,
+            ) -> hyperlight_host::Result<Output> {
+                let (handle,) = <(Vec<u8>,)>::from_value(args.into_value())?;
+                let name = "test:truncated/resources#consume".to_string();
+
+                self.0.call("FuzzHostFunc", (name, handle))
+            }
+        }
+
+        #[test]
+        fn argument_drops_its_resource_with_the_table_unlocked() {
+            let mut sb = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .build()
+                .unwrap();
+            let table = bindings::register_host_functions(&mut sb, Host).unwrap();
+            let mut target = bindings::TestSandbox::new(ConsumeHandle(sb), table.clone());
+            let (unlocked, receiver) = mpsc::channel();
+
+            assert!(target.guest().swap(Item { table, unlocked }).is_err());
+            assert_eq!(receiver.try_recv(), Ok(true));
+        }
+
+        #[test]
+        fn result_drops_its_resource_with_the_table_unlocked() {
+            let table =
+                bindings::register_host_functions(&mut HostFunctions::empty(), Host).unwrap();
+            let first_handle = ReplyWith(0u32.to_le_bytes().to_vec());
+            let mut target = bindings::TestSandbox::new(first_handle, table.clone());
+            let (unlocked, receiver) = mpsc::channel();
+
+            assert!(target.guest().swap(Item { table, unlocked }).is_err());
+            assert_eq!(receiver.try_recv(), Ok(true));
+        }
+    }
+
     prop_compose! {
         fn arb_testrecord()(contents in ".*", length in any::<u64>()) -> roundtrip::Testrecord {
             roundtrip::Testrecord { contents, length }

@@ -246,20 +246,24 @@ impl Drop for ReentryGuard {
     }
 }
 
-/// Lock a `host_bindgen!` resource table, or return `None` when a [`ReentryGuard`] on this
-/// thread marks it.
+/// Lock a `host_bindgen!` resource table. Fails when a [`ReentryGuard`] on this thread marks it.
+///
+/// The glue locks the table for one access at a time. A value that drops because a later one is
+/// malformed runs its destructor, which can need the table.
 ///
 /// A poisoned table stays usable. A panic leaves every entry valid, and lent entries stay gated
 /// by their own flag.
 #[doc(hidden)]
-pub fn lock_table<T>(table: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+pub fn lock_table<T>(table: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     let address = ptr::from_ref(table).cast::<()>();
 
     if GUARDED_TABLES.with_borrow(|guarded| guarded.contains(&address)) {
-        return None;
+        return Err(new_error!(
+            "resource table is in use by a host function with a borrowed parameter"
+        ));
     }
 
-    Some(table.lock().unwrap_or_else(PoisonError::into_inner))
+    Ok(table.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 #[cfg(test)]
@@ -371,7 +375,7 @@ mod tests {
         let _lock = table.lock().unwrap();
         let _guard = ReentryGuard::new(&table);
 
-        assert!(lock_table(&table).is_none());
+        assert!(lock_table(&table).is_err());
     }
 
     #[test]
@@ -379,7 +383,7 @@ mod tests {
         let table = Mutex::new(0);
         drop(ReentryGuard::new(&table));
 
-        assert!(lock_table(&table).is_some());
+        assert!(lock_table(&table).is_ok());
     }
 
     #[test]
@@ -388,7 +392,7 @@ mod tests {
         let other_table = Mutex::new(0);
         let _guard = ReentryGuard::new(&guarded_table);
 
-        assert!(lock_table(&other_table).is_some());
+        assert!(lock_table(&other_table).is_ok());
     }
 
     /// This thread marks the table without locking it, so the other thread's lock succeeds.
@@ -398,7 +402,7 @@ mod tests {
         let _guard = ReentryGuard::new(&table);
 
         let locked =
-            thread::scope(|scope| scope.spawn(|| lock_table(&table).is_some()).join().unwrap());
+            thread::scope(|scope| scope.spawn(|| lock_table(&table).is_ok()).join().unwrap());
 
         assert!(locked);
     }

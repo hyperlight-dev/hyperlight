@@ -9,7 +9,7 @@ use crate::emit::{
     kebab_to_exports_name, kebab_to_fn, kebab_to_getter, kebab_to_imports_name, kebab_to_namespace,
     kebab_to_type, kebab_to_var, split_wit_name,
 };
-use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
+use crate::etypes::{Component, ExternDecl, ExternDesc, Handleable, Instance, Tyvar, Value};
 use crate::hl::{
     any_func, emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers,
     emit_hl_marshal_result, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
@@ -30,16 +30,6 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => {
-                    // An async function's glue runs without the wrapper, so it clones the table.
-                    let rts_arc = if ft.async_ {
-                        quote! { __hl_rt }
-                    } else {
-                        quote! { self.rt }
-                    };
-                    let mut s = s.clone();
-                    s.rts_arc = Some(rts_arc.clone());
-                    let s = &mut s;
-
                     let param_decls = ft
                         .params
                         .iter()
@@ -82,9 +72,6 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
 
                     let marshal_args = quote! {
                         let __marshalled = {
-                            let mut __rts = #rts_arc
-                                .lock()
-                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                             #marshal_readers
                             #[allow(clippy::unused_unit)]
                             (#(#marshal,)*)
@@ -93,14 +80,12 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     let unmarshal_result = quote! {
                         #unmarshal_readers
                         #[allow(clippy::unused_unit)]
-                        let mut __rts = #rts_arc
-                            .lock()
-                            .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                        #[allow(clippy::unused_unit)]
                         ::std::result::Result::Ok(#unmarshal)
                     };
 
                     if ft.async_ {
+                        // The glue runs without the wrapper, so it clones the resource table.
+                        //
                         // The sandbox unmarshals the result when the guest replies, so the table
                         // gives up what the result owns even if the caller dropped its future.
                         quote! {
@@ -119,6 +104,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     } else {
                         quote! {
                             fn #n(&mut self, #(#param_decls),*) -> #result_decl {
+                                let __hl_rt = &self.rt;
                                 let mut __to_cleanup = Vec::<Box<dyn Drop>>::new();
                                 #marshal_args
                                 let #ret = self.sb.with_sync(|__sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(__sb,
@@ -299,6 +285,18 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             tracing::debug!("providing host function {}", hln);
+
+            // Borrows point into the resource table, so a function with one runs with the table
+            // locked. The guard makes the future codecs that the function runs fail instead of
+            // deadlocking.
+            s.holds_table = ft.params.iter().any(|p| has_borrow(&p.ty));
+            let hold_table = s.holds_table.then(|| {
+                quote! {
+                    let __rts = ::hyperlight_host::sandbox::lock_table(&__hl_rt)?;
+                    let __hl_reentry = ::hyperlight_host::sandbox::ReentryGuard::new(&__hl_rt);
+                }
+            });
+
             let (mut pds, pus) = ft
                 .params
                 .iter()
@@ -310,6 +308,7 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     )
                 })
                 .unzip::<_, _, Vec<_>, Vec<_>>();
+            s.holds_table = false;
 
             let unmarshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                 pds.push(quote! {
@@ -354,8 +353,6 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 };
             }
 
-            // Glue without borrowed parameters unmarshals them into these locals, then unlocks the
-            // resource table for the call, so the future codecs that the function runs can lock it.
             let ids = ft
                 .params
                 .iter()
@@ -368,17 +365,15 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 // one.
                 return quote! {
                     let #outer_id = #orig_id.clone();
-                    let __captured_rts = rts.clone();
+                    let __hl_rt = rts.clone();
                     sb.register_host_function_async(#hln, move |#(#pds),*| {
                         let __hl_args = (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
-                            let mut __rts = __captured_rts.lock()
-                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                             #unmarshal_readers
                             #(let #ids = #pus;)*
                             Ok((#(#ids,)*))
                         })();
                         let #outer_id = #outer_id.clone();
-                        let __captured_rts = __captured_rts.clone();
+                        let __hl_rt = __hl_rt.clone();
 
                         async move {
                             let (#(#ids,)*) = __hl_args?;
@@ -397,32 +392,20 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                                     .map(::std::result::Result::Ok)
                             })
                             .await?;
-                            let mut __rts = __captured_rts.lock()
-                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                             Ok::<_, ::hyperlight_host::error::HyperlightError>(#marshal_result)
                         }
                     })?;
                 };
             }
 
-            let call = if ft.params.iter().any(|p| has_borrow(&p.ty)) {
-                // Borrows point into the resource table, so it stays locked for the call. The
-                // guard makes the future codecs that the function runs fail instead of deadlocking.
-                quote! {
-                    let __hl_reentry = ::hyperlight_host::sandbox::ReentryGuard::new(&__captured_rts);
-                    #inner_preamble
-                    let #ret = #callname(
-                        ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
-                            &mut #inner_id
-                        ),
-                        #(#pus),*
-                    );
-                }
-            } else {
-                quote! {
-                    #(let #ids = #pus;)*
-                    ::core::mem::drop(__rts);
+            quote! {
+                let #outer_id = #orig_id.clone();
+                let __hl_rt = rts.clone();
+                sb.register_host_function(#hln, move |#(#pds),*| {
+                    #unmarshal_readers
                     let #ret = {
+                        #hold_table
+                        #(let #ids = #pus;)*
                         #inner_preamble
                         #callname(
                             ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
@@ -431,19 +414,6 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                             #(#ids),*
                         )
                     };
-                    let mut __rts = __captured_rts.lock()
-                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                }
-            };
-
-            quote! {
-                let #outer_id = #orig_id.clone();
-                let __captured_rts = rts.clone();
-                sb.register_host_function(#hln, move |#(#pds),*| {
-                    let mut __rts = __captured_rts.lock()
-                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                    #unmarshal_readers
-                    #call
                     Ok(#marshal_result)
                 })?;
             }
@@ -508,36 +478,24 @@ fn kebab_to_wrapper_name(trait_name: &str) -> Ident {
 }
 
 /// Emit (via returning) code to register a host function that drops
-/// the resource behind a handle the guest owns, or `None` if `v` is
-/// not a host resource. `i` is the index of `v`, which names its
-/// resource table.
+/// the resource behind a handle the guest owns, or `None` if the
+/// bound variable `i` is not a host resource.
 ///
 /// The host function takes the value out of an owned table entry,
-/// unlocks the table, then drops the value. It fails on any other
-/// handle, so the guest cannot clear an entry the host lent it. The
-/// guest posts its drops, so a failure poisons the sandbox.
-fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
-    let hln = emit_resource_drop_hl_name(v)?;
-    let rid = format_ident!("resource{}", i);
+/// then drops it. It fails on any other handle, so the guest cannot
+/// clear an entry the host lent it. The guest posts its drops, so a
+/// failure poisons the sandbox.
+fn emit_resource_drop(s: &mut State, i: u32) -> Option<TokenStream> {
+    let hln = emit_resource_drop_hl_name(&s.bound_vars[i as usize])?;
+    let handle = format_ident!("handle");
+    let own = Value::Own(Handleable::Var(Tyvar::Bound(i)));
+    let value = emit_hl_unmarshal_param(s, handle.clone(), &own);
 
     Some(quote! {
-        let captured_rts = rts.clone();
-        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<u8>| {
-            let rts = captured_rts.lock()
-                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-
-            // A handle is a 4-byte little-endian `u32` on the wire.
-            let value = handle
-                .first_chunk::<4>()
-                .and_then(|i| rts.#rid.get(u32::from_le_bytes(*i) as usize))
-                .and_then(::hyperlight_common::resource::ResourceEntry::take);
-
-            // Unlock first, so the value's destructor cannot poison the table.
-            ::std::mem::drop(rts);
-
-            value
-                .map(::std::mem::drop)
-                .ok_or_else(|| ::hyperlight_host::new_error!("invalid resource handle"))
+        let __hl_rt = rts.clone();
+        sb.register_host_function(#hln, move |#handle: ::std::vec::Vec<u8>| {
+            ::core::mem::drop(#value);
+            Ok(())
         })?;
     })
 }
@@ -573,16 +531,12 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         false,
     );
 
-    let drops = s
-        .bound_vars
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| emit_resource_drop(i, v))
+    let drops = (0..s.bound_vars.len() as u32)
+        .filter_map(|i| emit_resource_drop(&mut s, i))
         .collect::<Vec<_>>();
 
     s.var_offset = ct.instance.evars.len();
     s.cur_trait = Some(import_trait.clone());
-    s.rts_arc = Some(quote! { __captured_rts });
     let imports = ct
         .imports
         .iter()

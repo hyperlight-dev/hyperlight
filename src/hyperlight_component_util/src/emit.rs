@@ -419,10 +419,10 @@ pub struct State<'a, 'b, M = Mod> {
     /// emitted, e.g. `wasi:http/types@0.2.0`. Wire function names are
     /// derived from it.
     pub cur_instance: Option<String>,
-    /// An expression for the `Arc` of the resource table in the host
-    /// glue being emitted. Future codecs that outlive the call lock
-    /// it through a `Weak`.
-    pub rts_arc: Option<TokenStream>,
+    /// Whether the host glue being emitted holds the resource table
+    /// locked in `__rts`. Otherwise it locks the table, whose `Arc`
+    /// is `__hl_rt`, for each access.
+    pub holds_table: bool,
     /// The path of a module that represents streams and futures in
     /// the glue being emitted, for glue that hands them to another
     /// runtime, such as Wasmtime in hyperlight-wasm. When it is set,
@@ -505,7 +505,7 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             is_wasmtime_guest,
             colliding_import_names: HashSet::new(),
             cur_instance: None,
-            rts_arc: None,
+            holds_table: false,
             stream_bridge: None,
         }
     }
@@ -530,7 +530,7 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             is_wasmtime_guest: self.is_wasmtime_guest,
             colliding_import_names: self.colliding_import_names.clone(),
             cur_instance: self.cur_instance.clone(),
-            rts_arc: self.rts_arc.clone(),
+            holds_table: self.holds_table,
             stream_bridge: self.stream_bridge.clone(),
         }
     }

@@ -16,12 +16,14 @@ use std::task::Poll;
 use hyperlight_common::access::SyncHandle;
 use hyperlight_common::component::Negative;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
+use hyperlight_common::func::ValueTuple;
 use hyperlight_common::resource::BorrowedResourceGuard;
 use hyperlight_common::stream::DEFAULT_WINDOW;
 use hyperlight_host::future::{self, FutureReader, MAX_VALUE};
+use hyperlight_host::sandbox::{AsyncCallable, CallHandle, Callable};
 use hyperlight_host::stream::{self, StreamError, StreamReader};
 #[allow(deprecated)]
-use hyperlight_host::{GuestBinary, HyperlightError, Sandbox, UninitializedSandbox};
+use hyperlight_host::{GuestBinary, HostFunctions, HyperlightError, Sandbox, UninitializedSandbox};
 use hyperlight_testing::{simple_guest_as_pathbuf, wit_guest_as_pathbuf};
 
 pub mod common; // pub to disable dead_code warning
@@ -55,6 +57,8 @@ async fn yield_once() {
 thread_local! {
     /// The values of the tokens that this thread dropped.
     static DROPPED_TOKENS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// Runs when this thread drops its next token.
+    static ON_TOKEN_DROP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// A host token of `streams.wit`.
@@ -64,6 +68,10 @@ struct WitToken(u32);
 impl Drop for WitToken {
     fn drop(&mut self) {
         DROPPED_TOKENS.with_borrow_mut(|tokens| tokens.push(self.0));
+
+        if let Some(on_drop) = ON_TOKEN_DROP.take() {
+            on_drop();
+        }
     }
 }
 
@@ -568,6 +576,51 @@ fn wit_host_function_with_a_borrow_fails_to_read_a_token_future_that_crossed() {
     );
 }
 
+/// Stands in for a guest that returns a malformed future. Its payload is the handle of the first
+/// token, and a trailing byte.
+struct TrailingByteGuest;
+
+impl Callable for TrailingByteGuest {
+    fn call<Output: ValueTuple>(
+        &mut self,
+        _func_name: &str,
+        _args: impl ValueTuple,
+    ) -> hyperlight_host::Result<Output> {
+        let index = 0u32.to_le_bytes().to_vec();
+        let payload = closed_stream(&[0; 5]);
+
+        Ok(Output::from_value((index, vec![payload]).into_value())?)
+    }
+}
+
+impl AsyncCallable for TrailingByteGuest {
+    fn call_handle(&mut self) -> hyperlight_host::Result<CallHandle> {
+        unreachable!("the test calls no async function")
+    }
+}
+
+/// The token's destructor can write a future of another token that crossed, which locks the table.
+#[test]
+fn wit_token_of_a_malformed_future_drops_with_the_table_unlocked() {
+    let host = WitHost::default();
+    let rt = wit_bindings::register_host_functions(&mut HostFunctions::empty(), host).unwrap();
+    let mut sandbox = wit_bindings::StreamsSandbox::new(TrailingByteGuest, Arc::clone(&rt));
+    let (input, writer) = future::new();
+    writer.write(WitToken(7)).unwrap();
+    let output = sandbox.guest_streams().forward_token(input).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    ON_TOKEN_DROP.set(Some(Box::new(move || {
+        sender.send(rt.try_lock().is_ok()).unwrap();
+    })));
+
+    assert_eq!(
+        poll_once(output.into_future()),
+        Poll::Ready(Err(StreamError::InvalidValue))
+    );
+    assert_eq!(receiver.try_recv(), Ok(true));
+}
+
 /// The host forwards the stream that the guest wrote, since the payload type matches.
 #[test]
 fn wit_guest_function_reads_a_token_future_that_it_returned() {
@@ -902,6 +955,25 @@ mod async_params_named_like_generated_locals {
             world w {
                 import names;
                 export names;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod borrows_before_futures_of_resources {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:borrow-future;
+
+            interface i {
+                resource res {
+                    replace: func(f: future<res>);
+                }
+            }
+
+            world w {
+                import i;
             }
         "#,
         world: "w",

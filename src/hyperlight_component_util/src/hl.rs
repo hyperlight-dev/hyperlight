@@ -447,10 +447,15 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             } else {
                 let rid = format_ident!("resource{}", vi);
                 let value = format_ident!("{}_value", id);
+                let table = if s.holds_table {
+                    quote! { __rts }
+                } else {
+                    quote! { ::hyperlight_host::sandbox::lock_table(&__hl_rt)? }
+                };
                 let entry = emit_check(
                     s,
                     quote! {
-                        __rts.#rid
+                        #table.#rid
                             .get(#index as usize)
                             .and_then(::hyperlight_common::resource::ResourceEntry::take)
                     },
@@ -823,13 +828,10 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                     alloc::vec::Vec::from(u32::to_le_bytes(#rep))
                 }
             } else {
-                let rid = format_ident!("resource{}", vi);
-                let index = format_ident!("{}_index", id);
-                quote! {
-                    let #index = __rts.#rid.len();
-                    __rts.#rid.push_back(::hyperlight_common::resource::ResourceEntry::give(#id));
-                    alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
-                }
+                emit_table_push(
+                    vi,
+                    quote! { ::hyperlight_common::resource::ResourceEntry::give(#id) },
+                )
             }
         }
         Value::Borrow(ht) => {
@@ -845,12 +847,10 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                     alloc::vec::Vec::from(u32::to_le_bytes(#id.rep #call))
                 }
             } else {
-                let rid = format_ident!("resource{}", vi);
-                let index = format_ident!("{}_index", id);
                 let guard = format_ident!("{}_guard", id);
                 let entry = format_ident!("{}_entry", id);
+                let push = emit_table_push(vi, quote! { #entry });
                 quote! {
-                    let #index = __rts.#rid.len();
                     let (#guard, #entry) = unsafe {
                         // # Safety
                         // The returned resource guard is placed in
@@ -859,8 +859,7 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                         ::hyperlight_common::resource::ResourceEntry::lend(#id)
                     };
                     __to_cleanup.push(Box::new(#guard));
-                    __rts.#rid.push_back(#entry);
-                    alloc::vec::Vec::from(u32::to_le_bytes(#index as u32))
+                    #push
                 }
             }
         }
@@ -1189,57 +1188,28 @@ pub(crate) fn emit_stream_bridge(s: &State) -> Option<TokenStream> {
 /// the stream that carries its value.
 ///
 /// Payloads with a `FutureValue` impl use it. Bindings marshal the others as calls marshal them.
-/// A host payload with an owned resource goes into the resource table. A later write fails when
-/// the table is gone or held by the writing thread.
+/// A write after the crossing fails when its value needs a resource table that is gone, or held
+/// by the writing thread.
 fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
-        return quote! {
-            ::hyperlight_common::future::FutureReader::into_stream_with(
-                #id,
-                ::hyperlight_common::future::PayloadType::RAW
-                    .with(::hyperlight_common::future::FutureValue::encode),
-            )
-        };
+        return quote! { ::hyperlight_common::future::FutureReader::into_stream(#id) };
     };
 
     let name = payload_type_name(s, vt);
     let marshal = emit_hl_marshal_value(s, format_ident!("__hl_value"), vt);
-    let encode = format_ident!("{}_encode", id);
 
-    if s.is_guest || !has_own(vt) {
-        return quote! {
-            let #encode = ::hyperlight_common::future::FutureReader::value_encoder(
-                &#id,
-                |__hl_value| ::core::convert::From::from({ #marshal }),
-            );
-            ::hyperlight_common::future::FutureReader::into_stream_with(
-                #id,
-                ::hyperlight_common::future::PayloadType::named(#name).with(#encode),
-            )
-        };
-    }
-
-    let table = emit_table_weak(s);
-    let lock = emit_table_lock();
+    let encode = emit_future_codec(
+        s,
+        vt,
+        quote! { __hl_value },
+        quote! { ::core::option::Option::Some(::core::convert::From::from({ #marshal })) },
+    );
 
     quote! {
-        let #encode = ::hyperlight_common::future::FutureReader::encoder(
-            &#id,
-            &*__rts,
-            |__rts, __hl_value| ::core::convert::From::from({ #marshal }),
-        );
-        ::hyperlight_common::future::FutureReader::into_stream_split(
+        let __hl_encode = ::hyperlight_common::future::FutureReader::value_encoder(&#id, #encode);
+        ::hyperlight_common::future::FutureReader::into_stream_with(
             #id,
-            ::hyperlight_common::future::PayloadType::named(#name).with((
-                |__hl_value| #encode(&mut *__rts, __hl_value),
-                {
-                    #table
-                    move |__hl_value| {
-                        #lock
-                        ::core::option::Option::Some(#encode(&mut *__rts, __hl_value))
-                    }
-                },
-            )),
+            ::hyperlight_common::future::PayloadType::named(#name).with(__hl_encode),
         )
     }
 }
@@ -1248,9 +1218,8 @@ fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) ->
 /// that its stream carries.
 ///
 /// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
-/// trailing bytes make it invalid. Host unmarshaling errors make it invalid too. A host payload
-/// with an owned resource takes it from the resource table, which the function locks. The
-/// function returns `None` when the table is gone or held by the reading thread.
+/// trailing bytes make it invalid. Host unmarshaling errors make it invalid too, such as a
+/// resource table that is gone, or held by the reading thread.
 fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
     let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
         return quote! {
@@ -1259,36 +1228,59 @@ fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
         };
     };
 
-    let name = payload_type_name(s, vt);
-    let unmarshal = emit_hl_unmarshal_value(s, format_ident!("__hl_payload"), vt);
+    // The function outlives the call, so it cannot use a table that the call holds.
+    let mut s = s.clone();
+    s.holds_table = false;
 
-    let unmarshal = if s.is_guest {
-        unmarshal
-    } else {
+    let name = payload_type_name(&mut s, vt);
+    let unmarshal = emit_hl_unmarshal_value(&mut s, format_ident!("__hl_payload"), vt);
+
+    let decode = emit_future_codec(
+        &s,
+        vt,
+        quote! { __hl_bytes: ::hyperlight_common::func::Bytes },
         quote! {
-            (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
-                ::std::result::Result::Ok({ #unmarshal })
-            })()
-            .ok()?
-        }
+            let __hl_payload = &__hl_bytes[..];
+            let (__hl_value, __hl_len) = { #unmarshal };
+            (__hl_len == __hl_payload.len()).then_some(__hl_value)
+        },
+    );
+
+    quote! { ::hyperlight_common::future::PayloadType::named(#name).with(#decode) }
+}
+
+/// Emit the function of a future codec with payload `vt`, a closure that returns the `Option`
+/// that `body` computes from `param`.
+///
+/// On the host, an error in `body` returns `None`. The closure outlives the call, so it holds
+/// the resource table through a `Weak`. The table can hold the closure through a resource, so a
+/// strong reference would keep the table alive after its sandbox drops.
+fn emit_future_codec(s: &State, vt: &Value, param: TokenStream, body: TokenStream) -> TokenStream {
+    if s.is_guest {
+        return quote! { move |#param| { #body } };
+    }
+
+    let body = quote! {
+        (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+            ::std::result::Result::Ok({ #body })
+        })()
+        .ok()
+        .flatten()
     };
 
-    let (table, lock) = if !s.is_guest && has_own(vt) {
-        (emit_table_weak(s), emit_table_lock())
-    } else {
-        (TokenStream::new(), TokenStream::new())
-    };
+    if !has_own(vt) {
+        return quote! { move |#param| { #body } };
+    }
 
     quote! {
-        ::hyperlight_common::future::PayloadType::named(#name).with({
-            #table
-            move |__hl_bytes: ::hyperlight_common::func::Bytes| {
-                #lock
-                let __hl_payload = &__hl_bytes[..];
-                let (__hl_value, __hl_len) = { #unmarshal };
-                (__hl_len == __hl_payload.len()).then_some(__hl_value)
+        {
+            let __hl_table = ::std::sync::Arc::downgrade(&__hl_rt);
+
+            move |#param| {
+                let __hl_rt = __hl_table.upgrade()?;
+                #body
             }
-        })
+        }
     }
 }
 
@@ -1400,26 +1392,16 @@ pub(crate) fn has_borrow(vt: &Value) -> bool {
     }
 }
 
-/// Emit a statement that downgrades the `Arc` of the resource table into `__hl_table`, for a
-/// future codec that outlives the call.
-///
-/// The table can hold the codec through a resource, so a strong reference would keep the table
-/// alive after its sandbox drops.
-fn emit_table_weak(s: &State) -> TokenStream {
-    let Some(arc) = &s.rts_arc else {
-        panic!("host future codecs need the resource table");
-    };
+/// Emit an expression that adds `entry` to the host's table of the resource with index `vi`. It
+/// typechecks as `Vec<u8>`, the u32 handle of the entry.
+fn emit_table_push(vi: u32, entry: TokenStream) -> TokenStream {
+    let rid = format_ident!("resource{}", vi);
 
-    quote! { let __hl_table = ::std::sync::Arc::downgrade(&#arc); }
-}
-
-/// Emit statements that lock `__hl_table` into `__rts`, the table that resource marshaling uses.
-/// The codec returns `None` when the table is gone, or when a host function with a borrowed
-/// parameter holds it on this thread.
-fn emit_table_lock() -> TokenStream {
     quote! {
-        let __hl_table = __hl_table.upgrade()?;
-        let mut __rts = ::hyperlight_host::sandbox::lock_table(&__hl_table)?;
+        let __hl_table = &mut ::hyperlight_host::sandbox::lock_table(&__hl_rt)?.#rid;
+        let __hl_handle = __hl_table.len() as u32;
+        __hl_table.push_back(#entry);
+        alloc::vec::Vec::from(u32::to_le_bytes(__hl_handle))
     }
 }
 
