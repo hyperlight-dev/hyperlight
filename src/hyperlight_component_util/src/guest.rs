@@ -13,9 +13,9 @@ use crate::etypes::{
     Component, Defined, ExternDecl, ExternDesc, Func, Handleable, Instance, Tyvar,
 };
 use crate::hl::{
-    emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers, emit_hl_marshal_result,
-    emit_hl_unmarshal_param, emit_hl_unmarshal_readers, emit_hl_unmarshal_result,
-    emit_resource_drop_hl_name, has_stream,
+    emit_fn_hl_name, emit_hl_closure_params, emit_hl_marshal_args, emit_hl_marshal_return,
+    emit_hl_return_type, emit_hl_unmarshal_param, emit_hl_unmarshal_return,
+    emit_resource_drop_hl_name,
 };
 use crate::{resource, rtypes};
 
@@ -41,19 +41,9 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             let result_decl = rtypes::emit_func_result(s, &ft.result);
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             let ret = format_ident!("__ret");
-            let mut marshal = ft
-                .params
-                .iter()
-                .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
-                .collect::<Vec<_>>();
-            let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
-
-            let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
-                marshal.push(quote! { __hl_readers });
-                emit_hl_marshal_readers()
-            } else {
-                TokenStream::new()
-            };
+            let args = emit_hl_marshal_args(s, ft);
+            let ret_type = emit_hl_return_type(s, ft);
+            let unmarshal = emit_hl_unmarshal_return(s, ret.clone(), ft);
 
             let fnname = kebab_to_fn(ed.kebab_name);
             let n = match &fnname {
@@ -67,37 +57,20 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
             let decl = if ft.async_ {
                 quote! {
                     async fn #n(_: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
-                        #marshal_readers
                         ::hyperlight_guest_bin::host_comm::call_host_async_with(
                             #hln,
-                            (#(#marshal,)*),
-                            |#ret: ::alloc::vec::Vec<u8>| #unmarshal,
+                            #args,
+                            |#ret: #ret_type| #unmarshal,
                         )
                         .await
                         .unwrap_or_else(|__hl_error| panic!("bad result from host {}: {:?}", #hln, __hl_error))
                     }
                 }
             } else {
-                let (ret_type, unmarshal_readers) = if ft.result.as_ref().is_some_and(has_stream) {
-                    let unmarshal_readers = emit_hl_unmarshal_readers();
-
-                    (
-                        quote! { (::alloc::vec::Vec<u8>, ::alloc::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>) },
-                        quote! {
-                            let (#ret, __hl_readers) = #ret;
-                            #unmarshal_readers
-                        },
-                    )
-                } else {
-                    (quote! { ::alloc::vec::Vec<u8> }, TokenStream::new())
-                };
-
                 quote! {
                     fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                        #marshal_readers
-                        let #ret = ::hyperlight_guest_bin::host_comm::call_host::<#ret_type>(#hln, (#(#marshal,)*));
+                        let #ret = ::hyperlight_guest_bin::host_comm::call_host::<#ret_type>(#hln, #args);
                         let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
-                        #unmarshal_readers
                         #[allow(clippy::unused_unit)]
                         #unmarshal
                     }
@@ -219,80 +192,25 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                 return emit_async_export(s, &fname, n, ft, &get_instance);
             }
 
-            let mut pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
-            let (pds, pus) = ft.params.iter().enumerate()
-                .map(|(i, p)| {
-                    let id = kebab_to_var(p.name.name);
-                    let pd = quote! { let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#id) = &__fc.parameters[#i] else { panic!("invariant violation: host passed non-VecBytes core hyperlight argument"); }; };
-                    let pu = emit_hl_unmarshal_param(s, id, &p.ty);
-                    (pd, pu)
-                })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
-
-            let (fc, unmarshal_readers) = if ft.params.iter().any(|p| has_stream(&p.ty)) {
-                let unmarshal_readers = emit_hl_unmarshal_readers();
-                pts.push(quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::StreamReaders });
-
-                (
-                    quote! { mut __fc },
-                    quote! {
-                        let ::core::option::Option::Some(::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(__hl_readers)) = __fc.parameters.pop() else {
-                            panic!("invariant violation: host passed no StreamReaders core hyperlight argument");
-                        };
-                        #unmarshal_readers
-                    },
-                )
-            } else {
-                (quote! { __fc }, TokenStream::new())
-            };
-
+            let (params, unmarshal_readers) = emit_hl_closure_params(s, ft);
+            let pus = ft
+                .params
+                .iter()
+                .map(|p| emit_hl_unmarshal_param(s, kebab_to_var(p.name.name), &p.ty))
+                .collect::<Vec<_>>();
             let ret = format_ident!("__ret");
-            let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
-
-            let (ret_value, ret_types) = if ft.result.as_ref().is_some_and(has_stream) {
-                let marshal_readers = emit_hl_marshal_readers();
-
-                (
-                    quote! {
-                        {
-                            #marshal_readers
-                            ::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![
-                                ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result),
-                                ::hyperlight_common::flatbuffer_wrappers::function_types::Value::StreamReaders(__hl_readers),
-                            ]
-                        }
-                    },
-                    quote! {
-                        ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes,
-                        ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::StreamReaders
-                    },
-                )
-            } else {
-                (
-                    quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result)] },
-                    quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes },
-                )
-            };
-
+            let marshal_result = emit_hl_marshal_return(s, ret.clone(), ft);
             let trait_path = s.cur_trait_path();
+
             quote! {
-                fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                ::hyperlight_guest_bin::guest_function::register::register_fn(#fname, |#params| {
                     #unmarshal_readers
                     <T as Guest>::with_guest_state(|__state| {
-                        #(#pds)*
                         #(#get_instance)*
                         let #ret = #trait_path::#n(__state, #(#pus,)*);
-                        ::core::result::Result::Ok(#ret_value)
+                        #marshal_result
                     })
-                }
-                ::hyperlight_guest_bin::guest_function::register::register_function(
-                    ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
-                        ::alloc::string::ToString::to_string(#fname),
-                        ::alloc::vec![#(#pts),*],
-                        ::alloc::vec![#ret_types],
-                        #n::<T>
-                    )
-                );
+                });
             }
         }
         ExternDesc::Type(_) => {
@@ -336,26 +254,14 @@ fn emit_async_export(
         .iter()
         .map(|p| emit_hl_unmarshal_param(s, kebab_to_var(p.name.name), &p.ty))
         .collect::<Vec<_>>();
-    let mut pds = ids
-        .iter()
-        .map(|id| quote! { #id: ::alloc::vec::Vec<u8> })
-        .collect::<Vec<_>>();
-
-    let unmarshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
-        pds.push(quote! {
-            __hl_readers: ::alloc::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>
-        });
-        emit_hl_unmarshal_readers()
-    } else {
-        TokenStream::new()
-    };
+    let (params, unmarshal_readers) = emit_hl_closure_params(s, ft);
 
     let ret = format_ident!("__ret");
-    let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+    let marshal_result = emit_hl_marshal_return(s, ret.clone(), ft);
     let trait_path = s.cur_trait_path();
 
     quote! {
-        ::hyperlight_guest_bin::guest_function::register::register_async_fn(#fname, |#(#pds),*| {
+        ::hyperlight_guest_bin::guest_function::register::register_async_fn(#fname, |#params| {
             #unmarshal_readers
             #(let #ids = #pus;)*
 

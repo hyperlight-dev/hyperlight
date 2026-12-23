@@ -1056,6 +1056,93 @@ pub fn emit_hl_unmarshal_readers() -> TokenStream {
     }
 }
 
+/// Emit the path of `Vec`. A host crate can lack `extern crate alloc`.
+fn emit_vec_path(s: &State) -> TokenStream {
+    if s.is_guest {
+        quote! { ::alloc::vec::Vec }
+    } else {
+        quote! { ::std::vec::Vec }
+    }
+}
+
+/// Emit an expression for the arguments of a call to `ft`: the bytes of each parameter, then the
+/// reader list if a parameter holds a stream.
+pub(crate) fn emit_hl_marshal_args(s: &mut State, ft: &Func) -> TokenStream {
+    let args = ft
+        .params
+        .iter()
+        .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
+        .collect::<Vec<_>>();
+
+    if ft.params.iter().any(|p| has_stream(&p.ty)) {
+        let marshal_readers = emit_hl_marshal_readers();
+
+        quote! {{ #marshal_readers (#(#args,)* __hl_readers) }}
+    } else {
+        quote! { (#(#args,)*) }
+    }
+}
+
+/// Emit the closure parameters that receive what [`emit_hl_marshal_args`] emits for `ft`, and a
+/// statement that makes their reader list ready for unmarshaling.
+pub(crate) fn emit_hl_closure_params(s: &State, ft: &Func) -> (TokenStream, TokenStream) {
+    let vec = emit_vec_path(s);
+    let ids = ft.params.iter().map(|p| kebab_to_var(p.name.name));
+    let params = quote! { #(#ids: #vec<u8>,)* };
+
+    if ft.params.iter().any(|p| has_stream(&p.ty)) {
+        (
+            quote! { #params __hl_readers: #vec<::hyperlight_common::stream::StreamReader<u8>> },
+            emit_hl_unmarshal_readers(),
+        )
+    } else {
+        (params, TokenStream::new())
+    }
+}
+
+/// Emit an expression for what a call to `ft` returns, from the Rust value named by `id`: the
+/// bytes of the result, in a pair with the reader list if the result holds a stream.
+pub(crate) fn emit_hl_marshal_return(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
+    let marshal = emit_hl_marshal_result(s, id, &ft.result);
+
+    if ft.result.as_ref().is_some_and(has_stream) {
+        let marshal_readers = emit_hl_marshal_readers();
+
+        quote! {{ #marshal_readers (#marshal, __hl_readers) }}
+    } else {
+        marshal
+    }
+}
+
+/// Emit the type of what [`emit_hl_marshal_return`] emits for `ft`.
+pub(crate) fn emit_hl_return_type(s: &State, ft: &Func) -> TokenStream {
+    let vec = emit_vec_path(s);
+
+    if ft.result.as_ref().is_some_and(has_stream) {
+        quote! { (#vec<u8>, #vec<::hyperlight_common::stream::StreamReader<u8>>) }
+    } else {
+        quote! { #vec<u8> }
+    }
+}
+
+/// Emit an expression that unmarshals the result of `ft` from the value named by `id`, which has
+/// the type that [`emit_hl_return_type`] emits.
+pub(crate) fn emit_hl_unmarshal_return(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
+    let unmarshal = emit_hl_unmarshal_result(s, id.clone(), &ft.result);
+
+    if ft.result.as_ref().is_some_and(has_stream) {
+        let unmarshal_readers = emit_hl_unmarshal_readers();
+
+        quote! {{
+            let (#id, __hl_readers) = #id;
+            #unmarshal_readers
+            #unmarshal
+        }}
+    } else {
+        unmarshal
+    }
+}
+
 /// Emit statements that push the Hyperlight reader named by `reader` to `__hl_readers` and
 /// append its u32 index in the list to `__hl_out`.
 fn emit_hl_push_reader(reader: &Ident) -> TokenStream {
