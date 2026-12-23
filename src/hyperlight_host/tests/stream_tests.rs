@@ -23,7 +23,7 @@ use hyperlight_host::stream::{self, StreamError, StreamReader, StreamWriter};
 use hyperlight_host::{HyperlightError, SandboxBuilder};
 
 pub mod common; // pub to disable dead_code warning
-use crate::common::{with_c_sandbox, with_rust_sandbox, with_rust_sandbox_from};
+use crate::common::{poll_once, with_c_sandbox, with_rust_sandbox, with_rust_sandbox_from};
 
 #[test]
 fn call_only_guest_rejects_a_reader_signature() {
@@ -34,11 +34,6 @@ fn call_only_guest_rejects_a_reader_signature() {
         assert_matches!(result, Err(HyperlightError::GuestAborted(_, message))
             if message.contains("streams are disabled"));
     });
-}
-
-/// Poll `future` once with a no-op waker.
-fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
-    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// Append the chunks that `reader` holds to `bytes`, and return whether the stream ended.

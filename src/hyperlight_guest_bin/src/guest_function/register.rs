@@ -6,9 +6,12 @@ use alloc::string::String;
 
 use hyperlight_common::func::ValueTuple;
 
-use super::definition::{GuestFunc, GuestFunctionDefinition};
+#[cfg(feature = "async-calls")]
+use super::definition::IntoAsyncGuestFunction;
+use super::definition::{
+    AsGuestFunctionDefinition, GuestFunc, GuestFunctionDefinition, GuestHandler,
+};
 use crate::REGISTERED_GUEST_FUNCTIONS;
-use crate::guest_function::definition::AsGuestFunctionDefinition;
 
 /// Represents the functions that the guest exposes to the host.
 #[derive(Debug, Clone)]
@@ -65,16 +68,25 @@ impl GuestFunctionRegister<GuestFunc> {
     }
 }
 
-pub fn register_function(function_definition: GuestFunctionDefinition<GuestFunc>) {
-    unsafe {
-        // This is currently safe, because we are single threaded, but we
-        // should find a better way to do this, see issue #808
-        #[allow(static_mut_refs)]
-        let gfd = &mut REGISTERED_GUEST_FUNCTIONS;
-        gfd.register(function_definition);
-    }
+/// Install a handler in the guest's global registry.
+fn register(definition: GuestFunctionDefinition<GuestHandler>) {
+    let functions = &raw mut REGISTERED_GUEST_FUNCTIONS;
+
+    // SAFETY: Guest execution is single threaded. Dispatch copies the handler before calling it.
+    unsafe { (*functions).register(definition) };
 }
 
+/// Register a guest function that accepts a decoded call.
+pub fn register_function(definition: GuestFunctionDefinition<GuestFunc>) {
+    register(GuestFunctionDefinition::new(
+        definition.function_name,
+        definition.parameter_types,
+        definition.return_types,
+        GuestHandler::Sync(definition.function_pointer),
+    ));
+}
+
+/// Register a typed guest function.
 pub fn register_fn<Output, Args>(
     name: impl Into<String>,
     f: impl AsGuestFunctionDefinition<Output, Args>,
@@ -82,11 +94,22 @@ pub fn register_fn<Output, Args>(
     Args: ValueTuple,
     Output: ValueTuple,
 {
-    unsafe {
-        // This is currently safe, because we are single threaded, but we
-        // should find a better way to do this, see issue #808
-        #[allow(static_mut_refs)]
-        let gfd = &mut REGISTERED_GUEST_FUNCTIONS;
-        gfd.register_fn(name, f);
-    }
+    register_function(f.as_guest_function_definition(name));
+}
+
+/// Register a typed guest function that can await work across guest turns.
+#[cfg(feature = "async-calls")]
+pub fn register_async_fn<Output, Args>(
+    name: impl Into<String>,
+    f: impl IntoAsyncGuestFunction<Output, Args>,
+) where
+    Args: ValueTuple,
+    Output: ValueTuple,
+{
+    register(GuestFunctionDefinition::new(
+        name.into(),
+        Args::TYPES.to_vec(),
+        Output::TYPES.to_vec(),
+        GuestHandler::Async(f.into_async_guest_function()),
+    ));
 }

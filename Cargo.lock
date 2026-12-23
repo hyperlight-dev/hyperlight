@@ -1761,6 +1761,8 @@ dependencies = [
  "env_logger",
  "fallible-iterator",
  "framehop",
+ "futures-channel",
+ "futures-core",
  "gdbstub",
  "gdbstub_arch",
  "goblin",

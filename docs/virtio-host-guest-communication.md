@@ -218,6 +218,7 @@ Posts, logs, stream records and `Status` messages use ID zero.
 The active message kinds are:
 
 * `Request`
+* `AsyncRequest` (H2G)
 * `Response`
 * `Post`
 * `Log`
@@ -378,7 +379,29 @@ The complete flow is:
 The response needs no notification. If the guest waits for queue space
 after publishing it, the host copies the result and completes its chain
 at the wait. It resumes the guest and keeps the result until halt.
-The entire call must produce exactly one matching response.
+A synchronous `Request` must produce exactly one matching response by halt.
+
+When other messages leave no G2H space for waiting stream records, the guest
+waits once before the flush. A steady flow of results cannot starve streams.
+
+### Async guest calls
+
+`AsyncRequest` (`0x09`) carries the same payload as `Request`. It allows
+the guest to send `Response(cid)` in a later turn. Each request leads
+one H2G batch. A synchronous function replies in that turn. An async
+function runs as a guest task and publishes its reply when it finishes.
+
+Stream records follow the call, so a reader's data can share the batch of
+the call that transfers it. When the call leaves no buffer for waiting
+records, they get the next turn.
+
+The host matches responses by ID at every wait and halt, including during
+a synchronous call. Responses can arrive in any order. `Status` reports
+whether the guest needs another turn, not which calls have finished.
+
+The host skips calls dropped before dispatch. After publication the host
+reserves the ID until it receives the response, even if the caller drops
+its future. It decodes the response and releases the chain in either case.
 
 ## Guest calls a host function
 
@@ -527,9 +550,9 @@ without reading the live rings. Retained aliases map live payload pages outside
 the scratch map, so capture copies them as ordinary memory.
 
 Capture fails with `HyperlightError::StreamsActive` while cross-boundary
-streams or guest tasks are live, including pending reader closes. It checks
-the host Mux and the guest's last `ACTIVE` bit. Snapshots cannot preserve
-the Mux state needed to resume streams.
+streams or guest tasks are live, including pending reader closes and
+dispatched calls awaiting replies. It checks the outstanding call IDs,
+the host Mux and the guest's last `ACTIVE` bit.
 
 Capture requires a stopped VM with no unfinished guest calls or live host
 chain handles. It runs entirely on the host. An unchanged sandbox can reuse
@@ -569,7 +592,8 @@ The mailbox and host consumer cursors are not stored.
 Layout validation and bootstrap generation precede changes to sandbox status,
 the cached snapshot, and memory mappings.
 
-Restore starts a fresh host Mux and ends the current cross-boundary streams.
+Restore closes existing call handles and fails queued and outstanding calls.
+It starts a fresh host Mux and ends the current cross-boundary streams.
 Host writers fail with `ReaderClosed`. Host readers fail with `Aborted` after
 their buffered bytes, unless their stream already ended.
 

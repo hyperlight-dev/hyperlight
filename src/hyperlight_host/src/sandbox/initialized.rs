@@ -5,48 +5,48 @@ use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(crashdump)]
 use std::path::PathBuf;
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use std::pin::pin;
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use std::task::{Context, Poll, Wake, Waker};
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use std::thread::{self, Thread};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ValueType, Values,
 };
-use hyperlight_common::transport::StatusFlags;
+use hyperlight_common::transport::{Message, StatusFlags};
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
 use super::Callable;
 use super::dispatch::{
-    DispatchError, GuestRequestError, PendingCall, ReplyPolicy, dispatch_guest_requests,
+    DispatchError, GuestCalls, ReplyPolicy, SyncReply, check_guest_result, dispatch_guest_messages,
 };
 use super::file_mapping::prepare_file_cow;
+#[cfg(feature = "async-calls")]
+use super::guest_calls::{CallHandle, QueuedGuestCall};
 use super::host_funcs::FunctionRegistry;
 use super::snapshot::{NextAction, Snapshot, SnapshotOptions};
 use crate::func::ValueTuple;
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use crate::hypervisor::CancelScope;
 use crate::hypervisor::InterruptHandle;
-#[cfg(feature = "streams")]
-use crate::hypervisor::hyperlight_vm::DispatchGuestCallError;
 use crate::hypervisor::hyperlight_vm::{
-    DispatchExit, GuestDispatchContext, HyperlightVm, HyperlightVmError, InitializeError,
-    RunVmError,
+    DispatchExit, DispatchGuestCallError, GuestDispatchContext, HyperlightVm, HyperlightVmError,
+    InitializeError, RunVmError,
 };
 use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
-use crate::mem::mgr::SandboxMemoryManager;
+use crate::mem::mgr::HostMem;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
-use crate::metrics::{
-    METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, maybe_time_and_emit_guest_call,
-};
+#[cfg(feature = "async-calls")]
+use crate::metrics::GuestCallTimer;
+use crate::metrics::maybe_time_and_emit_guest_call;
 use crate::sandbox::snapshot::SnapshotMemoryBacking;
 use crate::{HyperlightError, Result, log_then_return};
 
@@ -103,11 +103,11 @@ impl SandboxStatus {
 /// ready again.
 pub struct Sandbox {
     status: SandboxStatus,
-    /// A prepared progress turn must run before the next request is posted.
-    #[cfg(feature = "streams")]
-    progress_pending: bool,
+    /// The host functions that the guest can call.
     pub(crate) host_funcs: Arc<Mutex<FunctionRegistry>>,
-    pub(crate) mem_mgr: SandboxMemoryManager<HostSharedMemory>,
+    /// The memory manager that owns the sandbox's scratch and guest memory.
+    pub(crate) mem_mgr: HostMem,
+    /// The hypervisor instance that runs the guest.
     vm: HyperlightVm,
     /// If the current state of the sandbox has been captured in a snapshot,
     /// that snapshot is stored here.
@@ -120,6 +120,12 @@ pub struct Sandbox {
     /// updates its guest log level.
     #[allow(deprecated)]
     config: crate::sandbox::SandboxConfiguration,
+    /// A prepared progress turn must run before the next request is posted.
+    progress_pending: bool,
+    /// Sync and async calls share one ID sequence across transport resets.
+    next_guest_cid: u32,
+    /// Queued and published async guest calls of this session.
+    guest_calls: GuestCalls,
 }
 
 /// Deprecated name for [`Sandbox`].
@@ -165,30 +171,28 @@ impl From<HyperlightError> for GuestExecutionError {
     }
 }
 
-/// Collect a pending result and reply to at most one synchronous request.
+/// Collect pending results and reply to at most one synchronous request.
 #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
 pub(crate) fn on_wait(
-    mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: &Mutex<FunctionRegistry>,
-    pending: Option<&mut PendingCall>,
-) -> std::result::Result<(), GuestRequestError> {
-    dispatch_guest_requests(mem_mgr, host_funcs, ReplyPolicy::Allow, pending).map_err(|err| {
-        match err {
-            DispatchError::Request(err) => err,
-            err => GuestRequestError::ReadHostFunctionCall(err.to_string()),
-        }
-    })
+    mem: &mut HostMem,
+    host_fns: &Mutex<FunctionRegistry>,
+    sync_reply: Option<&mut SyncReply>,
+    guest_calls: &mut GuestCalls,
+) -> std::result::Result<(), DispatchError> {
+    dispatch_guest_messages(mem, host_fns, ReplyPolicy::Allow, sync_reply, guest_calls)
 }
 
 /// Drain through halt even if a wait already delivered the result.
 pub(crate) fn on_call_halt(
-    mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: &Mutex<FunctionRegistry>,
-    mut call: PendingCall,
+    mem: &mut HostMem,
+    host_fns: &Mutex<FunctionRegistry>,
+    sync_reply: SyncReply,
+    guest_calls: &mut GuestCalls,
 ) -> Result<FunctionCallResult> {
-    drain_after_halt(mem_mgr, host_funcs, Some(&mut call))?;
+    let mut sync_reply = sync_reply;
+    drain_after_halt(mem, host_fns, Some(&mut sync_reply), guest_calls)?;
 
-    call.result.ok_or_else(|| {
+    sync_reply.into_result().ok_or_else(|| {
         HyperlightError::TransportError("G2H has no guest function result after halt".into())
     })
 }
@@ -196,25 +200,30 @@ pub(crate) fn on_call_halt(
 /// Drain G2H while the halted guest cannot receive a reply.
 #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
 pub(crate) fn drain_after_halt(
-    mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: &Mutex<FunctionRegistry>,
-    pending: Option<&mut PendingCall>,
+    mem: &mut HostMem,
+    host_fns: &Mutex<FunctionRegistry>,
+    sync_reply: Option<&mut SyncReply>,
+    guest_calls: &mut GuestCalls,
 ) -> Result<()> {
-    dispatch_guest_requests(mem_mgr, host_funcs, ReplyPolicy::Forbid, pending)
-        .map_err(dispatch_halt_error)
+    dispatch_guest_messages(mem, host_fns, ReplyPolicy::Forbid, sync_reply, guest_calls)
+        .map_err(dispatch_halt_error::<DispatchGuestCallError>)
 }
 
-/// A failed post is a guest request failure, even when the guest has halted.
-fn dispatch_halt_error(err: DispatchError) -> HyperlightError {
+/// At halt a detached queue leaves the sandbox usable. Host call failures keep
+/// the context of the operation that ran the guest.
+fn dispatch_halt_error<E>(err: DispatchError) -> HyperlightError
+where
+    E: From<DispatchError> + Into<HyperlightVmError>,
+{
     match err {
         DispatchError::Detached => crate::new_error!("virtqueue consumer is not attached"),
-        DispatchError::Request(err) => HyperlightVmError::DispatchGuestCall(err.into()).into(),
         DispatchError::Transport(_) => HyperlightError::TransportError(err.to_string()),
+        err => HyperlightError::HyperlightVmError(E::from(err).into()),
     }
 }
 
 /// Wakes the thread that runs a [`Sandbox::block_on`] drive.
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 struct BlockOnWaker {
     /// The thread that parks while the drive waits.
     thread: Thread,
@@ -222,7 +231,7 @@ struct BlockOnWaker {
     notified: AtomicBool,
 }
 
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 impl Wake for BlockOnWaker {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
@@ -252,9 +261,19 @@ impl Sandbox {
 
     fn poison(&mut self) {
         if self.status.is_ready() {
-            self.status = SandboxStatus::Poisoned;
+            self.end_session(SandboxStatus::Poisoned);
             self.mem_mgr.mux.fail();
         }
+    }
+
+    /// Drop the cached snapshot, close handles and wake queued and dispatched callers when guest
+    /// state becomes unusable.
+    fn end_session(&mut self, status: SandboxStatus) {
+        self.status = status;
+        self.snapshot = None;
+
+        #[cfg(feature = "async-calls")]
+        self.guest_calls.clear();
     }
 
     /// Finish sandbox setup. Only a fresh guest needs to run its entrypoint
@@ -263,20 +282,21 @@ impl Sandbox {
     #[instrument(skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn from_uninit(
         host_funcs: Arc<Mutex<FunctionRegistry>>,
-        mem_mgr: SandboxMemoryManager<HostSharedMemory>,
+        mem_mgr: HostMem,
         vm: HyperlightVm,
         config: crate::sandbox::SandboxConfiguration,
     ) -> Result<Self> {
         let mut sandbox = Self {
             status: SandboxStatus::Ready,
+            next_guest_cid: 1,
             host_funcs,
             mem_mgr,
             vm,
             snapshot: None,
             pt_root_finder: None,
             config,
-            #[cfg(feature = "streams")]
             progress_pending: false,
+            guest_calls: GuestCalls::default(),
         };
 
         let max_guest_log_level = config.get_max_guest_log_level();
@@ -315,16 +335,14 @@ impl Sandbox {
     fn on_init_halt(&mut self) -> Result<()> {
         self.mem_mgr.require_initialization_complete()?;
 
-        dispatch_guest_requests(
+        dispatch_guest_messages(
             &mut self.mem_mgr,
             &self.host_funcs,
             ReplyPolicy::Forbid,
             None,
+            &mut self.guest_calls,
         )
-        .map_err(|err| match err {
-            DispatchError::Request(err) => HyperlightVmError::Initialize(err.into()).into(),
-            err => dispatch_halt_error(err),
-        })
+        .map_err(dispatch_halt_error::<InitializeError>)
     }
 
     /// Sets the maximum log level used by future guest calls.
@@ -523,9 +541,9 @@ impl Sandbox {
     /// conceptual tree of states. Calling this method again without changing the
     /// sandbox returns the same snapshot.
     ///
-    /// Capture fails with [`crate::HyperlightError::StreamsActive`] while cross-boundary streams
-    /// or guest tasks are live, including pending reader closes. This leaves the sandbox and
-    /// streams unchanged.
+    /// Capture fails with [`crate::HyperlightError::StreamsActive`] while streams or guest tasks
+    /// are live, reader closes are pending, or a dispatched async call awaits a reply.
+    /// This leaves the sandbox and streams unchanged.
     ///
     /// A snapshot holds at most 30 memory layers. A capture that changes memory adds
     /// one layer. A layer drops out once later changes replace all of its pages.
@@ -608,8 +626,12 @@ impl Sandbox {
     pub fn snapshot_with_options(&mut self, options: &SnapshotOptions) -> Result<Arc<Snapshot>> {
         self.check_ready()?;
 
-        #[cfg(feature = "streams")]
         if self.progress_pending {
+            return Err(HyperlightError::StreamsActive);
+        }
+
+        #[cfg(feature = "async-calls")]
+        if !self.guest_calls.is_empty() {
             return Err(HyperlightError::StreamsActive);
         }
 
@@ -700,33 +722,32 @@ impl Sandbox {
         let snapshot = Arc::new(memory_snapshot);
 
         if let Err(error) = self.remove_dynamic_mappings() {
-            self.status = SandboxStatus::Poisoned;
-            self.snapshot = None;
+            self.end_session(SandboxStatus::Poisoned);
             return Err(error);
         }
+
         let (snapshot_mem, scratch_mem) = match self.mem_mgr.install_captured_snapshot(&snapshot) {
             Ok(memory) => memory,
             Err(error) => {
-                self.status = SandboxStatus::Unrecoverable;
-                self.snapshot = None;
+                self.end_session(SandboxStatus::Unrecoverable);
                 return Err(error);
             }
         };
+
         if let Err(error) = self.vm.update_snapshot_mapping(snapshot_mem) {
-            self.status = SandboxStatus::Unrecoverable;
-            self.snapshot = None;
+            self.end_session(SandboxStatus::Unrecoverable);
             return Err(HyperlightVmError::UpdateRegion(error).into());
         }
+
         if let Some(scratch_mem) = scratch_mem
             && let Err(error) = self.vm.update_scratch_mapping(scratch_mem)
         {
-            self.status = SandboxStatus::Unrecoverable;
-            self.snapshot = None;
+            self.end_session(SandboxStatus::Unrecoverable);
             return Err(HyperlightVmError::UpdateRegion(error).into());
         }
+
         if let Err(error) = self.vm.apply_sregs(snapshot.root_pt_gpa(), &sregs) {
-            self.status = SandboxStatus::Poisoned;
-            self.snapshot = None;
+            self.end_session(SandboxStatus::Poisoned);
             return Err(HyperlightVmError::Restore(error.into()).into());
         }
 
@@ -927,19 +948,14 @@ impl Sandbox {
         if self.status.is_poisoned() {
             self.vm.discard_software_breakpoints();
         }
-        self.snapshot = None;
 
         if let Err(error) = self.remove_dynamic_mappings() {
             self.poison();
             return Err(error);
         }
 
-        // Restoring memory replaces the stream session.
-        self.status = SandboxStatus::Poisoned;
-        #[cfg(feature = "streams")]
-        {
-            self.progress_pending = false;
-        }
+        self.end_session(SandboxStatus::Poisoned);
+        self.progress_pending = false;
 
         if let Err(error) = self.restore_memory_and_mappings(&snapshot) {
             self.status = SandboxStatus::Unrecoverable;
@@ -1026,6 +1042,7 @@ impl Sandbox {
         let mut recreated =
             Self::build_from_snapshot(snapshot, self.host_funcs.clone(), self.config)?;
         recreated.pt_root_finder = self.pt_root_finder.take();
+        recreated.next_guest_cid = self.next_guest_cid;
 
         let old = std::mem::replace(self, recreated);
         self.vm.adopt_interrupt_handle(old.vm);
@@ -1177,11 +1194,31 @@ impl Sandbox {
         })
     }
 
-    /// Run `work` on this thread, driving stream traffic and ready guest tasks while it waits.
+    /// Get a handle for calling guest functions inside [`Self::block_on`].
+    /// Fails when the sandbox is not ready.
     ///
-    /// The drive enters the guest when host stream records are pending or the guest reports
-    /// ready tasks. Otherwise it parks the thread until `work` or a stream wakes it. It returns
-    /// once `work` completes, so other pending stream work waits for a later drive or call.
+    /// ```no_run
+    /// # use hyperlight_host::{Result, Sandbox};
+    /// # fn example(sandbox: &mut Sandbox) -> Result<u32> {
+    /// let calls = sandbox.call_handle()?;
+    ///
+    /// sandbox.block_on(async {
+    ///     let value = calls.call::<u32>("Read", ()).await?;
+    ///     calls.call::<u32>("Double", value).await
+    /// })
+    /// # }
+    /// ```
+    #[cfg(feature = "async-calls")]
+    pub fn call_handle(&mut self) -> Result<CallHandle> {
+        self.check_ready()?;
+        Ok(self.guest_calls.handle())
+    }
+
+    /// Run `work` on this thread, driving calls, streams and ready guest tasks while it waits.
+    ///
+    /// The drive enters the guest for queued calls, pending stream records or ready tasks.
+    /// Otherwise it parks the thread until woken. It returns once `work` completes.
+    /// Other pending work waits for a later drive.
     ///
     /// A guest or transport failure ends the drive and converts into `E`. `work` may borrow
     /// streams and buffers, and need not be `Send`.
@@ -1200,7 +1237,7 @@ impl Sandbox {
     /// # Ok(())
     /// # }
     /// ```
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     pub fn block_on<T, E, F>(&mut self, work: F) -> std::result::Result<T, E>
     where
         F: Future<Output = std::result::Result<T, E>>,
@@ -1210,7 +1247,7 @@ impl Sandbox {
     }
 
     /// Poll `work` to completion, running progress turns while it waits.
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     fn drive<F: Future>(&mut self, work: F) -> Result<F::Output> {
         self.check_ready()?;
@@ -1238,10 +1275,25 @@ impl Sandbox {
                 return Err(HyperlightError::ExecutionCanceledByHost());
             }
 
+            // A request must lead its H2G batch. A cancelled progress batch goes first.
+            if self.progress_pending {
+                self.run_progress_turn()?;
+                continue;
+            }
+
+            #[cfg(feature = "async-calls")]
+            if let Poll::Ready(Some(queued)) = self.guest_calls.poll_next(&mut cx) {
+                if !queued.reply.is_canceled() {
+                    self.start_guest_call(queued)?;
+                }
+
+                continue;
+            }
+
             let host_rdy = self.mem_mgr.mux.poll_pending(&mut cx).is_ready();
             let guest_rdy = self.mem_mgr.guest_status.contains(StatusFlags::READY);
 
-            if host_rdy || guest_rdy || self.progress_pending {
+            if host_rdy || guest_rdy {
                 self.run_progress_turn()?;
             } else {
                 while !wake.notified.swap(false, Ordering::Acquire) {
@@ -1377,6 +1429,27 @@ impl Sandbox {
         })
     }
 
+    /// Take the next free guest call ID. Skip zero and outstanding IDs on wrap.
+    fn allocate_guest_cid(&mut self) -> Result<u32> {
+        let cid = self.next_guest_cid;
+
+        #[cfg(feature = "async-calls")]
+        let cid = (cid..=u32::MAX)
+            .chain(1..cid)
+            .find(|&id| !self.guest_calls.contains(id))
+            .ok_or("No free guest call IDs")?;
+
+        self.next_guest_cid = cid.wrapping_add(1).max(1);
+        Ok(cid)
+    }
+
+    /// Publish `request` and flush H2G.
+    fn publish_guest_call(&mut self, request: Message) -> Result<()> {
+        self.mem_mgr.write_guest_call(request)?;
+        self.mem_mgr.flush_h2g_streams()?;
+        Ok(())
+    }
+
     fn call_guest_function_by_name_no_reset(
         &mut self,
         function_name: &str,
@@ -1391,49 +1464,94 @@ impl Sandbox {
         self.vm.clear_cancel();
 
         // The guest must consume a staged stream batch before a new request can lead the queue.
-        #[cfg(feature = "streams")]
+        #[cfg(async_driver)]
         if self.progress_pending {
             self.run_progress_turn()?;
         }
 
         let result = self.with_guest_execution(|sbox| {
-            let fc = FunctionCall::new(
+            let call = FunctionCall::new(
                 function_name.to_string(),
                 args,
                 FunctionCallType::Guest,
                 return_types,
             );
 
-            let cid = sbox.mem_mgr.write_guest_function_call(fc)?;
-            let mut call = PendingCall::new(cid);
-            sbox.dispatch_turn(Some(&mut call))?;
-            on_call_halt(&mut sbox.mem_mgr, &sbox.host_funcs, call).map_err(Into::into)
+            let cid = sbox.allocate_guest_cid()?;
+            sbox.publish_guest_call(Message::Request(cid, call))?;
+            let mut sync_reply = SyncReply::new(cid);
+
+            sbox.dispatch_turn(Some(&mut sync_reply))?;
+            on_call_halt(
+                &mut sbox.mem_mgr,
+                &sbox.host_funcs,
+                sync_reply,
+                &mut sbox.guest_calls,
+            )
+            .map_err(Into::into)
         })?;
 
-        result.into_inner().map_err(|guest_error| {
-            metrics::counter!(
-                METRIC_GUEST_ERROR,
-                METRIC_GUEST_ERROR_LABEL_CODE => (guest_error.code as u64).to_string()
-            )
-            .increment(1);
-
-            HyperlightError::GuestError(guest_error.code, guest_error.message)
-        })
+        check_guest_result(result)
     }
 
-    /// Flush host records, let the guest poll ready tasks, then drain G2H.
-    #[cfg(feature = "streams")]
-    fn run_progress_turn(&mut self) -> Result<()> {
+    /// Stage one call, then run the progress turn that delivers it. An admission failure
+    /// belongs to the caller. A failed turn ends the drive.
+    #[cfg(feature = "async-calls")]
+    fn start_guest_call(&mut self, queued: QueuedGuestCall) -> Result<()> {
+        let QueuedGuestCall { call, reply } = queued;
+        let timer = GuestCallTimer::start(&call.function_name);
+
+        let staged = self.allocate_guest_cid().and_then(|cid| {
+            self.mem_mgr
+                .write_guest_call(Message::AsyncRequest(cid, call))?;
+            Ok(cid)
+        });
+
+        match staged {
+            Ok(cid) => {
+                self.guest_calls.insert(cid, reply, timer);
+
+                // Records that found no buffer get the next turn, so calls cannot starve them.
+                if self.run_progress_turn()? {
+                    self.run_progress_turn()?;
+                }
+
+                Ok(())
+            }
+            Err(err) if err.is_poison_error() => {
+                self.poison();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                Ok(())
+            }
+        }
+    }
+
+    /// Flush host records, let the guest poll ready tasks, then drain G2H. Returns `true` when
+    /// records waited but found no H2G buffer.
+    #[cfg(async_driver)]
+    fn run_progress_turn(&mut self) -> Result<bool> {
         self.check_ready()?;
         self.snapshot = None;
 
         self.with_guest_execution(|sbox| {
-            sbox.mem_mgr.flush_h2g_streams()?;
+            let written = sbox.mem_mgr.flush_h2g_streams()?;
+            let stalled = !written && sbox.mem_mgr.mux.needs_progress();
+
             sbox.progress_pending = true;
             sbox.dispatch_turn(None)?;
             sbox.progress_pending = false;
 
-            drain_after_halt(&mut sbox.mem_mgr, &sbox.host_funcs, None).map_err(Into::into)
+            drain_after_halt(
+                &mut sbox.mem_mgr,
+                &sbox.host_funcs,
+                None,
+                &mut sbox.guest_calls,
+            )?;
+
+            Ok(stalled)
         })
     }
 
@@ -1455,27 +1573,21 @@ impl Sandbox {
         })
     }
 
-    /// A progress turn cancelled before entry can resume. A guest call already has a queued request.
+    /// A progress turn that fails before guest entry stays pending for a later turn. A sync call
+    /// that fails there poisons the sandbox, because its request stays on H2G with no caller.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     fn dispatch_turn(
         &mut self,
-        mut pending: Option<&mut PendingCall>,
+        sync_reply: Option<&mut SyncReply>,
     ) -> std::result::Result<(), GuestExecutionError> {
         let mut ctx = GuestDispatchContext::new();
 
         self.vm
             .dispatch_call_from_host(&mut ctx, &mut self.mem_mgr)
-            .and_then(|exit| self.resume_until_halt(&mut ctx, exit, pending.as_deref_mut()))
-            .map_err(|error| {
-                let (error, poison) = match (pending, error) {
-                    #[cfg(feature = "streams")]
-                    (None, DispatchGuestCallError::Run(RunVmError::CancelledBeforeEntry)) => {
-                        (HyperlightError::ExecutionCanceledByHost(), false)
-                    }
-                    (_, error) => error.promote(),
-                };
-
-                GuestExecutionError { error, poison }
+            .and_then(|exit| self.resume_until_halt(&mut ctx, exit, sync_reply))
+            .map_err(|error| GuestExecutionError {
+                error: error.promote(),
+                poison: ctx.entered || !self.progress_pending,
             })
     }
 
@@ -1484,13 +1596,20 @@ impl Sandbox {
         &mut self,
         ctx: &mut GuestDispatchContext,
         mut exit: DispatchExit,
-        mut pending: Option<&mut PendingCall>,
+        sync_reply: Option<&mut SyncReply>,
     ) -> std::result::Result<(), E>
     where
-        E: From<RunVmError> + From<GuestRequestError>,
+        E: From<RunVmError> + From<DispatchError>,
     {
+        let mut sync_reply = sync_reply;
+
         while exit == DispatchExit::Wait {
-            on_wait(&mut self.mem_mgr, &self.host_funcs, pending.as_deref_mut())?;
+            on_wait(
+                &mut self.mem_mgr,
+                &self.host_funcs,
+                sync_reply.as_deref_mut(),
+                &mut self.guest_calls,
+            )?;
             exit = self.vm.resume(ctx, &mut self.mem_mgr)?;
         }
 
@@ -1740,13 +1859,13 @@ fn warn_on_layout_override(
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     use std::future::Future;
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     use std::task::{Context, Poll, Waker};
     use std::{assert_matches, thread};
 
@@ -1762,7 +1881,7 @@ mod tests {
     use hyperlight_common::stream::{StreamError, StreamReader};
     #[cfg(feature = "streams")]
     use hyperlight_common::transport::PendingMessage;
-    use hyperlight_common::transport::StatusFlags;
+    use hyperlight_common::transport::{Message, StatusFlags};
     #[cfg(feature = "streams")]
     use hyperlight_common::virtq::Segments;
     use hyperlight_testing::sandbox_sizes::{
@@ -1778,7 +1897,7 @@ mod tests {
     use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
     use crate::mem::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, SharedMemory as _};
     use crate::sandbox::SandboxConfiguration;
-    use crate::sandbox::dispatch::{GuestRequestError, PendingCall};
+    use crate::sandbox::dispatch::{DispatchError, SyncReply};
     use crate::sandbox::snapshot::{Snapshot, SnapshotOptions};
     use crate::{
         GuestBinary, HyperlightError, MemoryResetStrategy, Result, Sandbox, SandboxBuilder,
@@ -2576,6 +2695,18 @@ mod tests {
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 11);
     }
 
+    /// A closed session rejects calls without waiting for the sandbox driver.
+    #[cfg(all(feature = "async-calls", not(gdb)))]
+    fn assert_handle_closed(handle: &crate::CallHandle) {
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let call = handle.call::<()>("NoOp", ());
+
+        assert_matches!(pin!(call).poll(&mut cx), Poll::Ready(Err(_)));
+    }
+
     #[test]
     #[cfg(not(gdb))]
     fn resized_capture_scratch_mapping_failure_is_unrecoverable() {
@@ -2583,6 +2714,8 @@ mod tests {
             .scratch_size(8 << 20)
             .build()
             .unwrap();
+        #[cfg(feature = "async-calls")]
+        let calls = sandbox.call_handle().unwrap();
         let fault_plan = sandbox
             .vm
             .inject_vm_faults([VmOperation::Map(MemoryRegionType::Scratch)]);
@@ -2595,6 +2728,8 @@ mod tests {
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
         assert!(fault_plan.is_consumed());
         assert_eq!(sandbox.status(), SandboxStatus::Unrecoverable);
+        #[cfg(feature = "async-calls")]
+        assert_handle_closed(&calls);
     }
 
     #[test]
@@ -3108,6 +3243,47 @@ mod tests {
     }
 
     #[test]
+    fn guest_cid_wraps_without_zero() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        sandbox.next_guest_cid = u32::MAX;
+
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), u32::MAX);
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), 1);
+    }
+
+    /// A dropped future still has a response in flight.
+    #[cfg(feature = "async-calls")]
+    #[test]
+    fn guest_cid_wrap_skips_outstanding_async_calls() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let (reply, receiver) = futures_channel::oneshot::channel();
+        let timer = crate::metrics::GuestCallTimer::start("NoOp");
+        sandbox.guest_calls.insert(1, reply, timer);
+        drop(receiver);
+        sandbox.next_guest_cid = u32::MAX;
+
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), u32::MAX);
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), 2);
+    }
+
+    #[test]
+    fn restoring_transport_preserves_guest_cids() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let snapshot = sandbox.snapshot().unwrap();
+        sandbox.call::<()>("NoOp", ()).unwrap();
+
+        sandbox.restore(snapshot).unwrap();
+
+        assert_eq!(sandbox.allocate_guest_cid().unwrap(), 2);
+    }
+
+    #[test]
     fn restore_clears_guest_activity() {
         let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
@@ -3220,7 +3396,7 @@ mod tests {
     }
 
     /// A post and a result fill G2H before the result's reader transfer commits.
-    /// The guest must wait for space to report the pending records.
+    /// The guest must wait for space to send the pending records in the same turn.
     #[cfg(feature = "streams")]
     #[test]
     fn backpressure_after_a_result_preserves_the_returned_reader() {
@@ -3240,11 +3416,6 @@ mod tests {
         writer.write("hello".to_string()).unwrap();
         let done: FutureReader<()> = sandbox.call("PostFutureOnProgress", start).unwrap();
         let posted = recv.try_recv().unwrap();
-
-        let status = StatusFlags::READY | StatusFlags::ACTIVE;
-        assert_eq!(sandbox.mem_mgr.guest_status, status);
-
-        sandbox.run_progress_turn().unwrap();
 
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(pin!(done.into_future()).poll(&mut cx), Poll::Ready(Ok(())));
@@ -3380,15 +3551,112 @@ mod tests {
                     FunctionCallType::Guest,
                     i32::TYPES,
                 );
-                let cid = sandbox.mem_mgr.write_guest_function_call(call)?;
+                let cid = sandbox.allocate_guest_cid()?;
+                sandbox.publish_guest_call(Message::Request(cid, call))?;
                 assert!(!sandbox.interrupt_handle().kill());
-                sandbox.dispatch_turn(Some(&mut PendingCall::new(cid)))
+                sandbox.dispatch_turn(Some(&mut SyncReply::new(cid)))
             })
             .unwrap_err();
 
         assert_matches!(error, HyperlightError::ExecutionCanceledByHost());
         assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
         assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+    }
+
+    /// The guest has not consumed the request, so the next turn can deliver it.
+    #[cfg(all(feature = "async-calls", target_arch = "x86_64", not(gdb)))]
+    #[test]
+    fn failed_async_entry_keeps_the_call_staged() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let calls = sandbox.call_handle().unwrap();
+        let fault_plan = sandbox.vm.inject_vm_faults([VmOperation::SetRegs]);
+        let mut first = Box::pin(calls.call::<String>("Echo", "first".to_string()));
+
+        let result = sandbox.block_on(&mut first);
+
+        assert_matches!(
+            result,
+            Err(HyperlightError::HyperlightVmError(
+                HyperlightVmError::DispatchGuestCall(DispatchGuestCallError::SetupRegs(_))
+            ))
+        );
+        assert!(fault_plan.is_consumed());
+        assert_eq!(sandbox.status(), SandboxStatus::Ready);
+        assert_matches!(
+            sandbox.snapshot().map(drop),
+            Err(HyperlightError::StreamsActive)
+        );
+
+        let second: String = sandbox.call("Echo", "second".to_string()).unwrap();
+        assert_eq!(second, "second");
+
+        assert_eq!(sandbox.block_on(first).unwrap(), "first");
+        sandbox.snapshot().unwrap();
+    }
+
+    /// The request stays on H2G with no caller left to take its reply.
+    #[cfg(all(target_arch = "x86_64", not(gdb)))]
+    #[test]
+    fn failed_sync_entry_poisons_the_sandbox() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let fault_plan = sandbox.vm.inject_vm_faults([VmOperation::SetRegs]);
+
+        assert_matches!(
+            sandbox.call::<()>("NoOp", ()),
+            Err(HyperlightError::HyperlightVmError(
+                HyperlightVmError::DispatchGuestCall(DispatchGuestCallError::SetupRegs(_))
+            ))
+        );
+        assert!(fault_plan.is_consumed());
+        assert!(sandbox.status().is_poisoned());
+    }
+
+    /// A kill can land after the drive checks for it and before the guest runs.
+    #[cfg(feature = "async-calls")]
+    #[test]
+    fn drive_resumes_an_async_call_cancelled_before_entry() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let calls = sandbox.call_handle().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut call = pin!(calls.call::<i32>("EchoI32", 7));
+
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(Some(queued)) = sandbox.guest_calls.poll_next(&mut cx) else {
+            panic!("The call was not queued");
+        };
+
+        assert!(!sandbox.interrupt_handle().kill());
+        assert_matches!(
+            sandbox.start_guest_call(queued),
+            Err(HyperlightError::ExecutionCanceledByHost())
+        );
+        assert!(sandbox.status().is_ready());
+        assert_eq!(sandbox.block_on(call).unwrap(), 7);
+    }
+
+    #[test]
+    fn detached_consumer_during_wait_poisons_the_sandbox() {
+        let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .host_function("HostNoOp", || {})
+            .build()
+            .unwrap();
+        sandbox.mem_mgr.g2h_consumer = None;
+
+        assert_matches!(
+            sandbox.call::<()>("RoundTripHostNoOp", ()),
+            Err(HyperlightError::HyperlightVmError(
+                HyperlightVmError::DispatchGuestCall(DispatchGuestCallError::GuestRequest(
+                    DispatchError::Detached
+                ))
+            ))
+        );
+        assert!(sandbox.status().is_poisoned());
     }
 
     #[test]
@@ -3405,7 +3673,7 @@ mod tests {
             sandbox.call::<()>("RoundTripHostNoOp", ()),
             Err(HyperlightError::HyperlightVmError(
                 HyperlightVmError::DispatchGuestCall(DispatchGuestCallError::GuestRequest(
-                    GuestRequestError::LockFailed(..)
+                    DispatchError::LockFailed(..)
                 ))
             ))
         );
@@ -3437,7 +3705,7 @@ mod tests {
 
         assert_matches!(
             inner,
-            GuestRequestError::PostFailed(name, reason)
+            DispatchError::PostFailed(name, reason)
                 if name == "HostRecord" && reason.contains("record failed")
         );
         assert_eq!(recv.try_iter().collect::<Vec<_>>(), [0]);
@@ -3466,7 +3734,7 @@ mod tests {
 
         assert_matches!(
             inner,
-            GuestRequestError::PostFailed(name, reason)
+            DispatchError::PostFailed(name, reason)
                 if name == "HostRecord" && reason.contains("record failed")
         );
         assert!(sandbox.status().is_poisoned());
@@ -4322,7 +4590,9 @@ mod tests {
         target.snapshot().unwrap();
         assert!(finder_called.load(Ordering::Relaxed));
 
+        let next_guest_cid = target.next_guest_cid;
         target.recreate(snapshot).unwrap();
+        assert_eq!(target.next_guest_cid, next_guest_cid);
         assert!(!interrupt_handle.dropped());
         assert_handle_kills_spin(&mut target, &interrupt_handle);
         drop(target);

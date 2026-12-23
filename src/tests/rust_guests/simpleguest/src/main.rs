@@ -704,7 +704,7 @@ fn stream_error(error: StreamError) -> HyperlightGuestError {
     HyperlightGuestError::new(ErrorCode::GuestError, error.to_string())
 }
 
-/// Poll `future` once. A guest function cannot wait, so a pending future fails.
+/// Poll `future` once. A synchronous guest function cannot wait.
 fn poll_ready<F: IntoFuture>(future: F) -> Result<F::Output> {
     // `core::task::Context`, since the exception handler's `Context` is in scope.
     let mut cx = core::task::Context::from_waker(Waker::noop());
@@ -722,6 +722,33 @@ fn poll_ready<F: IntoFuture>(future: F) -> Result<F::Output> {
 #[guest_function("ReadFuture")]
 fn read_future(reader: FutureReader<String>) -> Result<String> {
     poll_ready(reader)?.map_err(stream_error)
+}
+
+/// Wait for input that the host can supply in a later turn.
+#[guest_function("AwaitFuture")]
+async fn await_future(reader: FutureReader<String>) -> Result<String> {
+    reader.await.map_err(stream_error)
+}
+
+/// Stay runnable across two turns so another call can complete first.
+#[guest_function("AsyncEcho")]
+async fn async_echo(value: u32, delayed: bool) -> u32 {
+    if delayed {
+        let mut remaining = 2 * hyperlight_guest::task::POLL_BUDGET;
+
+        core::future::poll_fn(|cx| {
+            if remaining == 0 {
+                return Poll::Ready(());
+            }
+
+            remaining -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+
+    value
 }
 
 /// Return a future of `value`.

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+#[cfg(feature = "function_call_metrics")]
+use std::time::Instant;
+
 // Counter metric that counter number of times a guest error occurred
 pub(crate) static METRIC_GUEST_ERROR: &str = "guest_errors_total";
 pub(crate) static METRIC_GUEST_ERROR_LABEL_CODE: &str = "code";
@@ -28,24 +31,41 @@ pub(crate) static METRIC_HOST_FUNC_DURATION: &str = "host_call_duration_seconds"
 ///
 /// If the feature is not enabled, the given closure is executed without any additional metrics being emitted,
 /// and the result of the closure is returned directly.
-pub(crate) fn maybe_time_and_emit_guest_call<T, F: FnOnce() -> T>(
-    #[allow(unused_variables)] name: &str,
-    f: F,
-) -> T {
-    cfg_if::cfg_if! {
-        if #[cfg(feature = "function_call_metrics")] {
-            use std::time::Instant;
+pub(crate) fn maybe_time_and_emit_guest_call<T, F: FnOnce() -> T>(name: &str, f: F) -> T {
+    let _timer = GuestCallTimer::start(name);
+    f()
+}
 
-            let start = Instant::now();
-            let result = f();
-            let duration = start.elapsed();
+/// Records the duration of a guest call when dropped, even if the call failed.
+/// Compiles to nothing without the `function_call_metrics` feature.
+pub(crate) struct GuestCallTimer {
+    #[cfg(feature = "function_call_metrics")]
+    name: String,
+    #[cfg(feature = "function_call_metrics")]
+    start: Instant,
+}
 
-            static LABEL_GUEST_FUNC_NAME: &str = "function_name";
-            metrics::histogram!(METRIC_GUEST_FUNC_DURATION, LABEL_GUEST_FUNC_NAME => name.to_string()).record(duration);
-            result
-        } else {
-            f()
+impl GuestCallTimer {
+    /// Start timing a call to the guest function `name`.
+    pub(crate) fn start(#[allow(unused_variables)] name: &str) -> Self {
+        Self {
+            #[cfg(feature = "function_call_metrics")]
+            name: name.to_string(),
+            #[cfg(feature = "function_call_metrics")]
+            start: Instant::now(),
         }
+    }
+}
+
+#[cfg(feature = "function_call_metrics")]
+impl Drop for GuestCallTimer {
+    fn drop(&mut self) {
+        let duration = self.start.elapsed();
+        let name = std::mem::take(&mut self.name);
+
+        static LABEL_GUEST_FUNC_NAME: &str = "function_name";
+        metrics::histogram!(METRIC_GUEST_FUNC_DURATION, LABEL_GUEST_FUNC_NAME => name)
+            .record(duration);
     }
 }
 
@@ -61,8 +81,6 @@ pub(crate) fn maybe_time_and_emit_host_call<T, F: FnOnce() -> T>(
 ) -> T {
     cfg_if::cfg_if! {
         if #[cfg(feature = "function_call_metrics")] {
-            use std::time::Instant;
-
             let start = Instant::now();
             let result = f();
             let duration = start.elapsed();

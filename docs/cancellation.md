@@ -19,7 +19,7 @@ The `LinuxInterruptHandle` uses a packed atomic u8 to track execution state:
 - **tid (AtomicU64)**: Thread ID where the vCPU is running
 - **dropped (AtomicBool)**: Set when the corresponding VM has been dropped
 
-The packed state enables atomic reads of RUNNING_BIT, CANCEL_BIT and DEBUG_INTERRUPT_BIT simultaneously via `get_running_cancel_debug()`. Within a single `VirtualCPU::run()` call, the CANCEL_BIT remains set across vcpu exits and re-entries (such as when calling host functions), ensuring cancellation persists until the guest call completes. However, `clear_cancel()` resets the CANCEL_BIT at the beginning of each new guest function call (specifically in `Sandbox::call`, before `VirtualCPU::run()` is called), preventing cancellation requests from affecting subsequent guest function calls.
+The packed state enables atomic reads of RUNNING_BIT, CANCEL_BIT and DEBUG_INTERRUPT_BIT simultaneously via `get_running_cancel_debug()`. Within a single `VirtualCPU::run()` call, the CANCEL_BIT remains set across vcpu exits and re-entries (such as when calling host functions), ensuring cancellation persists until the guest call completes. However, `clear_cancel()` resets the CANCEL_BIT at the beginning of each new guest function call (specifically in `Sandbox::call`, before `VirtualCPU::run()` is called), preventing cancellation requests from affecting subsequent guest function calls. `Sandbox::block_on` resets it once, as described in [Interaction with `block_on`](#interaction-with-block_on).
 
 ### Signal Mechanism
 
@@ -232,6 +232,13 @@ graph TB
 
 When a guest performs a host function call, the vCPU exits and `RUNNING_BIT` is cleared. `CANCEL_BIT` persists, so if `kill()` is called during the host call, cancellation is detected when the guest attempts to resume.
 
+## Interaction with `block_on`
+
+`Sandbox::block_on` enters the guest in turns. A turn runs until the guest halts. `clear_cancel()` runs once, when `block_on` starts, so `CANCEL_BIT` persists across turns. A `kill()` ends the whole `block_on` with `ExecutionCanceledByHost`, unless its future completes first.
+
+* Between turns, `kill()` returns `false` and wakes the thread if it is parked. The sandbox stays ready, and a later `block_on` can finish outstanding calls and streams.
+* During a turn, `kill()` interrupts the guest as it does for `Sandbox::call`, which poisons the sandbox.
+
 ## Signal Behavior Across Loop Iterations
 
 When the run loop iterates (e.g., for host calls):
@@ -287,5 +294,5 @@ This means if `WHvCancelRunVirtualProcessor()` is called:
 
 Therefore, we only call `WHvCancelRunVirtualProcessor()` after checking that `RUNNING_BIT` is set. This is important because:
 1. If called when not running, the API would still succeed and will unconditionally cancel the next run attempt. This is bad since `kill()` should have no effect if the vCPU is not running
-2. This makes the InterruptHandle's `CANCEL_BIT` (which is cleared at the start of each guest function call) the source of truth for whether cancellation is intended for the current call
+2. This makes the InterruptHandle's `CANCEL_BIT` (which is cleared at the start of each `Sandbox::call` or `block_on`) the source of truth for whether cancellation is intended for the current call
 

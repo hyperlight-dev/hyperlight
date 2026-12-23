@@ -29,9 +29,9 @@ use std::fmt::Debug;
 #[cfg(any(kvm, mshv3))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::{AtomicU8, Ordering};
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 use std::task::Waker;
 #[cfg(any(kvm, mshv3, hvf))]
 use std::time::Duration;
@@ -42,7 +42,7 @@ pub(crate) struct InterruptHandleStateMachine {
     flags: AtomicU8,
     /// The waker of the [`Sandbox::block_on`](crate::Sandbox::block_on) drive,
     /// which cancellation wakes.
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     waker: Mutex<Option<Waker>>,
 }
 
@@ -55,7 +55,7 @@ impl InterruptHandleStateMachine {
     fn new() -> Self {
         Self {
             flags: AtomicU8::new(0),
-            #[cfg(feature = "streams")]
+            #[cfg(async_driver)]
             waker: Mutex::new(None),
         }
     }
@@ -85,7 +85,7 @@ impl InterruptHandleStateMachine {
         // when it checks is_cancelled() with Acquire ordering
         self.flags.fetch_or(Self::CANCEL_BIT, Ordering::Release);
 
-        #[cfg(feature = "streams")]
+        #[cfg(async_driver)]
         {
             let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
             let waker = guard.take();
@@ -108,7 +108,7 @@ impl InterruptHandleStateMachine {
     }
 
     /// Replace the drive's waker.
-    #[cfg(feature = "streams")]
+    #[cfg(async_driver)]
     fn set_waker(&self, waker: Option<Waker>) {
         let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
         let _replaced = std::mem::replace(&mut *guard, waker);
@@ -159,10 +159,10 @@ impl InterruptHandleStateMachine {
 /// The cancellation scope of one [`Sandbox::block_on`](crate::Sandbox::block_on) drive.
 ///
 /// Starting it clears cancellation. Until it drops, cancellation wakes the drive.
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 pub(crate) struct CancelScope(Arc<dyn InterruptHandle>);
 
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 impl CancelScope {
     /// Clear cancellation, then register `waker` for cancellation to wake.
     pub(crate) fn start(handle: Arc<dyn InterruptHandle>, waker: &Waker) -> Self {
@@ -181,7 +181,7 @@ impl CancelScope {
     }
 }
 
-#[cfg(feature = "streams")]
+#[cfg(async_driver)]
 impl Drop for CancelScope {
     fn drop(&mut self) {
         self.0.state().set_waker(None);
