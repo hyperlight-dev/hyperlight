@@ -386,7 +386,7 @@ fn emit_export_instance<'a, 'b, 'c>(
 /// Emit (via mutating `s`):
 /// - a resource table for each resource exported by this component
 /// - a handle type for each resource. Dropping a handle to a host
-///   resource calls the host to drop the resource.
+///   resource posts a call that drops the resource.
 /// - impl T for Host for each relevant trait T
 ///
 /// Emit (via returning):
@@ -430,9 +430,9 @@ fn emit_component<'a, 'b, 'c>(
                 quote! {
                     impl ::core::ops::Drop for #id {
                         fn drop(&mut self) {
-                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<u8>>(
+                            let ret = ::hyperlight_guest_bin::host_comm::post_host(
                                 #hln,
-                                (::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),),
+                                ::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),
                             );
 
                             if let ::core::result::Result::Err(e) = ret {

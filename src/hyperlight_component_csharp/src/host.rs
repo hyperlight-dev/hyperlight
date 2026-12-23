@@ -557,7 +557,7 @@ fn emit_component<'b>(
 }
 
 /// Registers the `[resource-drop]` host function of each resource. The
-/// guest calls it with a handle it owns when it drops the handle, and the
+/// guest posts it with a handle it owns when it drops the handle, and the
 /// host takes the value out of its table.
 fn emit_resource_drops(s: &S, src: &mut Src) {
     for r in &s.root_mod.resources {

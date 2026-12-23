@@ -481,7 +481,8 @@ fn kebab_to_wrapper_name(trait_name: &str) -> Ident {
 ///
 /// The host function takes the value out of an owned table entry,
 /// unlocks the table, then drops the value. It fails on any other
-/// handle, so the guest cannot clear an entry the host lent it.
+/// handle, so the guest cannot clear an entry the host lent it. The
+/// guest posts its drops, so a failure poisons the sandbox.
 fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
     let hln = emit_resource_drop_hl_name(v)?;
     let rid = format_ident!("resource{}", i);
@@ -502,7 +503,7 @@ fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
             ::std::mem::drop(rts);
 
             value
-                .map(|_| ::std::vec::Vec::<u8>::new())
+                .map(::std::mem::drop)
                 .ok_or_else(|| ::hyperlight_host::new_error!("invalid resource handle"))
         })?;
     })

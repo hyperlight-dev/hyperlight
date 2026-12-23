@@ -1351,6 +1351,36 @@ mod wit_test {
         drop(guard);
     }
 
+    /// The wrapper marshals into a table that the host functions do not use, so the guest drops
+    /// a handle that the host does not know.
+    #[test]
+    fn a_failed_resource_drop_poisons_the_sandbox() {
+        let guard = crate::SERIALIZE_TEST_RESOURCE_TESTS.lock();
+        crate::HAS_BEEN_DROPPED.store(false, Relaxed);
+
+        let mut funcs = HostFunctions::default();
+        register_host_functions(&mut funcs, Host {}).unwrap();
+        let sandbox = SandboxBuilder::from_file(wit_guest_as_pathbuf())
+            .host_functions(funcs)
+            .build()
+            .unwrap();
+        let other_rt = register_host_functions(&mut HostFunctions::default(), Host {}).unwrap();
+        let mut sb = TestSandbox::new(sandbox, other_rt);
+
+        let r = crate::TestResource::new("strabc".to_string(), 'c');
+        let err = sb.test_host_resource().test_drops_own(r).unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Posted host function test:wit/host-resource#[resource-drop]testresource failed: invalid resource handle"),
+            "{msg}"
+        );
+        assert!(sb.sb.with_sync(|sb| sb.status().is_poisoned()));
+
+        drop(sb);
+        drop(guard);
+    }
+
     #[test]
     fn wrapper_new_and_into_parts_keep_the_resource_table() {
         let guard = crate::SERIALIZE_TEST_RESOURCE_TESTS.lock();
