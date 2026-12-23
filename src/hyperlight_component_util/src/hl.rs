@@ -971,6 +971,37 @@ pub fn emit_hl_unmarshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> 
     quote! { { #take (#future, 4) }.0 }
 }
 
+/// Whether `pred` holds for `vt` or for a value inside it.
+///
+/// The payload of a stream or future crosses after the value, so the walk leaves it out.
+fn any_value(vt: &Value, pred: fn(&Value) -> bool) -> bool {
+    pred(vt)
+        || match vt {
+            Value::List(vt) | Value::FixList(vt, _) | Value::Option(vt) | Value::Var(_, vt) => {
+                any_value(vt, pred)
+            }
+            Value::Record(rfs) => rfs.iter().any(|rf| any_value(&rf.ty, pred)),
+            Value::Tuple(vts) => vts.iter().any(|vt| any_value(vt, pred)),
+            Value::Variant(vcs) => vcs
+                .iter()
+                .flat_map(|vc| &vc.ty)
+                .any(|vt| any_value(vt, pred)),
+            Value::Result(ok, err) => ok.iter().chain(err.iter()).any(|vt| any_value(vt, pred)),
+            Value::Bool
+            | Value::S(_)
+            | Value::U(_)
+            | Value::F(_)
+            | Value::Char
+            | Value::String
+            | Value::Flags(_)
+            | Value::Enum(_)
+            | Value::Own(_)
+            | Value::Borrow(_)
+            | Value::Stream(_)
+            | Value::Future(_) => false,
+        }
+}
+
 /// Whether a value of type `vt` holds a stream or a future.
 ///
 /// A call passes the streams of its parameters in a reader list after them, and returns the
@@ -978,29 +1009,7 @@ pub fn emit_hl_unmarshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> 
 /// u32 index in the list named `__hl_readers`. A future marshals as the stream that carries its
 /// value.
 pub fn has_stream(vt: &Value) -> bool {
-    match vt {
-        Value::Stream(_) | Value::Future(_) => true,
-        Value::List(vt) | Value::FixList(vt, _) | Value::Option(vt) | Value::Var(_, vt) => {
-            has_stream(vt)
-        }
-        Value::Record(rfs) => rfs.iter().any(|rf| has_stream(&rf.ty)),
-        Value::Tuple(vts) => vts.iter().any(has_stream),
-        Value::Variant(vcs) => vcs.iter().filter_map(|vc| vc.ty.as_ref()).any(has_stream),
-        Value::Result(vt1, vt2) => [vt1, vt2]
-            .into_iter()
-            .filter_map(|vt| vt.as_ref().as_ref())
-            .any(has_stream),
-        Value::Bool
-        | Value::S(_)
-        | Value::U(_)
-        | Value::F(_)
-        | Value::Char
-        | Value::String
-        | Value::Flags(_)
-        | Value::Enum(_)
-        | Value::Own(_)
-        | Value::Borrow(_) => false,
-    }
+    any_value(vt, |vt| matches!(vt, Value::Stream(_) | Value::Future(_)))
 }
 
 /// Return whether `pred` holds for a function of `exports` or of the instances in it.
@@ -1288,52 +1297,14 @@ fn payload_type_name(s: &mut State, vt: &Value) -> String {
 ///
 /// Host future codecs of such payloads use the resource table.
 fn has_own(vt: &Value) -> bool {
-    match vt {
-        Value::Own(_) => true,
-        Value::List(vt) | Value::FixList(vt, _) => has_own(vt),
-        Value::Option(vt) | Value::Var(_, vt) => has_own(vt),
-        Value::Record(rfs) => rfs.iter().any(|rf| has_own(&rf.ty)),
-        Value::Tuple(vts) => vts.iter().any(has_own),
-        Value::Variant(vcs) => vcs.iter().flat_map(|vc| &vc.ty).any(has_own),
-        Value::Result(ok, err) => ok.iter().chain(err.iter()).any(has_own),
-        Value::Bool
-        | Value::S(_)
-        | Value::U(_)
-        | Value::F(_)
-        | Value::Char
-        | Value::String
-        | Value::Flags(_)
-        | Value::Enum(_)
-        | Value::Borrow(_)
-        | Value::Stream(_)
-        | Value::Future(_) => false,
-    }
+    any_value(vt, |vt| matches!(vt, Value::Own(_)))
 }
 
 /// Whether a value of type `vt` holds a borrowed resource.
 ///
 /// Host glue unmarshals a borrow as a reference into the resource table.
 pub(crate) fn has_borrow(vt: &Value) -> bool {
-    match vt {
-        Value::Borrow(_) => true,
-        Value::List(vt) | Value::FixList(vt, _) => has_borrow(vt),
-        Value::Option(vt) | Value::Var(_, vt) => has_borrow(vt),
-        Value::Record(rfs) => rfs.iter().any(|rf| has_borrow(&rf.ty)),
-        Value::Tuple(vts) => vts.iter().any(has_borrow),
-        Value::Variant(vcs) => vcs.iter().flat_map(|vc| &vc.ty).any(has_borrow),
-        Value::Result(ok, err) => ok.iter().chain(err.iter()).any(has_borrow),
-        Value::Bool
-        | Value::S(_)
-        | Value::U(_)
-        | Value::F(_)
-        | Value::Char
-        | Value::String
-        | Value::Flags(_)
-        | Value::Enum(_)
-        | Value::Own(_)
-        | Value::Stream(_)
-        | Value::Future(_) => false,
-    }
+    any_value(vt, |vt| matches!(vt, Value::Borrow(_)))
 }
 
 /// Emit a block that adds `entry` to the host's table of the resource with index `vi`, and appends
