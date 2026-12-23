@@ -3,7 +3,7 @@
 
 //! Async host calls that guest tasks await.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::task::{Context, Poll};
 
 use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
@@ -14,7 +14,8 @@ use crate::func::host_functions::HostFuture;
 /// Running async host calls, keyed by the guest's correlation ID.
 #[derive(Default)]
 pub(crate) struct HostCalls {
-    calls: HashMap<u32, HostFuture>,
+    /// The guest counts IDs up, so their order is the call order until they wrap.
+    calls: BTreeMap<u32, HostFuture>,
 }
 
 impl HostCalls {
@@ -35,8 +36,8 @@ impl HostCalls {
         self.calls.insert(cid, future);
     }
 
-    /// Poll every call once and pass each finished call's result to `finish`, in no
-    /// particular order.
+    /// Poll every call once, in the order of their IDs, and pass each finished call's result to
+    /// `finish`.
     pub(crate) fn poll(
         &mut self,
         cx: &mut Context<'_>,
@@ -100,6 +101,20 @@ mod tests {
         assert!(!calls.contains(1));
         assert!(calls.contains(2));
         assert_eq!(calls.len(), 1);
+    }
+
+    /// A future runs nothing before its first poll, so the poll order is the order in which calls
+    /// start.
+    #[test]
+    fn calls_poll_in_id_order() {
+        let mut calls = HostCalls::default();
+
+        for cid in (1..=8).rev() {
+            calls.insert(cid, returns(0));
+        }
+
+        let cids = poll(&mut calls).into_iter().map(|(cid, _)| cid);
+        assert!(cids.eq(1..=8));
     }
 
     #[test]

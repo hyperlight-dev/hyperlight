@@ -461,8 +461,8 @@ With `async-calls`, a guest task sends a G2H `AsyncRequest(cid)` and keeps
 running. It takes the send path of a `Post`, so its chain has no writable
 buffers and needs no VM exit. The host acknowledges it at the next wait or
 halt and starts the host function. A synchronous function runs at once.
-Only `Sandbox::block_on` polls the futures of host calls, between turns, and
-collects their results.
+Only `Sandbox::block_on` polls the futures of host calls, between turns and in
+call order, and collects their results.
 
 The host writes results as H2G `Response(cid)` messages into posted buffers
 before a turn. Results share the outbox with async guest calls, so a result
