@@ -459,8 +459,6 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         &mut s,
         rtsid.clone(),
         quote! { #ns::#import_trait<::hyperlight_common::component::Negative> },
-        None,
-        false,
     );
 
     let drops = (0..s.bound_vars.len() as u32)

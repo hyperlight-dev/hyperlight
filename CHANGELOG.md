@@ -122,6 +122,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 * **Breaking:** `hyperlight_component_util::hl::emit_hl_marshal_value` and `emit_hl_marshal_toplevel_value`. Use `emit_hl_marshal_param` or `emit_hl_marshal_result`.
+* **Breaking:** `hyperlight_component_util::resource::emit_tables`. Guest bindings never used the table that it defined.
 
 ### Fixed
 * GDB memory reads and writes translate each guest page on hosts with larger pages.

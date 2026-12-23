@@ -17,7 +17,7 @@ use crate::hl::{
     emit_hl_return_type, emit_hl_unmarshal_param, emit_hl_unmarshal_return,
     emit_resource_drop_hl_name,
 };
-use crate::{resource, rtypes};
+use crate::rtypes;
 
 /// Emit (mostly via returning) code to be added to an `impl <instance
 /// trait> for Host {}` declaration that implements this extern
@@ -310,7 +310,6 @@ fn emit_export_instance<'a, 'b, 'c>(
 }
 
 /// Emit (via mutating `s`):
-/// - a resource table for each resource exported by this component
 /// - a handle type for each resource. Dropping a handle to a host
 ///   resource posts a call that drops the resource.
 /// - impl T for Host for each relevant trait T
@@ -325,7 +324,6 @@ fn emit_component<'a, 'b, 'c>(
 ) -> TokenStream {
     let mut s = s.with_cursor(wn.namespace_idents());
     let ns = wn.namespace_path();
-    let r#trait = kebab_to_type(wn.name);
     let import_trait = kebab_to_imports_name(wn.name);
     let export_trait = kebab_to_exports_name(wn.name);
     // rtypes emits world-level types into this helper module.
@@ -340,14 +338,6 @@ fn emit_component<'a, 'b, 'c>(
     // in emit.rs
     s.colliding_import_names = find_colliding_import_names(&ct.imports);
 
-    let rtsid = format_ident!("{}Resources", r#trait);
-    resource::emit_tables(
-        &mut s,
-        rtsid.clone(),
-        quote! { #ns::#import_trait<::hyperlight_common::component::Negative> },
-        Some(quote! { #ns::#export_trait<::hyperlight_common::component::Positive, I> }),
-        true,
-    );
     s.root_mod
         .items
         .extend(s.bound_vars.iter().enumerate().map(|(i, v)| {
