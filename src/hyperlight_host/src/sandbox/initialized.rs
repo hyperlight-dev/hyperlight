@@ -719,7 +719,7 @@ impl Sandbox {
     /// Readers from the guest fail with
     /// [`Aborted`](hyperlight_common::stream::StreamError::Aborted) after their
     /// buffered bytes, unless their stream already ended. Restore also drops
-    /// the tasks of unfinished `host_bindgen!` async host functions.
+    /// unfinished async host functions.
     ///
     /// The sandbox's registered host functions must be a superset of
     /// those required by the snapshot (matched by name and
@@ -1309,8 +1309,7 @@ impl Sandbox {
                 return Poll::Ready(Ok(output));
             }
 
-            // The tasks run after the work, which may call the guest and start more.
-            self.session.host_tasks.poll(cx);
+            // Host functions run after the work, which may call the guest and start more.
             #[cfg(feature = "async-calls")]
             self.poll_host_calls(cx);
 

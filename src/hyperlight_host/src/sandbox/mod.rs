@@ -40,10 +40,6 @@ pub(crate) mod trace;
 
 #[cfg(feature = "async-calls")]
 pub use callable::AsyncCallable;
-pub(crate) use callable::HostTasks;
-/// Spawns the tasks of `host_bindgen!` async host functions.
-#[doc(hidden)]
-pub use callable::spawn_host_task;
 /// Traits used by the macros to paper over the differences between hyperlight and hyperlight-wasm
 pub use callable::{BlockOn, Callable};
 /// Resource table locks for `host_bindgen!` bindings.

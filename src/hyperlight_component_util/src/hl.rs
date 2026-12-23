@@ -923,49 +923,6 @@ pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> 
     }
 }
 
-/// The result of `ft` as a call returns it.
-///
-/// An async call returns a future at once, and the callee writes the result to it.
-pub fn lowered_result<'a>(ft: &Func<'a>) -> etypes::Result<'a> {
-    if ft.async_ {
-        Some(Value::Future(Box::new(ft.result.clone())))
-    } else {
-        ft.result.clone()
-    }
-}
-
-/// Emit code to marshal the lowered result of `ft`, as [`lowered_result`] gives it, from a Rust
-/// value named by `id`. The resultant token stream will be an expression which typechecks as
-/// `Vec<u8>`.
-///
-/// The glue creates the result future of an async function as a Hyperlight future, so it
-/// marshals without the stream bridge.
-pub fn emit_hl_marshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
-    if !ft.async_ {
-        return emit_hl_marshal_result(s, id, &ft.result);
-    }
-
-    emit_hl_out(emit_hl_push_future(s, &id, ft.result.as_ref()))
-}
-
-/// Emit code to unmarshal the lowered result of `ft`, as [`lowered_result`] gives it, from a
-/// slice named by `id`. The resultant token stream will be an expression which typechecks at the
-/// Rust type of the result for a sync function, as [`emit_hl_unmarshal_result`] emits it, and as
-/// a Hyperlight `FutureReader` of that type for an async one.
-///
-/// The glue awaits the result future of an async function as a Hyperlight future, so it
-/// unmarshals without the stream bridge.
-pub fn emit_hl_unmarshal_lowered_result(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
-    if !ft.async_ {
-        return emit_hl_unmarshal_result(s, id, &ft.result);
-    }
-
-    let (take, future) = emit_hl_take_future(s, &id, ft.result.as_ref());
-
-    // The `(value, length)` pair of a future, unwrapped as `emit_hl_unmarshal_result` unwraps it.
-    quote! { { #take (#future, 4) }.0 }
-}
-
 /// Whether `pred` holds for `vt` or for a value inside it.
 ///
 /// The payload of a stream or future crosses after the value, so the walk leaves it out.

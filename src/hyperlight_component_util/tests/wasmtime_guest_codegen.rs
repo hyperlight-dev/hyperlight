@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hyperlight_component_util::etypes::{
-    Defined, ExternDesc, Func, Handleable, ImportExport, IntWidth, TypeBound, Tyvar, Value,
+    Defined, ExternDesc, Handleable, ImportExport, IntWidth, TypeBound, Tyvar, Value,
 };
 use hyperlight_component_util::{emit, guest, hl, host, rtypes, util};
 use proc_macro2::TokenStream;
@@ -827,69 +827,6 @@ fn wasmtime_guest_codegen_bridges_unmarshaled_futures() {
     assert!(glue.contains("::hyperlight_common::future::FutureReader::from_stream_with("));
     assert!(glue.contains("value_reader,"));
     assert!(!glue.contains("stream_from_hl"));
-}
-
-#[test]
-fn wasmtime_guest_codegen_skips_the_bridge_for_async_results() {
-    let ft = Func {
-        async_: true,
-        params: Vec::new(),
-        result: Some(Value::U(IntWidth::I32)),
-    };
-
-    let glue =
-        emit_wasmtime_glue(|s| hl::emit_hl_marshal_lowered_result(s, format_ident!("ret"), &ft));
-
-    assert!(glue.contains("::hyperlight_common::future::FutureReader::into_stream_with("));
-    assert!(glue.contains("__hl_readers.push(ret_stream);"));
-    assert!(!glue.contains("future_to_hl"));
-}
-
-#[test]
-fn wasmtime_guest_codegen_bridges_futures_in_sync_results() {
-    let ft = Func {
-        async_: false,
-        params: Vec::new(),
-        result: Some(Value::Future(Box::new(Some(Value::U(IntWidth::I32))))),
-    };
-
-    let glue =
-        emit_wasmtime_glue(|s| hl::emit_hl_marshal_lowered_result(s, format_ident!("ret"), &ft));
-
-    assert!(
-        glue.contains("let ret_future = crate::bridge::future_to_hl(&mut __hl_bridge_cx, ret);")
-    );
-}
-
-#[test]
-fn wasmtime_guest_codegen_skips_the_bridge_for_unmarshaled_async_results() {
-    let ft = Func {
-        async_: true,
-        params: Vec::new(),
-        result: Some(Value::U(IntWidth::I32)),
-    };
-
-    let glue =
-        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_lowered_result(s, format_ident!("ret"), &ft));
-
-    assert!(glue.contains("::hyperlight_common::future::FutureReader::from_stream_with("));
-    assert!(glue.contains("ret_reader,"));
-    assert!(!glue.contains("future_from_hl"));
-}
-
-#[test]
-fn wasmtime_guest_codegen_bridges_futures_in_unmarshaled_sync_results() {
-    let ft = Func {
-        async_: false,
-        params: Vec::new(),
-        result: Some(Value::Future(Box::new(Some(Value::U(IntWidth::I32))))),
-    };
-
-    let glue =
-        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_lowered_result(s, format_ident!("ret"), &ft));
-
-    assert!(glue.contains("crate::bridge::future_from_hl("));
-    assert!(glue.contains("&mut __hl_bridge_cx,"));
 }
 
 #[test]

@@ -442,12 +442,6 @@ pub struct State<'a, 'b, M = Mod> {
     /// - `future_from_hl` turns a Hyperlight `FutureReader<T>` into one
     ///   of the module.
     ///
-    /// The result future of an async function is a Hyperlight future
-    /// that the glue creates or awaits, so
-    /// [`crate::hl::emit_hl_marshal_lowered_result`] and
-    /// [`crate::hl::emit_hl_unmarshal_lowered_result`] convert it
-    /// without the bridge.
-    ///
     /// The wasmtime guest glue cannot use Hyperlight readers, so it
     /// needs a bridge for streams and futures.
     pub stream_bridge: Option<TokenStream>,

@@ -36,7 +36,6 @@ use tracing::{Span, instrument};
 use crate::hypervisor::hyperlight_vm::DispatchExit;
 use crate::mem::mgr::HostMem;
 use crate::mem::virtq::{self, H2gConsumer, RecvMessage};
-use crate::sandbox::HostTasks;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::outb::emit_guest_log;
 use crate::{HyperlightError, Result, new_error};
@@ -86,8 +85,6 @@ pub(crate) struct Session {
     /// Calls from guest tasks to host functions.
     #[cfg(feature = "async-calls")]
     pub(crate) host_calls: HostCalls,
-    /// The tasks of `host_bindgen!` async host functions.
-    pub(crate) host_tasks: HostTasks,
     /// Async guest calls and results of finished host calls, oldest first. They wait here for
     /// posted H2G buffers with their readers open.
     pub(crate) outbox: VecDeque<Message>,
@@ -108,7 +105,6 @@ impl Default for Session {
             guest_calls: GuestCalls::default(),
             #[cfg(feature = "async-calls")]
             host_calls: HostCalls::default(),
-            host_tasks: HostTasks::default(),
             outbox: VecDeque::new(),
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             guest_status: StatusFlags::empty(),
@@ -151,10 +147,6 @@ impl Session {
 
         let scratch = &mut mem.encode_buffer;
         let mut maybe_sync_reply = sync_reply;
-
-        // The glue of async host functions spawns their tasks on this session through the scope.
-        // TODO: remove the scope with `spawn_host_task`.
-        let _scope = self.host_tasks.enter();
 
         loop {
             let maybe_next = consumer.poll(max_recv_len).context("G2H poll failed")?;
