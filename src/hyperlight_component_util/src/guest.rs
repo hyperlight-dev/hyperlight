@@ -231,7 +231,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
 
 /// Emit (via returning) code to register the async function `ft` with
 /// Hyperlight as an async guest function. Its task gives the function
-/// the guest state around the call and each poll.
+/// the guest state around each poll. The first poll calls the function.
 ///
 /// - `fname`: the Hyperlight name of the function
 /// - `n`: the name of the trait method that implements it
@@ -267,11 +267,9 @@ fn emit_async_export(
 
             async move {
                 let __sh = ::hyperlight_common::access::SyncHandle::new();
-                let __fut = <T as Guest>::with_guest_state(|__state| {
-                    #(#get_instance)*
-                    __sh.with(__state, || #trait_path::#n(__sh.clone(), #(#ids,)*))
+                let mut __fut = ::core::pin::pin!(async {
+                    #trait_path::#n(__sh.clone(), #(#ids,)*).await
                 });
-                let mut __fut = ::core::pin::pin!(__fut);
                 let #ret = ::core::future::poll_fn(|__cx| {
                     <T as Guest>::with_guest_state(|__state| {
                         #(#get_instance)*
