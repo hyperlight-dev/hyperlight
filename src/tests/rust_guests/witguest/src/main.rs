@@ -13,6 +13,8 @@ use alloc::string::String;
 use spin::Mutex;
 
 mod bindings;
+mod streams;
+mod wasi_http;
 use bindings::*;
 use hyperlight_common::component::{Negative, Positive};
 
@@ -291,6 +293,8 @@ impl bindings::Guest for Guest {
 #[no_mangle]
 pub extern "C" fn hyperlight_main() {
     bindings::hyperlight_guest_init::<Guest>();
+    streams::bindings::hyperlight_guest_init::<streams::Guest>();
+    wasi_http::bindings::hyperlight_guest_init::<wasi_http::Guest>();
 }
 
 use ::alloc::vec::Vec;
@@ -346,5 +350,136 @@ mod imports_exports_same_interface_with_host_resource {
                   (export "r2" (type $R2 (eq $R)))
                   (export "g" (func (param "r" (borrow $R2)))))))))))
         "#,
+    });
+}
+
+mod world_level_types {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:world-types;
+
+            world w {
+                record r {
+                    x: u32,
+                }
+
+                variant v {
+                    a(r),
+                    b,
+                }
+
+                enum e {
+                    a,
+                    b,
+                }
+
+                flags f {
+                    a,
+                    b,
+                }
+
+                type t = list<v>;
+
+                import g: func(x: r, y: v, z: e, fl: f, xs: t) -> r;
+                export h: func(x: r, y: v, z: e, fl: f, xs: t) -> r;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_use {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:world-use;
+
+            interface types {
+                record r {
+                    x: u32,
+                }
+            }
+
+            world w {
+                use types.{r};
+
+                import f: func(x: r) -> r;
+                export g: func(x: r) -> r;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_resources {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:world-resources;
+
+            world w {
+                resource res {
+                    constructor();
+                    get: func() -> u32;
+                }
+
+                import make: func() -> res;
+                export take: func(x: res) -> u32;
+                export give: func() -> res;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod imported_resources_using_other_types {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:resource-args;
+
+            interface clock {
+                type duration = u64;
+            }
+
+            interface types {
+                use clock.{duration};
+
+                resource fields {
+                    constructor();
+                }
+
+                resource request {
+                    constructor(headers: fields);
+                    headers: func() -> fields;
+                    timeout: func() -> duration;
+                }
+            }
+
+            world w {
+                import types;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod params_named_like_generated_locals {
+    hyperlight_component_macro::guest_bindgen!({
+        inline: r#"
+            package test:param-names;
+
+            interface names {
+                u32-args: func(args: u32);
+                u32-fc: func(fc: u32, x: u32);
+                u32-state: func(state: u32);
+                stream-hl-readers: func(hl-readers: stream<u8>);
+                async-state: async func(state: u32);
+                async-sh: async func(sh: u32);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
     });
 }

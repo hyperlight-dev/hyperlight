@@ -663,6 +663,18 @@ impl HyperlightVm {
         self.interrupt_handle.state().clear_cancel();
     }
 
+    /// Whether cancellation is requested.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.interrupt_handle.state().is_cancelled()
+    }
+
+    /// The nesting depth of running [`Sandbox::run_until`](crate::Sandbox::run_until) drives.
+    /// Zero outside any drive.
+    #[cfg(async_driver)]
+    pub(crate) fn drive_depth(&self) -> usize {
+        self.interrupt_handle.state().drive_depth()
+    }
+
     /// Continue after a wait without resetting registers or cancellation.
     pub(crate) fn resume(
         &mut self,

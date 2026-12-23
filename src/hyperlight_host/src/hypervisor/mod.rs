@@ -26,6 +26,8 @@ pub(crate) mod crashdump;
 pub(crate) mod hyperlight_vm;
 
 use std::fmt::Debug;
+#[cfg(async_driver)]
+use std::sync::atomic::AtomicUsize;
 #[cfg(any(kvm, mshv3))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -40,10 +42,13 @@ use std::time::Duration;
 pub(crate) struct InterruptHandleStateMachine {
     /// The running, cancel, and debug interrupt bits.
     flags: AtomicU8,
-    /// The waker of the [`Sandbox::block_on`](crate::Sandbox::block_on) drive,
-    /// which cancellation wakes.
+    /// The waker of the innermost [`Sandbox::run_until`](crate::Sandbox::run_until) drive's
+    /// last poll, which cancellation wakes.
     #[cfg(async_driver)]
     waker: Mutex<Option<Waker>>,
+    /// The nesting depth of running drives.
+    #[cfg(async_driver)]
+    drive_depth: AtomicUsize,
 }
 
 impl InterruptHandleStateMachine {
@@ -57,6 +62,8 @@ impl InterruptHandleStateMachine {
             flags: AtomicU8::new(0),
             #[cfg(async_driver)]
             waker: Mutex::new(None),
+            #[cfg(async_driver)]
+            drive_depth: AtomicUsize::new(0),
         }
     }
 
@@ -107,14 +114,32 @@ impl InterruptHandleStateMachine {
         self.flags.fetch_and(!Self::CANCEL_BIT, Ordering::Release);
     }
 
-    /// Replace the drive's waker.
+    /// Replace the drive's waker, and return the replaced one.
     #[cfg(async_driver)]
-    fn set_waker(&self, waker: Option<Waker>) {
+    fn set_waker(&self, waker: Option<Waker>) -> Option<Waker> {
         let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
-        let _replaced = std::mem::replace(&mut *guard, waker);
 
-        // Drop the replaced waker outside the lock.
-        drop(guard);
+        // The caller drops the replaced waker outside the lock.
+        std::mem::replace(&mut *guard, waker)
+    }
+
+    /// Store `waker` as the drive's waker, unless the stored one wakes the same task, and
+    /// return the replaced one.
+    #[cfg(async_driver)]
+    fn register_waker(&self, waker: &Waker) -> Option<Waker> {
+        let mut guard = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // The caller drops the replaced waker outside the lock.
+        match &mut *guard {
+            Some(stored) if stored.will_wake(waker) => None,
+            slot => slot.replace(waker.clone()),
+        }
+    }
+
+    /// The nesting depth of running drives. Zero outside any drive.
+    #[cfg(async_driver)]
+    pub(crate) fn drive_depth(&self) -> usize {
+        self.drive_depth.load(Ordering::Relaxed)
     }
 
     /// Check if debug interrupt was requested (always returns false when gdb feature is disabled)
@@ -156,35 +181,54 @@ impl InterruptHandleStateMachine {
     }
 }
 
-/// The cancellation scope of one [`Sandbox::block_on`](crate::Sandbox::block_on) drive.
+/// The cancellation scope of one [`Sandbox::run_until`](crate::Sandbox::run_until) drive.
 ///
-/// Starting it clears cancellation. Until it drops, cancellation wakes the drive.
+/// The outermost scope clears cancellation when it starts, so a nested drive keeps a kill of the
+/// drive it runs in. Until a scope drops, cancellation wakes the waker its drive registered last.
+/// Dropping it gives the waker back to the drive it runs in.
 #[cfg(async_driver)]
-pub(crate) struct CancelScope(Arc<dyn InterruptHandle>);
+pub(crate) struct CancelScope {
+    /// The interrupt handle of the sandbox this scope runs in.
+    handle: Arc<dyn InterruptHandle>,
+    /// The waker of the drive this one runs in.
+    outer: Option<Waker>,
+}
 
 #[cfg(async_driver)]
 impl CancelScope {
-    /// Clear cancellation, then register `waker` for cancellation to wake.
-    pub(crate) fn start(handle: Arc<dyn InterruptHandle>, waker: &Waker) -> Self {
+    /// Clear cancellation unless a drive is running, and take the waker of the drive this one
+    /// runs in.
+    pub(crate) fn start(handle: Arc<dyn InterruptHandle>) -> Self {
         let state = handle.state();
 
-        // Clear first, so a kill between the two steps stays set for the drive to see.
-        state.clear_cancel();
-        state.set_waker(Some(waker.clone()));
+        if state.drive_depth.fetch_add(1, Ordering::Relaxed) == 0 {
+            state.clear_cancel();
+        }
 
-        Self(handle)
+        let outer = state.set_waker(None);
+
+        Self { handle, outer }
     }
 
-    /// Whether cancellation was requested since the drive started.
+    /// Register `waker` for cancellation to wake. A drive registers the waker of each poll
+    /// before it checks [`is_requested`](Self::is_requested), so it misses no kill.
+    pub(crate) fn register(&self, waker: &Waker) {
+        let _replaced = self.handle.state().register_waker(waker);
+    }
+
+    /// Whether cancellation was requested since the outermost drive started.
     pub(crate) fn is_requested(&self) -> bool {
-        self.0.state().is_cancelled()
+        self.handle.state().is_cancelled()
     }
 }
 
 #[cfg(async_driver)]
 impl Drop for CancelScope {
     fn drop(&mut self) {
-        self.0.state().set_waker(None);
+        let state = self.handle.state();
+        let _inner = state.set_waker(self.outer.take());
+
+        state.drive_depth.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -221,7 +265,7 @@ pub trait InterruptHandle: Send + Sync + Debug + InterruptHandleInternal {
     /// Interrupt the corresponding sandbox from running.
     ///
     /// - If this is called while the the sandbox currently executing a guest function call, it will interrupt the sandbox and return `true`.
-    /// - If this is called during `Sandbox::block_on` while the guest is not running, it ends the drive and returns `false`.
+    /// - If this is called during `Sandbox::run_until` or `Sandbox::block_on` while the guest is not running, it ends the drive and returns `false`.
     /// - If this is called while the sandbox is not running (for example before or after calling a guest function), it will do nothing and return `false`.
     ///
     /// # Note

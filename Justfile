@@ -360,7 +360,7 @@ test-streams target=default-target:
     {{ cargo-cmd }} test -p hyperlight-host --features streams --test stream_tests --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
     {{ cargo-cmd }} test -p hyperlight-host --features async-calls --test async_calls --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
     {{ cargo-cmd }} test -p hyperlight-host --features async-calls --doc --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
-    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams,async-calls,function_call_metrics --lib --test stream_tests --test async_calls --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
+    {{ cargo-cmd }} test -p hyperlight-common -p hyperlight-guest -p hyperlight-host --features streams,async-calls,function_call_metrics --lib --test stream_tests --test wit_stream_tests --test async_calls --test wasi_http_test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
 
 # rust test for crashdump
 test-rust-crashdump target=default-target features="":

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{
@@ -9,12 +9,15 @@ use crate::emit::{
     kebab_to_exports_name, kebab_to_fn, kebab_to_getter, kebab_to_imports_name, kebab_to_namespace,
     kebab_to_type, kebab_to_var, split_wit_name,
 };
-use crate::etypes::{Component, Defined, ExternDecl, ExternDesc, Handleable, Instance, Tyvar};
-use crate::hl::{
-    emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_result, emit_resource_drop_hl_name,
+use crate::etypes::{
+    Component, Defined, ExternDecl, ExternDesc, Func, Handleable, Instance, Tyvar,
 };
-use crate::{resource, rtypes};
+use crate::hl::{
+    emit_fn_hl_name, emit_hl_closure_params, emit_hl_marshal_args, emit_hl_marshal_return,
+    emit_hl_return_type, emit_hl_unmarshal_param, emit_hl_unmarshal_return,
+    emit_resource_drop_hl_name,
+};
+use crate::rtypes;
 
 /// Emit (mostly via returning) code to be added to an `impl <instance
 /// trait> for Host {}` declaration that implements this extern
@@ -37,47 +40,47 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 .collect::<Vec<_>>();
             let result_decl = rtypes::emit_func_result(s, &ft.result);
             let hln = emit_fn_hl_name(s, ed.kebab_name);
-            let ret = format_ident!("ret");
-            let marshal = ft
-                .params
-                .iter()
-                .map(|p| {
-                    let me = emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty);
-                    quote! { args.push(::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#me)); }
-                })
-                .collect::<Vec<_>>();
-            let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
+            let ret = format_ident!("__ret");
+            let args = emit_hl_marshal_args(s, ft);
+            let ret_type = emit_hl_return_type(s, ft);
+            let unmarshal = emit_hl_unmarshal_return(s, ret.clone(), ft);
+
             let fnname = kebab_to_fn(ed.kebab_name);
             let n = match &fnname {
                 FnName::Plain(n) => quote! { #n },
                 FnName::Associated(_, m) => match m {
                     ResourceItemName::Constructor => quote! { new },
-                    ResourceItemName::Method(mn) => quote! { #mn },
-                    ResourceItemName::Static(mn) => quote! { #mn },
+                    ResourceItemName::Method(mn) | ResourceItemName::Static(mn) => {
+                        quote! { #mn }
+                    }
                 },
             };
-            let decl = quote! {
-                fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                    let mut args = ::hyperlight_common::flatbuffer_wrappers::function_types::Values::new();
-                    #(#marshal)*
-                    let #ret = ::hyperlight_guest_bin::host_comm::call_host_function(
-                        #hln,
-                        args,
-                        &[::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
-                    )
-                    .and_then(|values| ::core::result::Result::Ok(<::alloc::vec::Vec<u8> as ::hyperlight_common::func::ValueTuple>::from_value(values)?));
-                    let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
-                    #[allow(clippy::unused_unit)]
-                    #unmarshal
+            let decl = if ft.async_ {
+                quote! {
+                    async fn #n(_: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
+                        ::hyperlight_guest_bin::host_comm::call_host_async_with(
+                            #hln,
+                            #args,
+                            |#ret: #ret_type| #unmarshal,
+                        )
+                        .await
+                        .unwrap_or_else(|__hl_error| panic!("bad result from host {}: {:?}", #hln, __hl_error))
+                    }
+                }
+            } else {
+                quote! {
+                    fn #n(&mut self, #(#param_decls),*) -> #result_decl {
+                        let #ret = ::hyperlight_guest_bin::host_comm::call_host::<#ret_type>(#hln, #args);
+                        let ::core::result::Result::Ok(#ret) = #ret else { panic!("bad return from guest {:?}", #ret) };
+                        #[allow(clippy::unused_unit)]
+                        #unmarshal
+                    }
                 }
             };
             match fnname {
                 FnName::Plain(_) => decl,
                 FnName::Associated(r, _) => {
-                    // if a resource type could depend on another
-                    // tyvar, there might be some complexities
-                    // here, but that is not the case at the
-                    // moment.
+                    // The resource's type export sets the impl's trait arguments.
                     let path = s.resource_trait_path(r);
                     s.root_mod
                         .r#impl(path, format_ident!("Host"))
@@ -96,8 +99,10 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 };
                 let rtid = format_ident!("HostResource{}", noff);
                 let path = s.resource_trait_path(kebab_to_type(ed.kebab_name));
+                let tvs = s.resolve_trait_immut(true, &path).tv_idxs();
+                let tvis = rtypes::emit_tvis(s, rtypes::EmitPositivity::Opposite, tvs);
                 let r#impl = s.root_mod.r#impl(path, format_ident!("Host"));
-                r#impl.0 = quote! { <::hyperlight_common::component::Negative> };
+                r#impl.0 = tvis;
                 r#impl.1.extend(quote! {
                     type T = #rtid;
                 });
@@ -155,7 +160,7 @@ fn emit_import_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &
 /// definition with Hyperlight as a callable function.
 fn emit_export_extern_decl<'a, 'b, 'c>(
     s: &'c mut State<'a, 'b>,
-    path: Vec<String>,
+    path: Vec<WitName>,
     ed: &'c ExternDecl<'b>,
 ) -> TokenStream {
     match &ed.desc {
@@ -168,49 +173,45 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     panic!("resources exported from wasm not yet supported")
                 }
             };
-            let pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
-            let (pds, pus) = ft.params.iter().enumerate()
-                .map(|(i, p)| {
-                    let id = kebab_to_var(p.name.name);
-                    let pd = quote! { let ::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#id) = &fc.parameters[#i] else { panic!("invariant violation: host passed non-VecBytes core hyperlight argument"); }; };
-                    let pu = emit_hl_unmarshal_param(s, id, &p.ty);
-                    (pd, pu)
-                })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
             let get_instance = path
                 .iter()
+                .skip(1)
                 .map(|export| {
-                    let n = kebab_to_getter(split_wit_name(export).name);
+                    let n = kebab_to_getter(export.name);
                     // TODO: Check that name resolution here works
                     // properly with nested instances (not yet supported
                     // in WIT, so we need to use a raw component type to
                     // check)
                     quote! {
-                        let mut state = state.#n();
-                        let state = ::core::borrow::BorrowMut::borrow_mut(&mut state);
+                        let mut __state = __state.#n();
+                        let __state = ::core::borrow::BorrowMut::borrow_mut(&mut __state);
                     }
                 })
                 .collect::<Vec<_>>();
-            let ret = format_ident!("ret");
-            let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+
+            if ft.async_ {
+                return emit_async_export(s, &fname, n, ft, &get_instance);
+            }
+
+            let (params, unmarshal_readers) = emit_hl_closure_params(s, ft);
+            let pus = ft
+                .params
+                .iter()
+                .map(|p| emit_hl_unmarshal_param(s, kebab_to_var(p.name.name), &p.ty))
+                .collect::<Vec<_>>();
+            let ret = format_ident!("__ret");
+            let marshal_result = emit_hl_marshal_return(s, ret.clone(), ft);
             let trait_path = s.cur_trait_path();
+
             quote! {
-                fn #n<T: Guest>(fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
-                    <T as Guest>::with_guest_state(|state| {
-                        #(#pds)*
+                ::hyperlight_guest_bin::guest_function::register::register_fn(#fname, |#params| {
+                    #unmarshal_readers
+                    <T as Guest>::with_guest_state(|__state| {
                         #(#get_instance)*
-                        let #ret = #trait_path::#n(state, #(#pus,)*);
-                        ::core::result::Result::Ok(::hyperlight_common::flatbuffer_wrappers::function_types::smallvec![::hyperlight_common::flatbuffer_wrappers::function_types::Value::VecBytes(#marshal_result)])
+                        let #ret = #trait_path::#n(__state, #(#pus,)*);
+                        #marshal_result
                     })
-                }
-                ::hyperlight_guest_bin::guest_function::register::register_function(
-                    ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
-                        ::alloc::string::ToString::to_string(#fname),
-                        ::alloc::vec![#(#pts),*],
-                        ::alloc::vec![::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes],
-                        #n::<T>
-                    )
-                );
+                });
             }
         }
         ExternDesc::Type(_) => {
@@ -220,12 +221,66 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
         ExternDesc::Instance(it) => {
             let wn = split_wit_name(ed.kebab_name);
             let mut path = path.clone();
-            path.push(ed.kebab_name.to_string());
+            path.push(wn.clone());
             emit_export_instance(s, wn.clone(), path, it)
         }
         ExternDesc::Component(_) => {
             panic!("nested components not yet supported in rust bindings");
         }
+    }
+}
+
+/// Emit (via returning) code to register the async function `ft` with
+/// Hyperlight as an async guest function. Its task gives the function
+/// the guest state around each poll. The first poll calls the function.
+///
+/// - `fname`: the Hyperlight name of the function
+/// - `n`: the name of the trait method that implements it
+/// - `get_instance`: statements that take `__state` from the guest
+///   state to the state of the function's instance
+fn emit_async_export(
+    s: &mut State,
+    fname: &str,
+    n: Ident,
+    ft: &Func,
+    get_instance: &[TokenStream],
+) -> TokenStream {
+    let ids = ft
+        .params
+        .iter()
+        .map(|p| kebab_to_var(p.name.name))
+        .collect::<Vec<_>>();
+    let pus = ft
+        .params
+        .iter()
+        .map(|p| emit_hl_unmarshal_param(s, kebab_to_var(p.name.name), &p.ty))
+        .collect::<Vec<_>>();
+    let (params, unmarshal_readers) = emit_hl_closure_params(s, ft);
+
+    let ret = format_ident!("__ret");
+    let marshal_result = emit_hl_marshal_return(s, ret.clone(), ft);
+    let trait_path = s.cur_trait_path();
+
+    quote! {
+        ::hyperlight_guest_bin::guest_function::register::register_async_fn(#fname, |#params| {
+            #unmarshal_readers
+            #(let #ids = #pus;)*
+
+            async move {
+                let __sh = ::hyperlight_common::access::SyncHandle::new();
+                let mut __fut = ::core::pin::pin!(async {
+                    #trait_path::#n(__sh.clone(), #(#ids,)*).await
+                });
+                let #ret = ::core::future::poll_fn(|__cx| {
+                    <T as Guest>::with_guest_state(|__state| {
+                        #(#get_instance)*
+                        __sh.with(__state, || ::core::future::Future::poll(__fut.as_mut(), __cx))
+                    })
+                })
+                .await;
+                #marshal_result
+            }
+        });
     }
 }
 
@@ -239,7 +294,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
 fn emit_export_instance<'a, 'b, 'c>(
     s: &'c mut State<'a, 'b>,
     wn: WitName,
-    path: Vec<String>,
+    path: Vec<WitName>,
     it: &'c Instance<'b>,
 ) -> TokenStream {
     let mut s = s.with_instance(&wn);
@@ -254,9 +309,8 @@ fn emit_export_instance<'a, 'b, 'c>(
 }
 
 /// Emit (via mutating `s`):
-/// - a resource table for each resource exported by this component
 /// - a handle type for each resource. Dropping a handle to a host
-///   resource calls the host to drop the resource.
+///   resource posts a call that drops the resource.
 /// - impl T for Host for each relevant trait T
 ///
 /// Emit (via returning):
@@ -269,9 +323,10 @@ fn emit_component<'a, 'b, 'c>(
 ) -> TokenStream {
     let mut s = s.with_cursor(wn.namespace_idents());
     let ns = wn.namespace_path();
-    let r#trait = kebab_to_type(wn.name);
     let import_trait = kebab_to_imports_name(wn.name);
     let export_trait = kebab_to_exports_name(wn.name);
+    // rtypes emits world-level types into this helper module.
+    s.cur_helper_mod = Some(kebab_to_namespace(wn.name));
     s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
     // We don't set s.self_param_var or s.import_param_var at all
     // here, because they are currently obviated by the (s.is_guest &&
@@ -282,14 +337,6 @@ fn emit_component<'a, 'b, 'c>(
     // in emit.rs
     s.colliding_import_names = find_colliding_import_names(&ct.imports);
 
-    let rtsid = format_ident!("{}Resources", r#trait);
-    resource::emit_tables(
-        &mut s,
-        rtsid.clone(),
-        quote! { #ns::#import_trait<::hyperlight_common::component::Negative> + ::core::marker::Send + 'static },
-        Some(quote! { #ns::#export_trait<::hyperlight_common::component::Positive, I> }),
-        true,
-    );
     s.root_mod
         .items
         .extend(s.bound_vars.iter().enumerate().map(|(i, v)| {
@@ -298,9 +345,9 @@ fn emit_component<'a, 'b, 'c>(
                 quote! {
                     impl ::core::ops::Drop for #id {
                         fn drop(&mut self) {
-                            let ret = ::hyperlight_guest_bin::host_comm::call_host::<::alloc::vec::Vec<u8>>(
+                            let ret = ::hyperlight_guest_bin::host_comm::post_host(
                                 #hln,
-                                (::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),),
+                                ::alloc::vec::Vec::from(u32::to_le_bytes(self.rep)),
                             );
 
                             if let ::core::result::Result::Err(e) = ret {
@@ -324,21 +371,13 @@ fn emit_component<'a, 'b, 'c>(
         .map(|ed| emit_import_extern_decl(&mut s, ed))
         .collect::<Vec<_>>();
     s.var_offset = 0;
-    s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
-    // We don't set s.self_param_var or s.import_param_var at all
-    // here, because it is currently obviated by the (s.is_guest &&
-    // s.is_impl) hack in rtypes::emit_resource_ref. For when we
-    // eventually do:
-    //
-    // See Note [Origin paths and self parameters in impl codegen for higher-order components]
-    // in emit.rs
     s.cur_trait = Some(export_trait.clone());
     let exports = ct
         .instance
         .unqualified
         .exports
         .iter()
-        .map(|ed| emit_export_extern_decl(&mut s, Vec::new(), ed))
+        .map(|ed| emit_export_extern_decl(&mut s, vec![wn.clone()], ed))
         .collect::<Vec<_>>();
 
     s.root_mod.items.extend(quote! {

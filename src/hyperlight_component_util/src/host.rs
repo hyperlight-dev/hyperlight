@@ -9,10 +9,11 @@ use crate::emit::{
     kebab_to_exports_name, kebab_to_fn, kebab_to_getter, kebab_to_imports_name, kebab_to_namespace,
     kebab_to_type, kebab_to_var, split_wit_name,
 };
-use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
+use crate::etypes::{Component, ExternDecl, ExternDesc, Handleable, Instance, Tyvar, Value};
 use crate::hl::{
-    emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_result, emit_resource_drop_hl_name,
+    any_func, emit_fn_hl_name, emit_hl_closure_params, emit_hl_marshal_args,
+    emit_hl_marshal_return, emit_hl_return_type, emit_hl_unmarshal_param, emit_hl_unmarshal_return,
+    emit_resource_drop_hl_name, emit_wrapper_imports_bound, has_borrow,
 };
 use crate::{resource, rtypes};
 
@@ -35,33 +36,48 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .collect::<Vec<_>>();
                     let result_decl = rtypes::emit_func_result(s, &ft.result);
                     let hln = emit_fn_hl_name(s, ed.kebab_name);
-                    let ret = format_ident!("ret");
-                    let marshal = ft
-                        .params
-                        .iter()
-                        .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
-                        .collect::<Vec<_>>();
-                    let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
-                    quote! {
-                        fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                            let mut to_cleanup = Vec::<Box<dyn Drop>>::new();
-                            let marshalled = {
-                                let mut rts = self.rt
-                                    .lock()
-                                    .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                                #[allow(clippy::unused_unit)]
-                                (#(#marshal,)*)
-                            };
-                            let #ret = ::hyperlight_host::sandbox::Callable::call::<::std::vec::Vec::<u8>>(&mut self.sb,
-                                #hln,
-                                marshalled,
-                            )?;
-                            #[allow(clippy::unused_unit)]
-                            let mut rts = self.rt
-                                .lock()
-                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                            #[allow(clippy::unused_unit)]
-                            ::std::result::Result::Ok(#unmarshal)
+                    let ret = format_ident!("__ret");
+                    let args = emit_hl_marshal_args(s, ft);
+                    let ret_type = emit_hl_return_type(s, ft);
+                    let unmarshal = emit_hl_unmarshal_return(s, ret.clone(), ft);
+
+                    if ft.async_ {
+                        // The glue runs without the wrapper, so it clones the resource table.
+                        //
+                        // The sandbox unmarshals the result when the guest replies, so the table
+                        // gives up what the result owns even if the caller dropped its future.
+                        quote! {
+                            async fn #n(__slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
+                                let (__hl_calls, __hl_rt) = __slf.get(|__slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                                    let __hl_calls = __slf.sb.with_sync(|__sb| ::hyperlight_host::sandbox::AsyncCallable::call_handle(__sb))?;
+                                    ::std::result::Result::Ok((__hl_calls, ::std::sync::Arc::clone(&__slf.rt)))
+                                })?;
+                                let __marshalled = #args;
+                                let __hl_value = __hl_calls
+                                    .call_with(#hln, __marshalled, move |#ret: #ret_type| ::std::result::Result::Ok(#unmarshal))
+                                    .await?;
+                                ::std::result::Result::Ok(__hl_value)
+                            }
+                        }
+                    } else {
+                        // Dropping the guards ends the lends.
+                        let to_cleanup = ft.params.iter().any(|p| has_borrow(&p.ty)).then(|| {
+                            quote! {
+                                let mut __to_cleanup = ::std::vec::Vec::<::hyperlight_common::resource::LentResourceGuard<'_>>::new();
+                            }
+                        });
+
+                        quote! {
+                            fn #n(&mut self, #(#param_decls),*) -> #result_decl {
+                                let __hl_rt = &self.rt;
+                                #to_cleanup
+                                let __marshalled = #args;
+                                let #ret = self.sb.with_sync(|__sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(__sb,
+                                    #hln,
+                                    __marshalled,
+                                ))?;
+                                ::std::result::Result::Ok(#unmarshal)
+                            }
                         }
                     }
                 }
@@ -131,11 +147,23 @@ fn emit_export_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &
     } else {
         quote! { #ns::#trait_name }
     };
+    let callable = callable_bound(&it.exports);
+    let bound = emit_wrapper_imports_bound(&it.exports);
     s.root_mod.items.extend(quote! {
-        impl<I: #root_ns::#imports_name<::hyperlight_common::component::Negative>, S: ::hyperlight_host::sandbox::Callable> #trait_path <::hyperlight_common::component::Positive #(,#tvs)*> for #wrapper_name<I, S> {
+        impl<I: #root_ns::#imports_name<::hyperlight_common::component::Negative> #bound, S: #callable> #trait_path <::hyperlight_common::component::Positive #(,#tvs)*> for #wrapper_name<I, S> {
             #(#exports)*
         }
     });
+}
+
+/// The trait that a sandbox implements to call each function of
+/// `exports` and of the instances in it.
+fn callable_bound(exports: &[ExternDecl]) -> TokenStream {
+    if any_func(exports, |ft| ft.async_) {
+        quote! { ::hyperlight_host::sandbox::AsyncCallable }
+    } else {
+        quote! { ::hyperlight_host::sandbox::Callable }
+    }
 }
 
 /// Keep track of how to get the portion of the state that corresponds
@@ -151,8 +179,8 @@ struct SelfInfo {
 }
 impl SelfInfo {
     fn new(orig_id: Ident, imports_trait_bound: TokenStream) -> Self {
-        let outer_id = format_ident!("captured_{}", orig_id);
-        let inner_id = format_ident!("slf");
+        let outer_id = format_ident!("__captured_{}", orig_id);
+        let inner_id = format_ident!("__slf");
         SelfInfo {
             orig_id,
             type_id: vec![(format_ident!("I"), imports_trait_bound)],
@@ -222,17 +250,26 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             let hln = emit_fn_hl_name(s, ed.kebab_name);
             tracing::debug!("providing host function {}", hln);
-            let (pds, pus) = ft
+
+            // Borrows point into the resource table, so a function with one runs with the table
+            // locked. The guard makes the future codecs that the function runs fail instead of
+            // deadlocking.
+            s.holds_table = ft.params.iter().any(|p| has_borrow(&p.ty));
+            let hold_table = s.holds_table.then(|| {
+                quote! {
+                    let __rts = ::hyperlight_host::sandbox::lock_table(&__hl_rt)?;
+                    let __hl_reentry = ::hyperlight_host::sandbox::ReentryGuard::new(&__hl_rt);
+                }
+            });
+
+            let (params, unmarshal_readers) = emit_hl_closure_params(s, ft);
+            let pus = ft
                 .params
                 .iter()
-                .map(|p| {
-                    let id = kebab_to_var(p.name.name);
-                    (
-                        quote! { #id: ::std::vec::Vec<u8> },
-                        emit_hl_unmarshal_param(s, id, &p.ty),
-                    )
-                })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
+                .map(|p| emit_hl_unmarshal_param(s, kebab_to_var(p.name.name), &p.ty))
+                .collect::<Vec<_>>();
+            s.holds_table = false;
+
             let tp = s.cur_trait_path();
             let callname = match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => quote! { #tp::#n },
@@ -240,8 +277,9 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                     let hp = s.helper_path();
                     match m {
                         ResourceItemName::Constructor => quote! { #hp #r::new },
-                        ResourceItemName::Method(mn) => quote! { #hp #r::#mn },
-                        ResourceItemName::Static(mn) => quote! { #hp #r::#mn },
+                        ResourceItemName::Method(mn) | ResourceItemName::Static(mn) => {
+                            quote! { #hp #r::#mn }
+                        }
                     }
                 }
             };
@@ -253,21 +291,69 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 inner_id,
                 ..
             } = get_self;
-            let ret = format_ident!("ret");
-            let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+            let ret = format_ident!("__ret");
+            let marshal_result = emit_hl_marshal_return(s, ret.clone(), ft);
+            let ids = ft
+                .params
+                .iter()
+                .map(|p| kebab_to_var(p.name.name))
+                .collect::<Vec<_>>();
+
+            if ft.async_ {
+                // The closure unmarshals as the call arrives, so calls take their resources in
+                // order. The function runs from the first poll, with the imports lent around each
+                // one.
+                return quote! {
+                    let #outer_id = #orig_id.clone();
+                    let __hl_rt = rts.clone();
+                    sb.register_host_function_async(#hln, move |#params| {
+                        let __hl_args = (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                            #unmarshal_readers
+                            #(let #ids = #pus;)*
+                            Ok((#(#ids,)*))
+                        })();
+                        let #outer_id = #outer_id.clone();
+                        let __hl_rt = __hl_rt.clone();
+
+                        async move {
+                            let (#(#ids,)*) = __hl_args?;
+                            let __hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
+                            let __hl_slf = __hl_handle.clone();
+                            let mut __hl_call = ::core::pin::pin!(async move {
+                                #callname(__hl_slf, #(#ids),*).await
+                            });
+                            let #ret = ::std::future::poll_fn(|__cx| -> ::std::task::Poll<::std::result::Result<_, ::hyperlight_host::error::HyperlightError>> {
+                                #inner_preamble
+                                __hl_handle
+                                    .with(
+                                        ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
+                                        || ::core::future::Future::poll(__hl_call.as_mut(), __cx),
+                                    )
+                                    .map(::std::result::Result::Ok)
+                            })
+                            .await?;
+                            Ok::<_, ::hyperlight_host::error::HyperlightError>(#marshal_result)
+                        }
+                    })?;
+                };
+            }
+
             quote! {
                 let #outer_id = #orig_id.clone();
-                let captured_rts = rts.clone();
-                sb.register_host_function(#hln, move |#(#pds),*| {
-                    let mut rts = captured_rts.lock()
-                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                    #inner_preamble
-                    let #ret = #callname(
-                        ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
-                            &mut #inner_id
-                        ),
-                        #(#pus),*
-                    );
+                let __hl_rt = rts.clone();
+                sb.register_host_function(#hln, move |#params| {
+                    #unmarshal_readers
+                    let #ret = {
+                        #hold_table
+                        #(let #ids = #pus;)*
+                        #inner_preamble
+                        #callname(
+                            ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(
+                                &mut #inner_id
+                            ),
+                            #(#ids),*
+                        )
+                    };
                     Ok(#marshal_result)
                 })?;
             }
@@ -332,36 +418,24 @@ fn kebab_to_wrapper_name(trait_name: &str) -> Ident {
 }
 
 /// Emit (via returning) code to register a host function that drops
-/// the resource behind a handle the guest owns, or `None` if `v` is
-/// not a host resource. `i` is the index of `v`, which names its
-/// resource table.
+/// the resource behind a handle the guest owns, or `None` if the
+/// bound variable `i` is not a host resource.
 ///
 /// The host function takes the value out of an owned table entry,
-/// unlocks the table, then drops the value. It fails on any other
-/// handle, so the guest cannot clear an entry the host lent it.
-fn emit_resource_drop(i: usize, v: &BoundedTyvar) -> Option<TokenStream> {
-    let hln = emit_resource_drop_hl_name(v)?;
-    let rid = format_ident!("resource{}", i);
+/// then drops it. It fails on any other handle, so the guest cannot
+/// clear an entry the host lent it. The guest posts its drops, so a
+/// failure poisons the sandbox.
+fn emit_resource_drop(s: &mut State, i: u32) -> Option<TokenStream> {
+    let hln = emit_resource_drop_hl_name(&s.bound_vars[i as usize])?;
+    let handle = format_ident!("handle");
+    let own = Value::Own(Handleable::Var(Tyvar::Bound(i)));
+    let value = emit_hl_unmarshal_param(s, handle.clone(), &own);
 
     Some(quote! {
-        let captured_rts = rts.clone();
-        sb.register_host_function(#hln, move |handle: ::std::vec::Vec<u8>| {
-            let mut rts = captured_rts.lock()
-                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-
-            // A handle is a 4-byte little-endian `u32` on the wire.
-            let value = handle
-                .first_chunk::<4>()
-                .and_then(|i| rts.#rid.get_mut(u32::from_le_bytes(*i) as usize))
-                .filter(|e| matches!(e, ::hyperlight_common::resource::ResourceEntry::Owned(_)))
-                .and_then(::hyperlight_common::resource::ResourceEntry::take);
-
-            // Unlock first, so the value's destructor cannot poison the table.
-            ::std::mem::drop(rts);
-
-            value
-                .map(|_| ::std::vec::Vec::<u8>::new())
-                .ok_or_else(|| ::hyperlight_host::new_error!("invalid resource handle"))
+        let __hl_rt = rts.clone();
+        sb.register_host_function(#hln, move |#handle: ::std::vec::Vec<u8>| {
+            ::core::mem::drop(#value);
+            Ok(())
         })?;
     })
 }
@@ -384,6 +458,8 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
     let import_id = format_ident!("imports");
 
     let rtsid = format_ident!("{}Resources", r#trait);
+    // rtypes emits world-level types into this helper module.
+    s.cur_helper_mod = Some(kebab_to_namespace(wn.name));
     s.import_param_var = Some(format_ident!("I"));
     s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
     s.colliding_import_names = find_colliding_import_names(&ct.imports);
@@ -391,15 +467,10 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         &mut s,
         rtsid.clone(),
         quote! { #ns::#import_trait<::hyperlight_common::component::Negative> },
-        None,
-        false,
     );
 
-    let drops = s
-        .bound_vars
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| emit_resource_drop(i, v))
+    let drops = (0..s.bound_vars.len() as u32)
+        .filter_map(|i| emit_resource_drop(&mut s, i))
         .collect::<Vec<_>>();
 
     s.var_offset = ct.instance.evars.len();
@@ -422,8 +493,6 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
 
     s.root_component_name = Some((ns.clone(), wn.name));
     s.cur_trait = Some(export_trait.clone());
-    s.import_param_var = Some(format_ident!("I"));
-    s.positivity_param = Some(quote! { ::hyperlight_common::component::Positive });
     // See Note [Origin paths and self parameters in impl codegen for higher-order components]
     // in emit.rs
     s.self_param_var =
@@ -436,11 +505,52 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .iter()
         .map(|ed| emit_export_extern_decl(&mut s, ed))
         .collect::<Vec<_>>();
+    let callable = callable_bound(&ct.instance.unqualified.exports);
+    let bound = emit_wrapper_imports_bound(&ct.instance.unqualified.exports);
 
     s.root_mod.items.extend(quote! {
+        pub enum SyncOrAsync<S> {
+            Sync(S),
+            Async(::hyperlight_common::access::SyncHandle<S>),
+        }
+        impl<S> SyncOrAsync<S> {
+            pub fn with_sync<R>(&mut self, f: impl FnOnce(&mut S) -> R) -> R {
+                match self {
+                    SyncOrAsync::Sync(s) => f(s),
+                    SyncOrAsync::Async(sh) => sh.get(|s| f(s)),
+                }
+            }
+        }
         pub struct #wrapper_name<T: #ns::#import_trait<::hyperlight_common::component::Negative>, S: ::hyperlight_host::sandbox::Callable> {
-            pub(crate) sb: S,
+            pub(crate) sb: SyncOrAsync<S>,
             pub(crate) rt: ::std::sync::Arc<::std::sync::Mutex<#rtsid<T>>>,
+        }
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative>, S: ::hyperlight_host::sandbox::Callable> #wrapper_name<I, S> {
+            /// Wrap `sb`, a sandbox whose host functions `register_host_functions`
+            /// registered, with the resource table `rt` that it returned.
+            /// `instantiate` wraps the sandbox it creates this way.
+            pub fn new(sb: S, rt: ::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>) -> Self {
+                Self {
+                    sb: SyncOrAsync::Sync(sb),
+                    rt,
+                }
+            }
+
+            /// Take the wrapper apart into its sandbox and resource table, for
+            /// example to call a method that consumes the sandbox. `new` puts
+            /// them back together.
+            ///
+            /// # Panics
+            ///
+            /// Panics on the wrapper that `block_on` or `run_until` lends to its
+            /// `work`, which does not own its sandbox.
+            pub fn into_parts(self) -> (S, ::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>) {
+                let SyncOrAsync::Sync(sb) = self.sb else {
+                    panic!("into_parts cannot take apart the wrapper that a drive lends to its work");
+                };
+
+                (sb, self.rt)
+            }
         }
         pub(crate) fn register_host_functions<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::func::Registerable>(sb: &mut S, i: I) -> <::hyperlight_common::component::Positive as ::hyperlight_common::component::Positivity>::CallResult<::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>> {
             let rts = ::std::sync::Arc::new(::std::sync::Mutex::new(#rtsid::new()));
@@ -449,21 +559,63 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             #(#drops)*
             Ok(rts)
         }
-        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send, S: ::hyperlight_host::sandbox::Callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> #bound, S: #callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
             #(#exports)*
+        }
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative>, S: ::hyperlight_host::sandbox::BlockOn> #wrapper_name<I, S> {
+            /// Run `work` on this thread until it completes. `work` gets a handle that
+            /// lends this wrapper while it is polled, so it can call async exports.
+            pub fn block_on<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> ::std::result::Result<T, E>
+            where
+                F: ::core::future::Future<Output = ::std::result::Result<T, E>>,
+                E: From<::hyperlight_host::error::HyperlightError>
+            {
+                let rt = self.rt.clone();
+                self.sb.with_sync(|sb| ::hyperlight_host::sandbox::BlockOn::block_on(sb, |ch| Self::__lend(ch, rt, work)))
+            }
+
+            /// Like `block_on`, but returns a future for an async executor. It fails on
+            /// the wrapper that a drive lends to its `work`. Use `block_on` there.
+            pub async fn run_until<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> ::std::result::Result<T, E>
+            where
+                F: ::core::future::Future<Output = ::std::result::Result<T, E>>,
+                E: From<::hyperlight_host::error::HyperlightError>
+            {
+                let SyncOrAsync::Sync(sb) = &mut self.sb else {
+                    return ::std::result::Result::Err(E::from(::hyperlight_host::error::HyperlightError::Error(
+                        ::std::string::String::from("run_until cannot nest in another drive, use block_on"),
+                    )));
+                };
+                let rt = self.rt.clone();
+                ::hyperlight_host::sandbox::BlockOn::run_until(sb, |ch| Self::__lend(ch, rt, work)).await
+            }
+
+            /// Poll the future that `work` returns. Each poll lends `work` a wrapper
+            /// around the sandbox that `ch` lends.
+            async fn __lend<F: ::core::future::Future>(
+                ch: ::hyperlight_common::access::SyncHandle<S>,
+                rt: ::std::sync::Arc<::std::sync::Mutex<#rtsid<I>>>,
+                work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F,
+            ) -> F::Output {
+                let sh = ::hyperlight_common::access::SyncHandle::new();
+                let mut fut = ::core::pin::pin!(work(sh.clone()));
+                ::std::future::poll_fn(|cx|
+                    sh.with(&mut Self {
+                        sb: SyncOrAsync::Async(ch.clone()),
+                        rt: rt.clone(),
+                    }, || fut.as_mut().poll(cx))
+                ).await
+            }
         }
         // The allow is emitted into the caller's crate so that users of the
         // bindgen macros are not warned about generated code they did not write.
         #[allow(deprecated)]
         impl #ns::#r#trait<::hyperlight_common::component::Positive> for ::hyperlight_host::sandbox::UninitializedSandbox {
-            type Exports<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send> = #wrapper_name<I, ::hyperlight_host::sandbox::Sandbox>;
+            type Exports<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send #bound> = #wrapper_name<I, ::hyperlight_host::sandbox::Sandbox>;
             fn instantiate<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static>(mut self, i: I) -> <::hyperlight_common::component::Positive as ::hyperlight_common::component::Positivity>::CallResult<Self::Exports<I>> {
                 let rts = register_host_functions(&mut self, i)?;
                 let sb = self.evolve()?;
-                Ok(#wrapper_name {
-                    sb,
-                    rt: rts,
-                })
+                Ok(#wrapper_name::new(sb, rts))
             }
         }
     });
@@ -474,5 +626,5 @@ pub fn emit_toplevel<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, n: &str, ct: &'c Comp
     s.is_impl = true;
     tracing::debug!("\n\n=== starting host emit ===\n");
     let wn = split_wit_name(n);
-    emit_component(s, wn, ct)
+    emit_component(s, wn, ct);
 }

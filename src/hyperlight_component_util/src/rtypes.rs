@@ -19,6 +19,7 @@ use crate::etypes::{
     self, Component, Defined, ExternDecl, ExternDesc, Func, Handleable, ImportExport, Instance,
     Param, TypeBound, Tyvar, Value,
 };
+use crate::hl::emit_wrapper_imports_bound;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum EmitPositivity {
@@ -37,7 +38,7 @@ impl EmitPositivity {
 /// When referring to an instance or resource trait, emit a token
 /// stream that instantiates any types it is parametrized by with our
 /// own best understanding of how to name the relevant type variables
-fn emit_tvis(s: &mut State, ep: EmitPositivity, tvs: Vec<u32>) -> TokenStream {
+pub(crate) fn emit_tvis(s: &mut State, ep: EmitPositivity, tvs: Vec<u32>) -> TokenStream {
     let tvs = tvs
         .iter()
         .map(|tv| emit_var_ref_noff(s, *tv, false))
@@ -95,21 +96,25 @@ fn emit_resource_ref(s: &mut State, n: u32, path: Vec<ImportExport>) -> TokenStr
 
     // Deal specially with being in the local instance, where there is
     // no instance type & so it is not easy to resolve the
-    // path-from-the-root to the resource type trait in question
+    // path-from-the-root to the resource type trait in question.
+    // A resource imported at the component level belongs to the
+    // imports, which have the opposite positivity.
     if path.len() == 1 {
         let helper = s.cur_helper_mod.clone().unwrap();
         let rtrait = kebab_to_type(path[0].name());
-        let trait_ref = trait_ref(
-            s,
-            EmitPositivity::Same,
-            false,
-            &[helper.clone(), rtrait.clone()],
-        );
-        let mut sv = quote! { Self };
-        if let Some(s) = &s.self_param_var {
-            sv = quote! { #s };
+
+        let (sv, ep) = match (&s.import_param_var, path[0].imported()) {
+            (Some(iv), true) => (quote! { #iv }, EmitPositivity::Opposite),
+            _ => {
+                let sv = s.self_param_var.clone().unwrap_or(quote! { Self });
+                (sv, EmitPositivity::Same)
+            }
         };
-        return quote! { <#sv as #trait_ref>::T };
+
+        let t = s.resolve_trait_immut(false, &[helper, rtrait.clone()]);
+        let tvis = emit_tvis(s, ep, t.tv_idxs());
+        let hp = s.helper_path();
+        return quote! { <#sv as #hp #rtrait #tvis>::T };
     };
 
     // Generally speaking, the structure that we expect to see in
@@ -335,7 +340,7 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
         Value::Record(_) => panic!("record not at top level of valtype"),
         Value::Tuple(vts) => {
             let vts = vts.iter().map(|vt| emit_value(s, vt)).collect::<Vec<_>>();
-            quote! { (#(#vts),*) }
+            quote! { (#(#vts,)*) }
         }
         Value::Flags(_) => panic!("flags not at top level of valtype"),
         Value::Variant(_) => panic!("flags not at top level of valtype"),
@@ -396,8 +401,42 @@ pub fn emit_value(s: &mut State, vt: &Value) -> TokenStream {
                 }
             }
         },
+        Value::Stream(vt) => {
+            if !vt.as_ref().as_ref().is_some_and(is_u8) {
+                panic!("only stream<u8> is supported");
+            }
+
+            match crate::hl::emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::StreamReader<u8> },
+                None => quote! { ::hyperlight_common::stream::StreamReader<u8> },
+            }
+        }
+        Value::Future(vt) => {
+            // A payload crosses as the bytes of one value, which cannot carry readers.
+            let vt = match vt.as_ref() {
+                Some(vt) if crate::hl::has_stream(vt) => {
+                    panic!("future payloads cannot hold streams or futures")
+                }
+                Some(vt) => emit_value(s, vt),
+                None => quote! { () },
+            };
+
+            match crate::hl::emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::FutureReader<#vt> },
+                None => quote! { ::hyperlight_common::future::FutureReader<#vt> },
+            }
+        }
         Value::Var(Some(tv), _) => emit_var_ref(s, tv),
         Value::Var(None, _) => panic!("value type with recorded but unknown var"),
+    }
+}
+
+/// Whether `vt` is `u8`, possibly through type aliases.
+pub(crate) fn is_u8(vt: &Value) -> bool {
+    match vt {
+        Value::U(etypes::IntWidth::I8) => true,
+        Value::Var(_, vt) => is_u8(vt),
+        _ => false,
     }
 }
 
@@ -655,6 +694,22 @@ fn emit_type_defn_var_list(s: &mut State, vs: BTreeSet<u32>) -> TokenStream {
         quote! { <#(#vs),*> }
     }
 }
+/// Emit the bound of a trait type parameter, which stands for a type
+/// that the trait's functions use, such as a resource from another
+/// interface.
+///
+/// In wasmtime guest glue the bound is `'static`, because a resource
+/// handle is a `wasmtime::component::Resource<T>`, which needs
+/// `T: 'static`. A sync function gets that from the bounds that its
+/// signature implies, but the `impl Future` that an async function
+/// returns does not.
+fn emit_trait_var_bound(s: &State) -> TokenStream {
+    if s.is_wasmtime_guest {
+        quote! { 'static }
+    } else {
+        TokenStream::new()
+    }
+}
 /// Emit a type alias declaration, allowing one to name an anonymous
 /// Rust type without creating a new nominal type.
 ///
@@ -685,7 +740,49 @@ fn emit_extern_decl<'a, 'b, 'c>(
     match &ed.desc {
         ExternDesc::CoreModule(_) => panic!("core module (im/ex)ports are not supported"),
         ExternDesc::Func(ft) => {
+            if ft.async_ {
+                // The glue of async functions passes no reader list with a result.
+                if ft.result.as_ref().is_some_and(crate::hl::has_stream) {
+                    panic!("async function results cannot hold streams or futures");
+                }
+
+                // An async call runs on after its caller drops the future, so it can outlive a
+                // borrow.
+                if ft.params.iter().any(|p| crate::hl::has_borrow(&p.ty)) {
+                    panic!(
+                        "async function parameters cannot hold borrows, including a method's self"
+                    );
+                }
+            }
+
             let mut s = s.push_origin(origin_was_export, ed.kebab_name);
+
+            // The sandbox holds the futures of async imports, and is `Send`.
+            let send = if s.is_guest {
+                TokenStream::new()
+            } else {
+                quote! { + ::core::marker::Send }
+            };
+            let make_future_if_async = |toks| {
+                if ft.async_ {
+                    quote! { impl core::future::Future<Output = #toks> #send }
+                } else {
+                    toks
+                }
+            };
+            let self_ = if ft.async_ {
+                quote! { slf: ::hyperlight_common::access::SyncHandle<Self> }
+            } else {
+                quote! { &mut self }
+            };
+
+            // `SyncHandle<Self>` needs `Self: Sized`.
+            let where_ = if ft.async_ {
+                quote! { where Self: Sized }
+            } else {
+                quote! {}
+            };
+
             match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => {
                     let params = ft
@@ -694,8 +791,9 @@ fn emit_extern_decl<'a, 'b, 'c>(
                         .map(|p| emit_func_param(&mut s, p))
                         .collect::<Vec<_>>();
                     let result = emit_func_result(&mut s, &ft.result);
+                    let result = make_future_if_async(result);
                     quote! {
-                        fn #n(&mut self, #(#params),*) -> #result;
+                        fn #n(#self_, #(#params),*) -> #result #where_;
                     }
                 }
                 FnName::Associated(r, n) => {
@@ -714,22 +812,18 @@ fn emit_extern_decl<'a, 'b, 'c>(
                                 fn new(&mut self, #(#params),*) -> Self::T;
                             });
                         }
-                        ResourceItemName::Method(n) => {
+                        ResourceItemName::Method(n) | ResourceItemName::Static(n) => {
                             let result = emit_func_result(&mut sv, &ft.result);
+                            let result = make_future_if_async(result);
                             sv.cur_trait().items.extend(quote! {
-                                fn #n(&mut self, #(#params),*) -> #result;
-                            });
-                        }
-                        ResourceItemName::Static(n) => {
-                            let result = emit_func_result(&mut sv, &ft.result);
-                            sv.cur_trait().items.extend(quote! {
-                                fn #n(&mut self, #(#params),*) -> #result;
+                                fn #n(#self_, #(#params),*) -> #result #where_;
                             });
                         }
                     }
                     for v in needs_vars {
                         let id = s.noff_var_id(v);
-                        s.cur_trait().tvs.insert(id, (Some(v), TokenStream::new()));
+                        let bound = emit_trait_var_bound(&s);
+                        s.cur_trait().tvs.insert(id, (Some(v), bound));
                     }
                     quote! {}
                 }
@@ -766,8 +860,18 @@ fn emit_extern_decl<'a, 'b, 'c>(
                         s.add_helper_supertrait(rn.clone());
                         let mut s = s.helper();
                         s.cur_trait = Some(rn.clone());
+
+                        // Handles name `T` too, and the trait type parameters that
+                        // stand for resources are instantiated with it, so it gets
+                        // the same bound, see `emit_trait_var_bound`.
+                        let static_ = if s.is_wasmtime_guest {
+                            quote! { + 'static }
+                        } else {
+                            TokenStream::new()
+                        };
+
                         s.cur_trait().items.extend(quote! {
-                            type T: ::core::marker::Send;
+                            type T: ::core::marker::Send #static_;
                         });
                         quote! {}
                     }
@@ -801,6 +905,30 @@ fn emit_extern_decl<'a, 'b, 'c>(
         ExternDesc::Component(_) => {
             panic!("nested components not yet supported in rust bindings");
         }
+    }
+}
+
+/// Instantiate the supertraits of the current trait with the type
+/// variables they are parametrized by. Run it after emitting the
+/// trait's items, because emitting a resource type adds its trait as
+/// a supertrait through [`State::add_helper_supertrait`].
+fn instantiate_supertraits(s: &mut State) {
+    let mut stvs = BTreeMap::new();
+    let _ = s.cur_trait(); // make sure it exists
+
+    for ti in s.cur_trait_immut().supertraits.keys() {
+        let t = s.resolve_trait_immut(false, ti);
+        stvs.insert(ti.clone(), t.tv_idxs());
+    }
+
+    let mut stis = BTreeMap::new();
+
+    for (id, tvs) in stvs.into_iter() {
+        stis.insert(id, emit_tvis(s, EmitPositivity::Same, tvs));
+    }
+
+    for (id, ts) in stis.into_iter() {
+        s.cur_trait().supertraits.get_mut(&id).unwrap().extend(ts);
     }
 }
 
@@ -859,31 +987,17 @@ fn emit_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &'c Inst
             .map(|ed| emit_extern_decl(true, &mut sv, ed))
             .collect::<Vec<_>>();
 
-        // instantiations for the supertraits
-
-        let mut stvs = BTreeMap::new();
-        let _ = sv.cur_trait(); // make sure it exists
-        let t = sv.cur_trait_immut();
-        for ti in t.supertraits.keys() {
-            let t = sv.resolve_trait_immut(false, ti);
-            stvs.insert(ti.clone(), t.tv_idxs());
-        }
         // hack to make the local-definedness check work properly, since
         // it usually should ignore the last origin component
         sv.origin.push(ImportExport::Export("self"));
-        let mut stis = BTreeMap::new();
-        for (id, tvs) in stvs.into_iter() {
-            stis.insert(id, emit_tvis(&mut sv, EmitPositivity::Same, tvs));
-        }
-        for (id, ts) in stis.into_iter() {
-            sv.cur_trait().supertraits.get_mut(&id).unwrap().extend(ts);
-        }
+        instantiate_supertraits(&mut sv);
 
         drop(sv);
         tracing::debug!("after exports, ncur_needs_vars is {:?}", needs_vars);
         for v in needs_vars {
             let id = s.noff_var_id(v);
-            s.cur_trait().tvs.insert(id, (Some(v), TokenStream::new()));
+            let bound = emit_trait_var_bound(s);
+            s.cur_trait().tvs.insert(id, (Some(v), bound));
         }
 
         s.cur_trait().items.extend(quote! { #(#exports)* });
@@ -916,6 +1030,9 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .iter()
         .map(|ed| emit_extern_decl(false, &mut s, ed))
         .collect::<Vec<TokenStream>>();
+
+    // World-level resources are supertraits of the imports trait.
+    instantiate_supertraits(&mut s);
     s.cur_trait().items.extend(quote! { #(#imports)* });
 
     s.adjust_vars(ct.instance.evars.len() as u32);
@@ -940,21 +1057,18 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .collect::<Vec<_>>();
     s.cur_trait().tvs.insert(
         format_ident!("I"),
-        (
-            None,
-            quote! { #import_name<P::NegativeOfThis> + ::core::marker::Send },
-        ),
+        (None, quote! { #import_name<P::NegativeOfThis> }),
     );
     s.cur_trait().items.extend(quote! { #(#exports)* });
 
     s.cur_helper_mod = None;
     s.cur_trait = None;
 
+    let bound = emit_wrapper_imports_bound(&ct.instance.unqualified.exports);
     s.cur_mod().items.extend(quote! {
         pub trait #base_name<P: ::hyperlight_common::component::Positivity> {
-            type Exports<I: #import_name<P::NegativeOfThis> + ::core::marker::Send>: #export_name<P, I>;
-            // todo: can/should this 'static bound be avoided?
-            // it is important right now because this is closed over in host functions
+            type Exports<I: #import_name<P::NegativeOfThis> + ::core::marker::Send #bound>: #export_name<P, I>;
+            // Host functions close over the imports and their resource table, so `I` is 'static.
             fn instantiate<I: #import_name<P::NegativeOfThis> + ::core::marker::Send + 'static>(self, imports: I) -> <P as ::hyperlight_common::component::Positivity>::CallResult<Self::Exports<I>>;
         }
     });

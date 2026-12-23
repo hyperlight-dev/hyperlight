@@ -5,12 +5,16 @@
 
 #![cfg(feature = "async-calls")]
 
+extern crate alloc;
+
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
 use std::{assert_matches, thread};
 
+use hyperlight_common::access::SyncHandle;
+use hyperlight_common::component::Negative;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_host::sandbox::snapshot::SnapshotOptions;
 use hyperlight_host::{HyperlightError, Result, new_error};
@@ -20,6 +24,42 @@ use tokio::sync::{Notify, watch};
 
 pub mod common;
 use common::{build_rust_sandbox, new_rust_sandbox, poll_once, with_c_sandbox};
+
+/// Async WIT functions without streams or futures, which need only the `async-calls` feature.
+mod wit_bindings {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:async-calls;
+
+            interface echo {
+                echo: async func(value: u32) -> u32;
+            }
+
+            world w {
+                import echo;
+                export echo;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+/// The host functions of the `wit_bindings`.
+struct WitHost;
+
+impl wit_bindings::test::async_calls::Echo<Negative> for WitHost {
+    async fn echo(_slf: SyncHandle<Self>, value: u32) -> u32 {
+        value
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl wit_bindings::test::async_calls::WImports<Negative> for WitHost {
+    type Echo = Self;
+    fn echo(&mut self) -> &mut Self {
+        self
+    }
+}
 
 /// Run `test` and return what it recorded for the metric with this name and label.
 fn recorded(
@@ -224,6 +264,34 @@ fn awaiting_a_missing_host_function_fails_the_task() {
 
     assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
         if message == "HostFunction HostEchoI32 was not found");
+    assert!(!sandbox.status().is_poisoned());
+}
+
+#[test]
+fn a_guest_task_awaits_an_async_wit_function() {
+    let mut sandbox = new_rust_sandbox();
+    wit_bindings::register_host_functions(&mut sandbox, WitHost).unwrap();
+    let calls = sandbox.call_handle().unwrap();
+
+    let param = 7u32.to_le_bytes().to_vec();
+    let args = ("test:async-calls/echo#echo".to_string(), param.clone());
+    let value = sandbox.block_on(calls.call::<Vec<u8>>("AwaitHostBytes", args));
+
+    assert_eq!(value.unwrap(), param);
+}
+
+/// A guest can send bytes that do not encode the parameter.
+#[test]
+fn an_async_wit_function_rejects_a_malformed_parameter() {
+    let mut sandbox = new_rust_sandbox();
+    wit_bindings::register_host_functions(&mut sandbox, WitHost).unwrap();
+    let calls = sandbox.call_handle().unwrap();
+
+    let args = ("test:async-calls/echo#echo".to_string(), vec![7u8]);
+    let result = sandbox.block_on(calls.call::<Vec<u8>>("AwaitHostBytes", args));
+
+    assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+        if message == "truncated value");
     assert!(!sandbox.status().is_poisoned());
 }
 

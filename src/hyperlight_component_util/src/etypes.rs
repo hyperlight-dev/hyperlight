@@ -79,6 +79,10 @@ pub enum Value<'a> {
     Result(Box<Option<Value<'a>>>, Box<Option<Value<'a>>>),
     Own(Handleable),
     Borrow(Handleable),
+    /// `stream<T>`, or `stream` when the payload is `None`.
+    Stream(Box<Option<Value<'a>>>),
+    /// `future<T>`, or `future` when the payload is `None`.
+    Future(Box<Option<Value<'a>>>),
     /// This records that a type variable was once here, and is used
     /// to enforce export namedness checks.
     Var(Option<Tyvar>, Box<Value<'a>>),
@@ -128,6 +132,7 @@ pub type Result<'a> = Option<Value<'a>>;
 /// functype_e in the specification
 #[derive(Debug, Clone)]
 pub struct Func<'a> {
+    pub async_: bool,
     pub params: Vec<Param<'a>>,
     pub result: Result<'a>,
 }

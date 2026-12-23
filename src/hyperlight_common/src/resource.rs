@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 
 #[cfg(feature = "std")]
 extern crate std;
+use core::cell::{Ref, RefCell};
 use core::marker::{PhantomData, Send};
 use core::ops::Deref;
 #[cfg(feature = "std")]
@@ -46,75 +47,72 @@ use spin::{RwLock, RwLockReadGuard};
 /// they were), and that (b) the shared flag has been set to false, so
 /// [`ResourceEntry::borrow`] will never create another borrow
 pub enum ResourceEntry<T> {
-    Empty,
-    Owned(T),
+    Owned(RefCell<Option<T>>),
     Borrowed(Arc<RwLock<bool>>, *const T),
 }
+// SAFETY: Sending an entry sends an owned `T`, or a pointer to a lent one.
+// Unless `T: Sync`, `lend` requires that uses of a lent `T` do not race.
 unsafe impl<T: Send> Send for ResourceEntry<T> {}
 
 pub struct LentResourceGuard<'a> {
     flag: Arc<RwLock<bool>>,
-    already_revoked: bool,
     _phantom: core::marker::PhantomData<&'a mut ()>,
-}
-impl<'a> LentResourceGuard<'a> {
-    pub fn revoke_nonblocking(&mut self) -> bool {
-        #[cfg(feature = "std")]
-        let Ok(mut flag) = self.flag.try_write() else {
-            return false;
-        };
-        #[cfg(not(feature = "std"))]
-        let Some(mut flag) = self.flag.try_write() else {
-            return false;
-        };
-        *flag = false;
-        self.already_revoked = true;
-        true
-    }
 }
 impl<'a> Drop for LentResourceGuard<'a> {
     fn drop(&mut self) {
-        if !self.already_revoked {
-            #[allow(unused_mut)] // it isn't actually unused
-            let mut guard = self.flag.write();
-            #[cfg(feature = "std")]
-            // If a mutex that is just protecting us from our own
-            // mistakes is poisoned, something is so seriously
-            // wrong that dying is a sensible response.
-            #[allow(clippy::unwrap_used)]
-            {
-                *guard.unwrap() = false;
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                *guard = false;
-            }
+        #[allow(unused_mut)] // it isn't actually unused
+        let mut guard = self.flag.write();
+        #[cfg(feature = "std")]
+        // If a mutex that is just protecting us from our own
+        // mistakes is poisoned, something is so seriously
+        // wrong that dying is a sensible response.
+        #[allow(clippy::unwrap_used)]
+        {
+            *guard.unwrap() = false;
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            *guard = false;
         }
     }
 }
 pub struct BorrowedResourceGuard<'a, T> {
     _flag: Option<RwLockReadGuard<'a, bool>>,
-    reference: &'a T,
+    reference: Reference<'a, T>,
 }
+
+/// The resource a [`BorrowedResourceGuard`] dereferences to.
+enum Reference<'a, T> {
+    /// A resource the table owns.
+    Owned(Ref<'a, T>),
+    /// A resource the host lent to the guest.
+    Lent(&'a T),
+}
+
 impl<'a, T> Deref for BorrowedResourceGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.reference
+        match &self.reference {
+            Reference::Owned(t) => t,
+            Reference::Lent(t) => t,
+        }
     }
 }
 impl<T> ResourceEntry<T> {
     pub fn give(x: T) -> ResourceEntry<T> {
-        ResourceEntry::Owned(x)
+        ResourceEntry::Owned(RefCell::new(Some(x)))
     }
     /// # Safety
     /// The caller must ensure that the destructor of the returned
     /// `LentResourceGuard` is run before its `'a` lifetime expires.
+    ///
+    /// Unless `T: Sync`, uses of `x` on different threads must not race.
+    /// This includes uses through a [`BorrowedResourceGuard`].
     pub unsafe fn lend<'a>(x: &'a T) -> (LentResourceGuard<'a>, ResourceEntry<T>) {
         let flag = Arc::new(RwLock::new(true));
         (
             LentResourceGuard {
                 flag: flag.clone(),
-                already_revoked: false,
                 _phantom: PhantomData {},
             },
             ResourceEntry::Borrowed(flag, x as *const T),
@@ -122,11 +120,13 @@ impl<T> ResourceEntry<T> {
     }
     pub fn borrow<'a>(&'a self) -> Option<BorrowedResourceGuard<'a, T>> {
         match self {
-            ResourceEntry::Empty => None,
-            ResourceEntry::Owned(t) => Some(BorrowedResourceGuard {
-                _flag: None,
-                reference: t,
-            }),
+            ResourceEntry::Owned(cell) => {
+                let t = Ref::filter_map(cell.try_borrow().ok()?, Option::as_ref).ok()?;
+                Some(BorrowedResourceGuard {
+                    _flag: None,
+                    reference: Reference::Owned(t),
+                })
+            }
             ResourceEntry::Borrowed(flag, t) => {
                 let guard = flag.read();
                 // If a mutex that is just protecting us from our own
@@ -146,7 +146,11 @@ impl<T> ResourceEntry<T> {
                 if *flag {
                     Some(BorrowedResourceGuard {
                         _flag: Some(flag),
-                        reference: unsafe { &**t },
+                        // SAFETY: `lend` requires `*t` to outlive its
+                        // `LentResourceGuard`. The flag is true, so that guard
+                        // is alive. Its drop needs the write lock, which the
+                        // read guard in `_flag` holds off.
+                        reference: Reference::Lent(unsafe { &**t }),
                     })
                 } else {
                     None
@@ -154,10 +158,34 @@ impl<T> ResourceEntry<T> {
             }
         }
     }
-    pub fn take(&mut self) -> Option<T> {
-        match core::mem::replace(self, ResourceEntry::Empty) {
-            ResourceEntry::Owned(t) => Some(t),
-            _ => None,
+    /// Take the owned resource out of the entry. Returns `None` if the
+    /// entry holds none, or a [`BorrowedResourceGuard`] for it is alive.
+    pub fn take(&self) -> Option<T> {
+        match self {
+            ResourceEntry::Owned(cell) => cell.try_borrow_mut().ok()?.take(),
+            ResourceEntry::Borrowed(..) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResourceEntry;
+
+    #[test]
+    fn take_fails_while_a_borrow_is_alive() {
+        let entry = ResourceEntry::give(7);
+        let borrowed = entry.borrow().unwrap();
+
+        assert_eq!(entry.take(), None);
+        assert_eq!(*borrowed, 7);
+    }
+
+    #[test]
+    fn take_succeeds_after_the_borrow_drops() {
+        let entry = ResourceEntry::give(7);
+        drop(entry.borrow().unwrap());
+
+        assert_eq!(entry.take(), Some(7));
     }
 }

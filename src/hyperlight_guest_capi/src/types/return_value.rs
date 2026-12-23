@@ -136,7 +136,7 @@ impl FfiReturnValue {
                 FfiValueType::ByteChunks => {
                     Value::ByteChunks(value.value.ByteChunks.into_owned_bytes())
                 }
-                FfiValueType::StreamReader => {
+                FfiValueType::StreamReader | FfiValueType::StreamReaders => {
                     unreachable!("no constructor creates a stream reader")
                 }
             }

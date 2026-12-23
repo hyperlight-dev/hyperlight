@@ -5,7 +5,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{ResolvedBoundVar, State, kebab_to_cons, kebab_to_flags_const, kebab_to_var};
-use crate::etypes::{self, Defined, Handleable, Tyvar, Value};
+use crate::etypes::{self, Defined, ExternDecl, ExternDesc, Func, Handleable, Tyvar, Value};
 use crate::rtypes;
 
 /// Construct the string that identifies a function on the wire
@@ -102,6 +102,7 @@ pub fn emit_hl_unmarshal_toplevel_value(
         Value::Record(rfs) => {
             let cursor = format_ident!("{}_cursor", id);
             let inid = format_ident!("{}_field", id);
+            let used = format_ident!("{}_used", id);
             let (decls, uses) = rfs
                 .iter()
                 .map(|rf| {
@@ -111,8 +112,8 @@ pub fn emit_hl_unmarshal_toplevel_value(
                     (
                         quote! {
                             let #inid = &#id[#cursor..];
-                            let (#field_name_var, b) = { #vtun };
-                            #cursor += b;
+                            let (#field_name_var, #used) = { #vtun };
+                            #cursor += #used;
                         },
                         quote! {
                             #field_name: #field_name_var,
@@ -167,7 +168,9 @@ pub fn emit_hl_unmarshal_toplevel_value(
         }
         Value::Variant(vcs) => {
             let inid = format_ident!("{}_body", id);
-            let tag = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let tag = format_ident!("{}_tag", id);
+            let used = format_ident!("{}_used", id);
+            let tag_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             let fail = emit_fail(s, "invalid value for variant");
             let vcs = vcs.iter().enumerate().map(|(i, vc)| {
                 let case_name = kebab_to_cons(vc.name.name);
@@ -178,8 +181,8 @@ pub fn emit_hl_unmarshal_toplevel_value(
                         let vtun = emit_hl_unmarshal_value(s, inid.clone(), ty);
                         quote! {
                             #i => {
-                                let (#case_name_var, b) = { #vtun };
-                                (#tname::#case_name(#case_name_var), b + 4)
+                                let (#case_name_var, #used) = { #vtun };
+                                (#tname::#case_name(#case_name_var), #used + 4)
                             }
                         }
                     }
@@ -189,16 +192,17 @@ pub fn emit_hl_unmarshal_toplevel_value(
                 }
             });
             quote! {
-                let n = u32::from_le_bytes(*#tag);
+                let #tag = u32::from_le_bytes(*#tag_bytes);
                 let #inid = &#id[4..];
-                match n {
+                match #tag {
                     #(#vcs,)*
                     _ => #fail,
                 }
             }
         }
         Value::Enum(ns) => {
-            let tag = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let tag = format_ident!("{}_tag", id);
+            let tag_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             let fail = emit_fail(s, "invalid value for enum");
             let vcs = ns.iter().enumerate().map(|(i, n)| {
                 let case_name = kebab_to_cons(n.name);
@@ -206,8 +210,8 @@ pub fn emit_hl_unmarshal_toplevel_value(
                 quote! { #i => ( #tname::#case_name, 4) }
             });
             quote! {
-                let n = u32::from_le_bytes(*#tag);
-                match n {
+                let #tag = u32::from_le_bytes(*#tag_bytes);
+                match #tag {
                     #(#vcs,)*
                     _ => #fail,
                 }
@@ -272,51 +276,69 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
             quote! { (#c, 4) }
         }
         Value::String => {
-            let len = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
-            let bytes = emit_check(s, quote! { #id[4..].get(..n) }, "truncated value");
+            let len = format_ident!("{}_len", id);
+            let string = format_ident!("{}_string", id);
+            let len_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let bytes = emit_check(s, quote! { #id[4..].get(..#len) }, "truncated value");
             let str = emit_check(
                 s,
                 quote! { ::core::str::from_utf8(#bytes).ok() },
                 "invalid utf-8 string",
             );
             quote! {
-                let n = u32::from_le_bytes(*#len) as usize;
-                let s = ::alloc::string::ToString::to_string(#str);
-                (s, n + 4)
+                let #len = u32::from_le_bytes(*#len_bytes) as usize;
+                let #string = ::alloc::string::ToString::to_string(#str);
+                (#string, #len + 4)
+            }
+        }
+        Value::List(vt) if rtypes::is_u8(vt) => {
+            let len = format_ident!("{}_len", id);
+            let len_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let bytes = emit_check(s, quote! { #id[4..].get(..#len) }, "truncated value");
+            quote! {
+                let #len = u32::from_le_bytes(*#len_bytes) as usize;
+                (#bytes.to_vec(), #len + 4)
             }
         }
         Value::List(vt) => {
             let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
-            let len = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+            let len = format_ident!("{}_len", id);
+            let cursor = format_ident!("{}_cursor", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
+            let len_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             quote! {
-                let n = u32::from_le_bytes(*#len) as usize;
+                let #len = u32::from_le_bytes(*#len_bytes) as usize;
                 let mut #retid = alloc::vec::Vec::new();
-                let mut cursor = 4;
-                for i in 0..n {
-                    let #inid = &#id[cursor..];
-                    let (x, b) = { #vtun };
-                    cursor += b;
-                    #retid.push(x);
+                let mut #cursor = 4;
+                for _ in 0..#len {
+                    let #inid = &#id[#cursor..];
+                    let (#value, #used) = { #vtun };
+                    #cursor += #used;
+                    #retid.push(#value);
                 }
-                (#retid, cursor)
+                (#retid, #cursor)
             }
         }
         Value::FixList(vt, n) => {
             let inid = format_ident!("{}_elem", id);
+            let cursor = format_ident!("{}_cursor", id);
             let arr = format_ident!("{}_array", id);
             let slot = format_ident!("{}_slot", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             let element = quote! {
-                let #inid = &#id[cursor..];
-                let (x, b) = { #vtun };
-                cursor += b;
-                x
+                let #inid = &#id[#cursor..];
+                let (#value, #used) = { #vtun };
+                #cursor += #used;
+                #value
             };
             let array = if s.is_guest {
                 quote! {
-                    let #arr = ::core::array::from_fn(|_i| { #element });
+                    let #arr = ::core::array::from_fn(|_| { #element });
                 }
             } else {
                 let n = *n as usize;
@@ -329,15 +351,16 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 }
             };
             quote! {
-                let mut cursor = 0;
+                let mut #cursor = 0;
                 #array
-                (#arr, cursor)
+                (#arr, #cursor)
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),
         Value::Tuple(vts) => {
             let inid = format_ident!("{}_elem", id);
             let len = format_ident!("{}_len", id);
+            let used = format_ident!("{}_used", id);
             let (ns, vtuns) = vts
                 .iter()
                 .enumerate()
@@ -347,9 +370,9 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                     (
                         retid.clone(),
                         quote! {
-                            let (#retid, b) = { #vtun };
-                            #len += b;
-                            let #inid = &#inid[b..];
+                            let (#retid, #used) = { #vtun };
+                            #len += #used;
+                            let #inid = &#inid[#used..];
                         },
                     )
                 })
@@ -358,7 +381,7 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 let #inid = &#id[0..];
                 let mut #len = 0;
                 #(#vtuns)*
-                ((#(#ns),*), #len)
+                ((#(#ns,)*), #len)
             }
         }
         Value::Flags(_) => panic!("flags not at top level of valtype"),
@@ -366,14 +389,17 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         Value::Enum(_) => panic!("enum not at top level of valtype"),
         Value::Option(vt) => {
             let inid = format_ident!("{}_body", id);
-            let tag = emit_check(s, quote! { #id.first() }, "truncated value");
+            let tag = format_ident!("{}_tag", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
+            let tag_byte = emit_check(s, quote! { #id.first() }, "truncated value");
             let vtun = emit_hl_unmarshal_value(s, inid.clone(), vt);
             quote! {
-                let n = *#tag;
-                if n != 0 {
+                let #tag = *#tag_byte;
+                if #tag != 0 {
                     let #inid = &#id[1..];
-                    let (x, b) = { #vtun };
-                    (::core::option::Option::Some(x), b + 1)
+                    let (#value, #used) = { #vtun };
+                    (::core::option::Option::Some(#value), #used + 1)
                 } else {
                     (::core::option::Option::None, 1)
                 }
@@ -381,7 +407,10 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
         }
         Value::Result(vt1, vt2) => {
             let inid = format_ident!("{}_body", id);
-            let tag = emit_check(s, quote! { #id.first() }, "truncated value");
+            let tag = format_ident!("{}_tag", id);
+            let value = format_ident!("{}_value", id);
+            let used = format_ident!("{}_used", id);
+            let tag_byte = emit_check(s, quote! { #id.first() }, "truncated value");
             let vtun1 = if let Some(ref vt1) = **vt1 {
                 emit_hl_unmarshal_value(s, inid.clone(), vt1)
             } else {
@@ -393,63 +422,70 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                 quote! { ((), 0) }
             };
             quote! {
-                let i = *#tag;
+                let #tag = *#tag_byte;
                 let #inid = &#id[1..];
-                if i == 0 {
-                    let (x, b) = { #vtun1 };
-                    (::core::result::Result::Ok(x), b + 1)
+                if #tag == 0 {
+                    let (#value, #used) = { #vtun1 };
+                    (::core::result::Result::Ok(#value), #used + 1)
                 } else {
-                    let (x, b)= { #vtun2 };
-                    (::core::result::Result::Err(x), b +1)
+                    let (#value, #used) = { #vtun2 };
+                    (::core::result::Result::Err(#value), #used + 1)
                 }
             }
         }
         Value::Own(ht) => {
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (1) {:?} {:?}", ht, vi);
+            let index = format_ident!("{}_index", id);
             let handle = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             if s.is_guest {
                 let rid = format_ident!("HostResource{}", vi);
                 if s.is_wasmtime_guest {
                     quote! {
-                        let i = u32::from_le_bytes(*#handle);
-                        (::wasmtime::component::Resource::<#rid>::new_own(i), 4)
+                        let #index = u32::from_le_bytes(*#handle);
+                        (::wasmtime::component::Resource::<#rid>::new_own(#index), 4)
                     }
                 } else {
                     quote! {
-                        let i = u32::from_le_bytes(*#handle);
-                        (#rid { rep: i }, 4)
+                        let #index = u32::from_le_bytes(*#handle);
+                        (#rid { rep: #index }, 4)
                     }
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let value = format_ident!("{}_value", id);
+                let table = if s.holds_table {
+                    quote! { __rts }
+                } else {
+                    quote! { ::hyperlight_host::sandbox::lock_table(&__hl_rt)? }
+                };
                 let entry = emit_check(
                     s,
                     quote! {
-                        rts.#rid
-                            .get_mut(i as usize)
-                            .filter(|e| matches!(e, ::hyperlight_common::resource::ResourceEntry::Owned(_)))
+                        #table.#rid
+                            .get(#index as usize)
                             .and_then(::hyperlight_common::resource::ResourceEntry::take)
                     },
                     "invalid resource handle",
                 );
                 quote! {
-                    let i = u32::from_le_bytes(*#handle);
-                    let v = #entry;
-                    (v, 4)
+                    let #index = u32::from_le_bytes(*#handle);
+                    let #value = #entry;
+                    (#value, 4)
                 }
             }
         }
         Value::Borrow(ht) => {
             let vi = resolve_handleable_to_resource(s, ht);
             tracing::debug!("resolved ht to r (2) {:?} {:?}", ht, vi);
+            let index = format_ident!("{}_index", id);
             let handle = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
             if s.is_guest {
                 let rid = format_ident!("HostResource{}", vi);
                 if s.is_wasmtime_guest {
                     quote! {
-                        let i = u32::from_le_bytes(*#handle);
-                        (::wasmtime::component::Resource::<#rid>::new_borrow(i), 4)
+                        let #index = u32::from_le_bytes(*#handle);
+                        (::wasmtime::component::Resource::<#rid>::new_borrow(#index), 4)
                     }
                 } else {
                     // The guest does not own a borrowed handle, so
@@ -465,27 +501,56 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
                     // AsRef<HostResourceXX> or something in the
                     // future...
                     quote! {
-                        let i = u32::from_le_bytes(*#handle);
+                        let #index = u32::from_le_bytes(*#handle);
 
-                        (::core::mem::ManuallyDrop::new(#rid { rep: i }), 4)
+                        (::core::mem::ManuallyDrop::new(#rid { rep: #index }), 4)
                     }
                 }
             } else {
                 let rid = format_ident!("resource{}", vi);
+                let value = format_ident!("{}_value", id);
                 let entry = emit_check(
                     s,
                     quote! {
-                        rts.#rid
-                            .get(i as usize)
+                        __rts.#rid
+                            .get(#index as usize)
                             .and_then(::hyperlight_common::resource::ResourceEntry::borrow)
                     },
                     "invalid resource handle",
                 );
                 quote! {
-                    let i = u32::from_le_bytes(*#handle);
-                    let v = #entry;
-                    (v, 4)
+                    let #index = u32::from_le_bytes(*#handle);
+                    let #value = #entry;
+                    (#value, 4)
                 }
+            }
+        }
+        Value::Stream(_) => {
+            let (take, reader) = emit_hl_take_reader(s, &id);
+
+            // A stream bridge converts the Hyperlight reader to one of its module.
+            let reader = match emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::stream_from_hl(&mut __hl_bridge_cx, #reader) },
+                None => quote! { #reader },
+            };
+
+            quote! {
+                #take
+                (#reader, 4)
+            }
+        }
+        Value::Future(vt) => {
+            let (take, future) = emit_hl_take_future(s, &id, vt.as_ref().as_ref());
+
+            // A stream bridge converts the Hyperlight future to one of its module.
+            let future = match emit_stream_bridge(s) {
+                Some(bridge) => quote! { #bridge::future_from_hl(&mut __hl_bridge_cx, #future) },
+                None => future,
+            };
+
+            quote! {
+                #take
+                (#future, 4)
             }
         }
         Value::Var(tv, _) => {
@@ -505,22 +570,11 @@ pub fn emit_hl_unmarshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStr
     }
 }
 
-/// Emit code to marshal a value from a toplevel type (i.e. types that
-/// cannot be represented inline in a valtype).
-/// - `id`: an ident of a Rust value of the Rust type (as defined by
-///   the [`crate::rtypes`] module) of the given value type that is
-///   being marshaled from
+/// Emit statements that marshal a value from a toplevel type (i.e.
+/// types that cannot be represented inline in a valtype), as
+/// [`emit_hl_marshal_value`] does
 /// - `tv`: the tyvar that we followed to get to this type
-/// - `vt`: the value type that we are marshaling
-///
-/// The token stream produced will be an expression which typechecks
-/// as `Vec<u8`>`.
-pub fn emit_hl_marshal_toplevel_value(
-    s: &mut State,
-    id: Ident,
-    tv: Tyvar,
-    vt: &Value,
-) -> TokenStream {
+fn emit_hl_marshal_toplevel_value(s: &mut State, id: Ident, tv: Tyvar, vt: &Value) -> TokenStream {
     let tname = rtypes::emit_var_ref_value(s, &tv);
     let mut s = s.clone();
     let Tyvar::Bound(n) = tv else {
@@ -529,87 +583,65 @@ pub fn emit_hl_marshal_toplevel_value(
     s.var_offset += n as usize + 1;
     let s = &mut s;
     match vt {
-        Value::Record(rfs) => {
-            let retid = format_ident!("{}_record", id);
-            let fields = rfs
-                .iter()
-                .map(|rf| {
-                    let field_name = kebab_to_var(rf.name.name);
-                    let fieldid = format_ident!("{}_field_{}", id, field_name);
-                    let vtun = emit_hl_marshal_value(s, fieldid.clone(), &rf.ty);
-                    quote! {
-                        let #fieldid = #id.#field_name;
-                        #retid.extend({ #vtun });
-                    }
-                })
-                .collect::<Vec<_>>();
-            quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                #(#fields)*
-                #retid
-            }
-        }
+        Value::Record(rfs) => rfs
+            .iter()
+            .map(|rf| {
+                let field_name = kebab_to_var(rf.name.name);
+                let fieldid = format_ident!("{}_field_{}", id, field_name);
+                let vtun = emit_hl_marshal_value(s, fieldid.clone(), &rf.ty);
+                quote! {
+                    let #fieldid = #id.#field_name;
+                    #vtun
+                }
+            })
+            .collect(),
         Value::Flags(ns) => {
             let bytes = usize::div_ceil(ns.len(), 8);
-            let fields = ns
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let byte_offset = i / 8;
-                    let bit_offset = i % 8;
-                    let is_set = if s.is_wasmtime_guest {
-                        let const_name = kebab_to_flags_const(n.name);
-                        quote! { #id.contains(#tname::#const_name) }
-                    } else {
-                        let fieldid = kebab_to_var(n.name);
-                        quote! { #id.#fieldid }
-                    };
-                    quote! {
-                        bytes[#byte_offset] |= (if #is_set { 1 } else { 0 }) << #bit_offset;
-                    }
-                })
-                .collect::<Vec<_>>();
+            let bytesid = format_ident!("{}_bytes", id);
+            let fields = ns.iter().enumerate().map(|(i, n)| {
+                let byte_offset = i / 8;
+                let bit_offset = i % 8;
+                let is_set = if s.is_wasmtime_guest {
+                    let const_name = kebab_to_flags_const(n.name);
+                    quote! { #id.contains(#tname::#const_name) }
+                } else {
+                    let fieldid = kebab_to_var(n.name);
+                    quote! { #id.#fieldid }
+                };
+                quote! {
+                    #bytesid[#byte_offset] |= (if #is_set { 1 } else { 0 }) << #bit_offset;
+                }
+            });
             quote! {
-                let mut bytes = [0; #bytes];
+                let mut #bytesid = [0u8; #bytes];
                 #(#fields)*
-                alloc::vec::Vec::from(bytes)
+                __hl_out.extend_from_slice(&#bytesid);
             }
         }
         Value::Variant(vcs) => {
-            let retid = format_ident!("{}_ret", id);
             let bodyid = format_ident!("{}_body", id);
-            let vcs = vcs
-                .iter()
-                .enumerate()
-                .map(|(i, vc)| {
-                    let i = i as u32;
-                    let case_name = kebab_to_cons(vc.name.name);
-                    match &vc.ty {
-                        Some(ty) => {
-                            let vtun = emit_hl_marshal_value(s, bodyid.clone(), ty);
-                            quote! {
-                               #tname::#case_name(#bodyid) => {
-                                    #retid.extend(u32::to_le_bytes(#i));
-                                    #retid.extend({ #vtun })
-                                }
-                            }
-                        }
-                        None => {
-                            quote! {
-                                #tname::#case_name => {
-                                    #retid.extend(u32::to_le_bytes(#i));
-                                }
+            let vcs = vcs.iter().enumerate().map(|(i, vc)| {
+                let i = i as u32;
+                let case_name = kebab_to_cons(vc.name.name);
+                let tag = quote! { __hl_out.extend_from_slice(&u32::to_le_bytes(#i)); };
+
+                match &vc.ty {
+                    Some(ty) => {
+                        let vtun = emit_hl_marshal_value(s, bodyid.clone(), ty);
+                        quote! {
+                            #tname::#case_name(#bodyid) => {
+                                #tag
+                                #vtun
                             }
                         }
                     }
-                })
-                .collect::<Vec<_>>();
+                    None => quote! { #tname::#case_name => { #tag } },
+                }
+            });
             quote! {
-                let mut #retid = alloc::vec::Vec::new();
                 match #id {
                     #(#vcs)*
                 }
-                #retid
             }
         }
         Value::Enum(ns) => {
@@ -619,135 +651,111 @@ pub fn emit_hl_marshal_toplevel_value(
                 quote! { #tname::#case_name => #i }
             });
             quote! {
-                alloc::vec::Vec::from(u32::to_le_bytes(match #id {
+                __hl_out.extend_from_slice(&u32::to_le_bytes(match #id {
                     #(#vcs,)*
-                }))
+                }));
             }
         }
         _ => emit_hl_marshal_value(s, id, vt),
     }
 }
 
-/// Emit code to marshal a value from an inline-able value type
+/// Emit statements that marshal a value from an inline-able value
+/// type and append it to the `Vec<u8>` named `__hl_out`
 /// - `id`: an ident of a Rust value of the Rust type (as defined by
 ///   the [`crate::rtypes`] module) of the given value type that is
-///   being marshaled from
+///   being marshaled from; also used as the beginning of any other
+///   identifiers that this code declares
 /// - `vt`: the value type that we are marshaling
-///
-/// The token stream produced will be an expression which typechecks
-/// as `Vec<u8>`.
-pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
+fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStream {
     match vt {
-        Value::Bool => quote! {
-            alloc::vec![if #id { 1u8 } else { 0u8 }]
-        },
+        Value::Bool => quote! { __hl_out.push(if #id { 1u8 } else { 0u8 }); },
         Value::S(_) | Value::U(_) | Value::F(_) => {
             let (tid, _) = rtypes::numeric_rtype(vt);
-            quote! { alloc::vec::Vec::from(#tid::to_le_bytes(#id)) }
+            quote! { __hl_out.extend_from_slice(&#tid::to_le_bytes(#id)); }
         }
         Value::Char => quote! {
-            alloc::vec::Vec::from((#id as u32).to_le_bytes())
+            __hl_out.extend_from_slice(&u32::to_le_bytes(#id as u32));
         },
-        Value::String => {
-            let retid = format_ident!("{}_string", id);
-            let bytesid = format_ident!("{}_bytes", id);
-            quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                let #bytesid = #id.into_bytes();
-                #retid.extend(alloc::vec::Vec::from(u32::to_le_bytes(#bytesid.len() as u32)));
-                #retid.extend(#bytesid);
-                #retid
-            }
-        }
+        Value::String => quote! {
+            __hl_out.reserve(4 + #id.len());
+            __hl_out.extend_from_slice(&u32::to_le_bytes(#id.len() as u32));
+            __hl_out.extend_from_slice(#id.as_bytes());
+        },
+        Value::List(vt) if rtypes::is_u8(vt) => quote! {
+            __hl_out.reserve(4 + #id.len());
+            __hl_out.extend_from_slice(&u32::to_le_bytes(#id.len() as u32));
+            __hl_out.extend_from_slice(&#id);
+        },
         Value::List(vt) => {
-            let retid = format_ident!("{}_list", id);
             let inid = format_ident!("{}_elem", id);
             let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
             quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                let n = #id.len();
-                #retid.extend(alloc::vec::Vec::from(u32::to_le_bytes(n as u32)));
+                __hl_out.extend_from_slice(&u32::to_le_bytes(#id.len() as u32));
                 for #inid in #id {
-                    #retid.extend({ #vtun })
+                    #vtun
                 }
-                #retid
             }
         }
         Value::FixList(vt, _size) => {
-            let retid = format_ident!("{}_fixlist", id);
             let inid = format_ident!("{}_elem", id);
             let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
             quote! {
-                let mut #retid = alloc::vec::Vec::new();
                 for #inid in #id {
-                    #retid.extend({ #vtun })
+                    #vtun
                 }
-                #retid
             }
         }
         Value::Record(_) => panic!("record not at top level of valtype"),
         Value::Tuple(vts) => {
-            let retid = format_ident!("{}_tuple", id);
             let inid = format_ident!("{}_elem", id);
-            let vtuns = vts.iter().enumerate().map(|(i, vt)| {
-                let i = syn::Index::from(i);
-                let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
-                quote! {
-                    let #inid = #id.#i;
-                    #retid.extend({ #vtun });
-                }
-            });
-            quote! {
-                let mut #retid = alloc::vec::Vec::new();
-                #(#vtuns)*
-                #retid
-            }
+
+            vts.iter()
+                .enumerate()
+                .map(|(i, vt)| {
+                    let i = syn::Index::from(i);
+                    let vtun = emit_hl_marshal_value(s, inid.clone(), vt);
+                    quote! {
+                        let #inid = #id.#i;
+                        #vtun
+                    }
+                })
+                .collect()
         }
         Value::Flags(_) => panic!("flags not at top level of valtype"),
         Value::Variant(_) => panic!("flags not at top level of valtype"),
         Value::Enum(_) => panic!("flags not at top level of valtype"),
         Value::Option(vt) => {
             let bodyid = format_ident!("{}_body", id);
-            let retid = format_ident!("{}_ret", id);
             let vtun = emit_hl_marshal_value(s, bodyid.clone(), vt);
             quote! {
                 match #id {
                     ::core::option::Option::Some(#bodyid) => {
-                        let mut #retid = alloc::vec::Vec::from(u8::to_le_bytes(1));
-                        #retid.extend({ #vtun });
-                        #retid
-                    },
-                    ::core::option::Option::None => alloc::vec::Vec::from(u8::to_le_bytes(0))
+                        __hl_out.push(1);
+                        #vtun
+                    }
+                    ::core::option::Option::None => __hl_out.push(0),
                 }
             }
         }
         Value::Result(vt1, vt2) => {
             let bodyid = format_ident!("{}_body", id);
-            let retid = format_ident!("{}_ret", id);
-            let vtun1 = if let Some(ref vt1) = **vt1 {
-                let vtun = emit_hl_marshal_value(s, bodyid.clone(), vt1);
-                quote! { #retid.extend({ #vtun }); }
-            } else {
-                quote! {}
-            };
-            let vtun2 = if let Some(ref vt2) = **vt2 {
-                let vtun = emit_hl_marshal_value(s, bodyid.clone(), vt2);
-                quote! { #retid.extend({ #vtun }); }
-            } else {
-                quote! {}
-            };
+            let [vtun1, vtun2] = [vt1, vt2].map(|vt| {
+                let vt = vt.as_ref().as_ref()?;
+
+                Some(emit_hl_marshal_value(s, bodyid.clone(), vt))
+            });
+
             quote! {
                 match #id {
                     ::core::result::Result::Ok(#bodyid) => {
-                        let mut #retid = alloc::vec::Vec::from(u8::to_le_bytes(0));
+                        __hl_out.push(0);
                         #vtun1
-                        #retid
-                    },
+                    }
                     ::core::result::Result::Err(#bodyid) => {
-                        let mut #retid = alloc::vec::Vec::from(u8::to_le_bytes(1));
+                        __hl_out.push(1);
                         #vtun2
-                        #retid
-                    },
+                    }
                 }
             }
         }
@@ -763,15 +771,13 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                     quote! { ::core::mem::ManuallyDrop::new(#id).rep }
                 };
                 quote! {
-                    alloc::vec::Vec::from(u32::to_le_bytes(#rep))
+                    __hl_out.extend_from_slice(&u32::to_le_bytes(#rep));
                 }
             } else {
-                let rid = format_ident!("resource{}", vi);
-                quote! {
-                    let i = rts.#rid.len();
-                    rts.#rid.push_back(::hyperlight_common::resource::ResourceEntry::give(#id));
-                    alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
-                }
+                emit_table_push(
+                    vi,
+                    quote! { ::hyperlight_common::resource::ResourceEntry::give(#id) },
+                )
             }
         }
         Value::Borrow(ht) => {
@@ -784,23 +790,53 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
                     quote! {}
                 };
                 quote! {
-                    alloc::vec::Vec::from(u32::to_le_bytes(#id.rep #call))
+                    __hl_out.extend_from_slice(&u32::to_le_bytes(#id.rep #call));
                 }
             } else {
-                let rid = format_ident!("resource{}", vi);
+                let guard = format_ident!("{}_guard", id);
+                let entry = format_ident!("{}_entry", id);
+                let push = emit_table_push(vi, quote! { #entry });
                 quote! {
-                    let i = rts.#rid.len();
-                    let (lrg, re) = unsafe {
+                    let (#guard, #entry) = unsafe {
                         // # Safety
                         // The returned resource guard is placed in
-                        // the `to_cleanup` list, which is
+                        // the `__to_cleanup` list, which is
                         // unconditionally dropped at the end of this function
                         ::hyperlight_common::resource::ResourceEntry::lend(#id)
                     };
-                    to_cleanup.push(Box::new(lrg));
-                    rts.#rid.push_back(re);
-                    alloc::vec::Vec::from(u32::to_le_bytes(i as u32))
+                    __to_cleanup.push(#guard);
+                    #push
                 }
+            }
+        }
+        Value::Stream(_) => {
+            // A stream bridge converts the reader of its module to a Hyperlight one.
+            if let Some(bridge) = emit_stream_bridge(s) {
+                let reader = format_ident!("{}_reader", id);
+                let push = emit_hl_push_reader(&reader);
+
+                quote! {
+                    let #reader = #bridge::stream_to_hl(&mut __hl_bridge_cx, #id);
+                    #push
+                }
+            } else {
+                emit_hl_push_reader(&id)
+            }
+        }
+        Value::Future(vt) => {
+            let vt = vt.as_ref().as_ref();
+
+            // A stream bridge converts the future of its module to a Hyperlight one.
+            if let Some(bridge) = emit_stream_bridge(s) {
+                let future = format_ident!("{}_future", id);
+                let push = emit_hl_push_future(s, &future, vt);
+
+                quote! {
+                    let #future = #bridge::future_to_hl(&mut __hl_bridge_cx, #id);
+                    #push
+                }
+            } else {
+                emit_hl_push_future(s, &id, vt)
             }
         }
         Value::Var(tv, _) => {
@@ -827,16 +863,11 @@ pub fn emit_hl_marshal_value(s: &mut State, id: Ident, vt: &Value) -> TokenStrea
 /// fails as in [`emit_hl_unmarshal_value`].
 pub fn emit_hl_unmarshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStream {
     let toks = emit_hl_unmarshal_value(s, id, pt);
+    let is_borrow = matches!(unwrap_value(pt), Value::Borrow(_));
+
     // Slight hack to avoid rust complaints about deserialised
     // resource borrow lifetimes.
-    fn is_borrow(vt: &Value) -> bool {
-        match vt {
-            Value::Borrow(_) => true,
-            Value::Var(_, vt) => is_borrow(vt),
-            _ => false,
-        }
-    }
-    if s.is_guest && !s.is_wasmtime_guest && is_borrow(pt) {
+    if s.is_guest && !s.is_wasmtime_guest && is_borrow {
         quote! { &*({ #toks }.0) }
     } else {
         quote! { { #toks }.0 }
@@ -866,8 +897,17 @@ pub fn emit_hl_unmarshal_result(s: &mut State, id: Ident, rt: &etypes::Result<'_
 /// Rust value named by `id`. The resultant token stream will be an
 /// expression which typechecks as `Vec<u8>`.
 pub fn emit_hl_marshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStream {
-    let toks = emit_hl_marshal_value(s, id, pt);
-    quote! { { #toks } }
+    emit_hl_out(emit_hl_marshal_value(s, id, pt))
+}
+
+/// Emit an expression of type `Vec<u8>` that holds what the statements in `append` append to
+/// `__hl_out`.
+fn emit_hl_out(append: TokenStream) -> TokenStream {
+    quote! {{
+        let mut __hl_out = ::alloc::vec::Vec::<u8>::new();
+        #append
+        __hl_out
+    }}
 }
 
 /// Emit code to marshal the result of a function with result type
@@ -879,9 +919,461 @@ pub fn emit_hl_marshal_param(s: &mut State, id: Ident, pt: &Value) -> TokenStrea
 pub fn emit_hl_marshal_result(s: &mut State, id: Ident, rt: &etypes::Result) -> TokenStream {
     match rt {
         None => quote! { ::alloc::vec::Vec::<u8>::new() },
-        Some(vt) => {
-            let toks = emit_hl_marshal_value(s, id, vt);
-            quote! { { #toks } }
+        Some(vt) => emit_hl_marshal_param(s, id, vt),
+    }
+}
+
+/// Whether `pred` holds for `vt` or for a value inside it.
+///
+/// The payload of a stream or future crosses after the value, so the walk leaves it out.
+fn any_value(vt: &Value, pred: fn(&Value) -> bool) -> bool {
+    pred(vt)
+        || match vt {
+            Value::List(vt) | Value::FixList(vt, _) | Value::Option(vt) | Value::Var(_, vt) => {
+                any_value(vt, pred)
+            }
+            Value::Record(rfs) => rfs.iter().any(|rf| any_value(&rf.ty, pred)),
+            Value::Tuple(vts) => vts.iter().any(|vt| any_value(vt, pred)),
+            Value::Variant(vcs) => vcs
+                .iter()
+                .flat_map(|vc| &vc.ty)
+                .any(|vt| any_value(vt, pred)),
+            Value::Result(ok, err) => ok.iter().chain(err.iter()).any(|vt| any_value(vt, pred)),
+            Value::Bool
+            | Value::S(_)
+            | Value::U(_)
+            | Value::F(_)
+            | Value::Char
+            | Value::String
+            | Value::Flags(_)
+            | Value::Enum(_)
+            | Value::Own(_)
+            | Value::Borrow(_)
+            | Value::Stream(_)
+            | Value::Future(_) => false,
         }
+}
+
+/// Whether a value of type `vt` holds a stream or a future.
+///
+/// A call passes the streams of its parameters in a reader list after them, and returns the
+/// streams of its result in a reader list next to the result bytes. A stream marshals as its
+/// u32 index in the list named `__hl_readers`. A future marshals as the stream that carries its
+/// value.
+pub fn has_stream(vt: &Value) -> bool {
+    any_value(vt, |vt| matches!(vt, Value::Stream(_) | Value::Future(_)))
+}
+
+/// Return whether `pred` holds for a function of `exports` or of the instances in it.
+pub(crate) fn any_func(exports: &[ExternDecl], pred: fn(&Func) -> bool) -> bool {
+    exports.iter().any(|ed| match &ed.desc {
+        ExternDesc::Func(ft) => pred(ft),
+        ExternDesc::Instance(it) => any_func(&it.exports, pred),
+        _ => false,
+    })
+}
+
+/// Emit the bound that the host wrapper needs on its imports type to implement `exports`.
+///
+/// Async calls and the codecs of futures with resources box closures that capture the resource
+/// table, whose type names the imports. Every stream and future counts, to keep the rule simple.
+pub(crate) fn emit_wrapper_imports_bound(exports: &[ExternDecl]) -> TokenStream {
+    let needs_static = |ft: &Func| {
+        let mut tys = ft.params.iter().map(|p| &p.ty).chain(&ft.result);
+
+        ft.async_ || tys.any(has_stream)
+    };
+
+    if any_func(exports, needs_static) {
+        quote! { + 'static }
+    } else {
+        TokenStream::new()
+    }
+}
+
+/// Emit a statement that declares the empty reader list `__hl_readers`, which marshaled streams
+/// are pushed to.
+pub fn emit_hl_marshal_readers() -> TokenStream {
+    quote! { let mut __hl_readers = alloc::vec::Vec::new(); }
+}
+
+/// Emit a statement that turns the received reader list `__hl_readers` into the slots that
+/// unmarshaled streams are taken from.
+pub fn emit_hl_unmarshal_readers() -> TokenStream {
+    quote! {
+        let mut __hl_readers = __hl_readers
+            .into_iter()
+            .map(::core::option::Option::Some)
+            .collect::<alloc::vec::Vec<_>>();
+    }
+}
+
+/// Emit the path of `Vec`. A host crate can lack `extern crate alloc`.
+fn emit_vec_path(s: &State) -> TokenStream {
+    if s.is_guest {
+        quote! { ::alloc::vec::Vec }
+    } else {
+        quote! { ::std::vec::Vec }
+    }
+}
+
+/// Emit an expression for the arguments of a call to `ft`: the bytes of each parameter, then the
+/// reader list if a parameter holds a stream.
+pub(crate) fn emit_hl_marshal_args(s: &mut State, ft: &Func) -> TokenStream {
+    let args = ft
+        .params
+        .iter()
+        .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
+        .collect::<Vec<_>>();
+
+    if ft.params.iter().any(|p| has_stream(&p.ty)) {
+        let marshal_readers = emit_hl_marshal_readers();
+
+        quote! {{ #marshal_readers (#(#args,)* __hl_readers) }}
+    } else {
+        quote! { (#(#args,)*) }
+    }
+}
+
+/// Emit the closure parameters that receive what [`emit_hl_marshal_args`] emits for `ft`, and a
+/// statement that makes their reader list ready for unmarshaling.
+pub(crate) fn emit_hl_closure_params(s: &State, ft: &Func) -> (TokenStream, TokenStream) {
+    let vec = emit_vec_path(s);
+    let ids = ft.params.iter().map(|p| kebab_to_var(p.name.name));
+    let params = quote! { #(#ids: #vec<u8>,)* };
+
+    if ft.params.iter().any(|p| has_stream(&p.ty)) {
+        (
+            quote! { #params __hl_readers: #vec<::hyperlight_common::stream::StreamReader<u8>> },
+            emit_hl_unmarshal_readers(),
+        )
+    } else {
+        (params, TokenStream::new())
+    }
+}
+
+/// Emit an expression for what a call to `ft` returns, from the Rust value named by `id`: the
+/// bytes of the result, in a pair with the reader list if the result holds a stream.
+pub(crate) fn emit_hl_marshal_return(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
+    let marshal = emit_hl_marshal_result(s, id, &ft.result);
+
+    if ft.result.as_ref().is_some_and(has_stream) {
+        let marshal_readers = emit_hl_marshal_readers();
+
+        quote! {{ #marshal_readers (#marshal, __hl_readers) }}
+    } else {
+        marshal
+    }
+}
+
+/// Emit the type of what [`emit_hl_marshal_return`] emits for `ft`.
+pub(crate) fn emit_hl_return_type(s: &State, ft: &Func) -> TokenStream {
+    let vec = emit_vec_path(s);
+
+    if ft.result.as_ref().is_some_and(has_stream) {
+        quote! { (#vec<u8>, #vec<::hyperlight_common::stream::StreamReader<u8>>) }
+    } else {
+        quote! { #vec<u8> }
+    }
+}
+
+/// Emit an expression that unmarshals the result of `ft` from the value named by `id`, which has
+/// the type that [`emit_hl_return_type`] emits.
+pub(crate) fn emit_hl_unmarshal_return(s: &mut State, id: Ident, ft: &Func) -> TokenStream {
+    let unmarshal = emit_hl_unmarshal_result(s, id.clone(), &ft.result);
+
+    if ft.result.as_ref().is_some_and(has_stream) {
+        let unmarshal_readers = emit_hl_unmarshal_readers();
+
+        quote! {{
+            let (#id, __hl_readers) = #id;
+            #unmarshal_readers
+            #unmarshal
+        }}
+    } else {
+        unmarshal
+    }
+}
+
+/// Emit statements that push the Hyperlight reader named by `reader` to `__hl_readers` and
+/// append its u32 index in the list to `__hl_out`.
+fn emit_hl_push_reader(reader: &Ident) -> TokenStream {
+    quote! {
+        __hl_out.extend_from_slice(&u32::to_le_bytes(__hl_readers.len() as u32));
+        __hl_readers.push(#reader);
+    }
+}
+
+/// Emit statements that turn the Hyperlight future reader named by `future` with payload `vt` into
+/// the reader of the stream that carries its value, and push that as [`emit_hl_push_reader`] does.
+fn emit_hl_push_future(s: &mut State, future: &Ident, vt: Option<&Value>) -> TokenStream {
+    let stream = format_ident!("{}_stream", future);
+    let into_stream_with = emit_future_into_stream_with(s, future.clone(), vt);
+    let push = emit_hl_push_reader(&stream);
+
+    quote! {
+        let #stream = { #into_stream_with };
+        #push
+    }
+}
+
+/// Emit statements that take the Hyperlight reader whose u32 index starts the slice named by
+/// `id` out of `__hl_readers`, and the name of the local they bind it to.
+///
+/// A slot holds its reader until the first take, so an index that is out of range or already
+/// taken is malformed input.
+fn emit_hl_take_reader(s: &State, id: &Ident) -> (TokenStream, Ident) {
+    let index = format_ident!("{}_index", id);
+    let reader = format_ident!("{}_reader", id);
+    let index_bytes = emit_check(s, quote! { #id.first_chunk::<4>() }, "truncated value");
+
+    let slot = emit_check(
+        s,
+        quote! {
+            __hl_readers
+                .get_mut(#index as usize)
+                .and_then(::core::option::Option::take)
+        },
+        "invalid stream index",
+    );
+
+    let take = quote! {
+        let #index = u32::from_le_bytes(*#index_bytes);
+        let #reader = #slot;
+    };
+
+    (take, reader)
+}
+
+/// Emit statements that take the reader of the stream that carries a future's value out of
+/// `__hl_readers`, as [`emit_hl_take_reader`] does, and an expression that turns it into the
+/// Hyperlight future reader with payload `vt`.
+fn emit_hl_take_future(
+    s: &mut State,
+    id: &Ident,
+    vt: Option<&Value>,
+) -> (TokenStream, TokenStream) {
+    let decode = emit_future_decode(s, vt);
+    let (take, reader) = emit_hl_take_reader(s, id);
+
+    let future = quote! {
+        ::hyperlight_common::future::FutureReader::from_stream_with(#reader, #decode)
+    };
+
+    (take, future)
+}
+
+/// Emit the path of the module that represents streams and futures in the glue being emitted, or
+/// `None` if the glue uses Hyperlight readers. See [`State::stream_bridge`].
+///
+/// The wasmtime guest glue cannot hand Hyperlight readers to Wasmtime, so it panics there when
+/// no bridge is set.
+pub(crate) fn emit_stream_bridge(s: &State) -> Option<TokenStream> {
+    if s.is_wasmtime_guest && s.stream_bridge.is_none() {
+        panic!("wasmtime guest streams and futures need a bridge");
+    }
+
+    s.stream_bridge.clone()
+}
+
+/// Emit an expression that turns the future reader `id` with payload `vt` into the reader of
+/// the stream that carries its value.
+///
+/// Payloads with a `FutureValue` impl use it. Bindings marshal the others as calls marshal them.
+/// A write after the crossing fails when its value needs a resource table that is gone, or held
+/// by the writing thread.
+fn emit_future_into_stream_with(s: &mut State, id: Ident, vt: Option<&Value>) -> TokenStream {
+    let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
+        return quote! { ::hyperlight_common::future::FutureReader::into_stream(#id) };
+    };
+
+    let name = payload_type_name(s, vt);
+    let marshal = emit_hl_out(emit_hl_marshal_value(s, format_ident!("__hl_value"), vt));
+
+    let encode = emit_future_codec(
+        s,
+        vt,
+        quote! { __hl_value },
+        quote! { ::core::option::Option::Some(::core::convert::From::from(#marshal)) },
+    );
+
+    quote! {
+        let __hl_encode = ::hyperlight_common::future::FutureReader::value_encoder(&#id, #encode);
+        ::hyperlight_common::future::FutureReader::into_stream_with(
+            #id,
+            ::hyperlight_common::future::PayloadType::named(#name).with(__hl_encode),
+        )
+    }
+}
+
+/// Emit the codec whose function decodes the value of a future with payload `vt` from the bytes
+/// that its stream carries.
+///
+/// Bindings unmarshal payloads without a `FutureValue` impl. A valid value uses every byte, so
+/// trailing bytes make it invalid. Host unmarshaling errors make it invalid too, such as a
+/// resource table that is gone, or held by the reading thread.
+fn emit_future_decode(s: &mut State, vt: Option<&Value>) -> TokenStream {
+    let Some(vt) = vt.filter(|vt| !is_future_value(vt)) else {
+        return quote! {
+            ::hyperlight_common::future::PayloadType::RAW
+                .with(::hyperlight_common::future::FutureValue::decode)
+        };
+    };
+
+    // The function outlives the call, so it cannot use a table that the call holds.
+    let mut s = s.clone();
+    s.holds_table = false;
+
+    let name = payload_type_name(&mut s, vt);
+    let unmarshal = emit_hl_unmarshal_value(&mut s, format_ident!("__hl_payload"), vt);
+
+    let decode = emit_future_codec(
+        &s,
+        vt,
+        quote! { __hl_bytes: ::hyperlight_common::func::Bytes },
+        quote! {
+            let __hl_payload = &__hl_bytes[..];
+            let (__hl_value, __hl_len) = { #unmarshal };
+            (__hl_len == __hl_payload.len()).then_some(__hl_value)
+        },
+    );
+
+    quote! { ::hyperlight_common::future::PayloadType::named(#name).with(#decode) }
+}
+
+/// Emit the function of a future codec with payload `vt`, a closure that returns the `Option`
+/// that `body` computes from `param`.
+///
+/// On the host, an error in `body` returns `None`. The closure outlives the call, so it holds
+/// the resource table through a `Weak`. The table can hold the closure through a resource, so a
+/// strong reference would keep the table alive after its sandbox drops.
+fn emit_future_codec(s: &State, vt: &Value, param: TokenStream, body: TokenStream) -> TokenStream {
+    if s.is_guest {
+        return quote! { move |#param| { #body } };
+    }
+
+    let body = quote! {
+        (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+            ::std::result::Result::Ok({ #body })
+        })()
+        .ok()
+        .flatten()
+    };
+
+    if !has_own(vt) {
+        return quote! { move |#param| { #body } };
+    }
+
+    quote! {
+        {
+            let __hl_table = ::std::sync::Arc::downgrade(&__hl_rt);
+
+            move |#param| {
+                let __hl_rt = __hl_table.upgrade()?;
+                #body
+            }
+        }
+    }
+}
+
+/// Return the name of the future payload type `vt` in WIT syntax, which `PayloadType` compares.
+///
+/// Payload types can share a Rust type, such as two resources that an implementation gives the
+/// same type, so a resource renders as `own` with its table index. A named type renders as its
+/// kind, since it has its own Rust type.
+fn payload_type_name(s: &mut State, vt: &Value) -> String {
+    match vt {
+        Value::Bool => String::from("bool"),
+        Value::S(w) => format!("s{}", w.width()),
+        Value::U(w) => format!("u{}", w.width()),
+        Value::F(w) => format!("f{}", w.width()),
+        Value::Char => String::from("char"),
+        Value::String => String::from("string"),
+        Value::List(vt) => format!("list<{}>", payload_type_name(s, vt)),
+        Value::FixList(vt, n) => format!("list<{}, {n}>", payload_type_name(s, vt)),
+        Value::Tuple(vts) => {
+            let vts: Vec<_> = vts.iter().map(|vt| payload_type_name(s, vt)).collect();
+            format!("tuple<{}>", vts.join(", "))
+        }
+        Value::Option(vt) => format!("option<{}>", payload_type_name(s, vt)),
+        Value::Result(ok, err) => {
+            let [ok, err] = [ok, err].map(|vt| match &**vt {
+                Some(vt) => payload_type_name(s, vt),
+                None => String::from("_"),
+            });
+
+            format!("result<{ok}, {err}>")
+        }
+        Value::Own(ht) => format!("own<{}>", resolve_handleable_to_resource(s, ht)),
+        Value::Record(_) => String::from("record"),
+        Value::Variant(_) => String::from("variant"),
+        Value::Enum(_) => String::from("enum"),
+        Value::Flags(_) => String::from("flags"),
+        Value::Borrow(_) => panic!("impossible: future payloads cannot hold borrows"),
+        Value::Stream(_) | Value::Future(_) => {
+            panic!("future payloads cannot hold streams or futures")
+        }
+        Value::Var(tv, _) => {
+            let Some(Tyvar::Bound(n)) = tv else {
+                panic!("impossible tyvar")
+            };
+            let ResolvedBoundVar::Definite {
+                final_bound_var: n,
+                ty: Defined::Value(vt),
+            } = s.resolve_bound_var(*n)
+            else {
+                panic!("unresolvable tyvar (2)");
+            };
+
+            let mut s = s.clone();
+            s.var_offset += n as usize + 1;
+            payload_type_name(&mut s, &vt)
+        }
+    }
+}
+
+/// Whether a value of type `vt` holds an owned resource.
+///
+/// Host future codecs of such payloads use the resource table.
+fn has_own(vt: &Value) -> bool {
+    any_value(vt, |vt| matches!(vt, Value::Own(_)))
+}
+
+/// Whether a value of type `vt` holds a borrowed resource.
+///
+/// Host glue unmarshals a borrow as a reference into the resource table.
+pub(crate) fn has_borrow(vt: &Value) -> bool {
+    any_value(vt, |vt| matches!(vt, Value::Borrow(_)))
+}
+
+/// Emit a block that adds `entry` to the host's table of the resource with index `vi`, and appends
+/// the u32 handle of the entry to `__hl_out`. The table unlocks at the end of the block.
+fn emit_table_push(vi: u32, entry: TokenStream) -> TokenStream {
+    let rid = format_ident!("resource{}", vi);
+
+    quote! {{
+        let __hl_table = &mut ::hyperlight_host::sandbox::lock_table(&__hl_rt)?.#rid;
+        __hl_out.extend_from_slice(&u32::to_le_bytes(__hl_table.len() as u32));
+        __hl_table.push_back(#entry);
+    }}
+}
+
+/// Whether the Rust type of the future payload `vt` is `String` or `Vec<u8>`, which implement
+/// `FutureValue`.
+///
+/// A future without a payload carries `()`, which implements it too.
+fn is_future_value(vt: &Value) -> bool {
+    match unwrap_value(vt) {
+        Value::String => true,
+        Value::List(vt) => rtypes::is_u8(vt),
+        _ => false,
+    }
+}
+
+/// Look through the aliases around `vt`, which have the Rust type of the value that they hold.
+fn unwrap_value<'v, 'a>(vt: &'v Value<'a>) -> &'v Value<'a> {
+    match vt {
+        Value::Var(_, vt) => unwrap_value(vt),
+        vt => vt,
     }
 }

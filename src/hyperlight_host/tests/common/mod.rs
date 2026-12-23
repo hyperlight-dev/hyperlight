@@ -14,6 +14,9 @@ use hyperlight_testing::{c_simple_guest_as_pathbuf, simple_guest_as_pathbuf};
 use rand::TryRng;
 use rand::rngs::SysRng;
 
+#[cfg(feature = "streams")]
+pub mod streams;
+
 /// Poll `future` once without driving the sandbox.
 pub fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
