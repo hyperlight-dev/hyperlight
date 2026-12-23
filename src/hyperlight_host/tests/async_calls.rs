@@ -291,26 +291,31 @@ fn dropped_host_calls_run_and_free_their_slots() {
 
     assert_eq!(finished.load(Ordering::Relaxed), 2);
 
-    // G2H has two descriptors, so this call fails if discarded results keep their slots.
+    // G2H has two descriptors, so this call never starts if discarded results keep their slots.
     let value = sandbox.block_on(calls.call::<i32>("AwaitHostEchoI32", 3i32));
 
     assert_eq!(value.unwrap(), 3);
 }
 
-/// A failed start drops the calls before it while the guest still borrows its transport.
+/// The guest drops three calls while it borrows its transport. The third is over the limit, so it
+/// never starts.
 #[test]
 fn host_calls_can_drop_inside_a_transport_borrow() {
+    let (start, started) = mpsc::channel();
+
     let mut sandbox = build_rust_sandbox(|builder| {
         builder
             .guest_to_host_queue_size(2)
-            .host_function_async("HostEchoI32", |value: i32| async move { value })
+            .host_function_async("HostEchoI32", move |value: i32| {
+                start.send(value).unwrap();
+                async move { value }
+            })
     });
     let calls = sandbox.call_handle().unwrap();
 
-    let result = sandbox.call::<()>("StartHostEchoI32PastLimit", 1i32);
-
-    assert_matches!(result, Err(HyperlightError::GuestError(ErrorCode::GuestError, message))
-        if message.starts_with("Too many outstanding async host calls"));
+    sandbox
+        .call::<()>("DropHostEchoI32InTransportBorrow", 3i32)
+        .unwrap();
 
     // The next turn delivers both results, which the guest discards.
     sandbox.block_on(calls.call::<()>("NoOp", ())).unwrap();
@@ -318,6 +323,7 @@ fn host_calls_can_drop_inside_a_transport_borrow() {
     let value = sandbox.block_on(calls.call::<i32>("AwaitHostEchoI32", 3i32));
 
     assert_eq!(value.unwrap(), 3);
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), [0, 1, 3]);
 }
 
 /// The guest wakes the task after it releases its transport, so the waker can call the host.
@@ -341,9 +347,10 @@ fn a_waker_can_call_the_host_when_a_result_arrives() {
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
 }
 
-/// A guest task cannot start more async host calls than G2H has descriptors.
+/// G2H has two descriptors, so the guest holds back two of four calls until results arrive.
 #[test]
-fn async_host_calls_are_capped_at_the_g2h_queue_size() {
+fn host_calls_over_the_limit_start_in_call_order_as_results_arrive() {
+    let (start, started) = mpsc::channel();
     let (open, gate) = watch::channel(false);
 
     let mut sandbox = build_rust_sandbox(|builder| {
@@ -351,6 +358,7 @@ fn async_host_calls_are_capped_at_the_g2h_queue_size() {
             .guest_to_host_queue_size(2)
             .host_function_async("HostEchoI32", move |value: i32| {
                 let mut gate = gate.clone();
+                start.send(value).unwrap();
 
                 async move {
                     gate.wait_for(|open| *open).await.unwrap();
@@ -360,15 +368,48 @@ fn async_host_calls_are_capped_at_the_g2h_queue_size() {
     });
     let calls = sandbox.call_handle().unwrap();
 
+    let (first, second, third, fourth, before) = sandbox
+        .block_on(async {
+            let first = calls.call::<i32>("AwaitHostEchoI32", 1i32);
+            let second = calls.call::<i32>("AwaitHostEchoI32", 2i32);
+            let third = calls.call::<i32>("AwaitHostEchoI32", 3i32);
+            let fourth = calls.call::<i32>("AwaitHostEchoI32", 4i32);
+            let open_gate = async {
+                // Its result follows every request the guest sent in the same turn.
+                calls.call::<()>("NoOp", ()).await?;
+
+                let before = started.try_iter().collect::<Vec<_>>();
+                open.send_replace(true);
+
+                Result::Ok(before)
+            };
+
+            tokio::try_join!(biased; first, second, third, fourth, open_gate)
+        })
+        .unwrap();
+
+    assert_eq!(before, [1, 2]);
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), [3, 4]);
+    assert_eq!([first, second, third, fourth], [1, 2, 3, 4]);
+}
+
+/// The third call waits for a result before the guest finds that G2H cannot fit it.
+#[test]
+fn a_send_error_of_a_waiting_host_call_fails_only_its_task() {
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .guest_to_host_queue_size(2)
+            .host_function_async("HostEchoI32", |value: i32| async move { value })
+            .host_function_async("HostEchoVecBytes", |value: Vec<u8>| async move { value })
+    });
+    let calls = sandbox.call_handle().unwrap();
+    let large = vec![0u8; 3 * 4096];
+
     let (first, second, third) = sandbox
         .block_on(async {
             let first = calls.call::<i32>("AwaitHostEchoI32", 1i32);
             let second = calls.call::<i32>("AwaitHostEchoI32", 2i32);
-            let third = async {
-                let result = calls.call::<i32>("AwaitHostEchoI32", 3i32).await;
-                open.send_replace(true);
-                result
-            };
+            let third = calls.call::<Vec<u8>>("AwaitHostEchoVecBytes", large);
 
             Result::Ok(tokio::join!(biased; first, second, third))
         })
@@ -377,7 +418,7 @@ fn async_host_calls_are_capped_at_the_g2h_queue_size() {
     assert_eq!(first.unwrap(), 1);
     assert_eq!(second.unwrap(), 2);
     assert_matches!(third, Err(HyperlightError::GuestError(ErrorCode::GuestError, message))
-        if message.starts_with("Too many outstanding async host calls"));
+        if message.starts_with("G2H async call"));
     assert!(!sandbox.status().is_poisoned());
 }
 

@@ -306,31 +306,43 @@ impl GuestContext {
     /// turn. `return_types` declares the returned values, as for [`Self::call_host_function`].
     /// A full queue forces one drain before retrying.
     ///
-    /// # Errors
-    ///
-    /// Returns an error when as many calls are outstanding as G2H has descriptors, or when
-    /// encoding or queue submission fails.
+    /// While as many calls are outstanding as G2H has descriptors, the call waits in the guest.
+    /// Waiting calls go out in call order as results arrive. The returned future also reports
+    /// encoding and queue submission errors.
     #[cfg(feature = "async-calls")]
     pub fn start_host_call(
         &mut self,
         function_name: &str,
         parameters: Values,
         return_types: &[ValueType],
-    ) -> Result<HostCall> {
-        ensure!(
-            !self.host_calls.is_full(),
-            "Too many outstanding async host calls"
-        );
-
-        let call = FunctionCall::new(
+    ) -> HostCall {
+        let call = self.host_calls.queue(FunctionCall::new(
             function_name.into(),
             parameters,
             FunctionCallType::Host,
             return_types,
-        );
+        ));
 
-        let cid = self.allocate_cid();
+        self.send_host_calls();
+        call
+    }
 
+    /// Send queued host calls in order while the limit admits them.
+    #[cfg(feature = "async-calls")]
+    fn send_host_calls(&mut self) {
+        while let Some((call, state)) = self.host_calls.next_queued() {
+            let cid = self.allocate_cid();
+
+            match self.send_host_call(cid, call) {
+                Ok(()) => self.host_calls.insert(cid, &state),
+                Err(error) => self.wakes.extend(state.0.finish(Err(error))),
+            }
+        }
+    }
+
+    /// Send one async host call as `cid`.
+    #[cfg(feature = "async-calls")]
+    fn send_host_call(&mut self, cid: u32, call: FunctionCall) -> Result<()> {
         let pending = PendingMessage::new_async_call(call, cid, &mut self.mux)
             .with_context(|| "failed to prepare async host function call")?;
 
@@ -341,9 +353,7 @@ impl GuestContext {
         let res = Self::send_deferred(&mut self.g2h_producer, &message);
         drop(message);
 
-        pending.settle(res).with_context(|| "G2H async call")?;
-
-        Ok(self.host_calls.insert(cid))
+        pending.settle(res).with_context(|| "G2H async call")
     }
 
     /// Receive every message of the H2G batch and return its calls in order. A batch without
@@ -352,7 +362,7 @@ impl GuestContext {
     /// Stream records and results apply before any handler runs. External `ByteChunks` retain
     /// their owner-backed H2G slots. Contiguous `VecBytes` values copy directly into their final
     /// `Vec<u8>`. Results of async host calls wake their tasks once
-    /// [`with_ctx`](super::with_ctx) ends its borrow.
+    /// [`with_ctx`](super::with_ctx) ends its borrow, and make room for queued host calls.
     pub fn recv_h2g_dispatch(&mut self) -> Result<Vec<DispatchAction>> {
         self.g2h_producer
             .reclaim()
@@ -377,6 +387,9 @@ impl GuestContext {
                 _ => self.recv_stream(header, payload)?,
             }
         }
+
+        #[cfg(feature = "async-calls")]
+        self.send_host_calls();
 
         Ok(calls)
     }

@@ -983,6 +983,15 @@ async fn await_host_echo_i32(v: i32) -> Result<i32> {
     host_echo_i32_async(v).await
 }
 
+#[host_function("HostEchoVecBytes")]
+async fn host_echo_vec_bytes_async(v: Vec<u8>) -> Result<Vec<u8>>;
+
+/// Await the host function `HostEchoVecBytes` from a guest task.
+#[guest_function("AwaitHostEchoVecBytes")]
+async fn await_host_echo_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
+    host_echo_vec_bytes_async(v).await
+}
+
 /// Call the host function `HostEchoI32` synchronously while an async call to it waits.
 #[guest_function("AwaitHostEchoI32AroundSyncCall")]
 async fn await_host_echo_i32_around_sync_call(v: i32) -> Result<i32> {
@@ -1014,17 +1023,17 @@ fn drop_host_echo_i32(v: i32) -> Result<()> {
     }
 }
 
-/// Start async calls of the host function `HostEchoI32` until the limit rejects one. The error
-/// drops the started calls inside the transport borrow.
-#[guest_function("StartHostEchoI32PastLimit")]
-fn start_host_echo_i32_past_limit(v: i32) -> Result<()> {
+/// Start async calls of the host function `HostEchoI32` with the values below `count`, then drop
+/// them inside the transport borrow.
+#[guest_function("DropHostEchoI32InTransportBorrow")]
+fn drop_host_echo_i32_in_transport_borrow(count: i32) {
     with_ctx(|ctx| {
-        let mut calls = Vec::new();
-
-        loop {
+        let start = |v| {
             let args = smallvec![Value::Int(v)];
-            calls.push(ctx.start_host_call("HostEchoI32", args, &[ValueType::Int])?);
-        }
+            ctx.start_host_call("HostEchoI32", args, &[ValueType::Int])
+        };
+
+        drop((0..count).map(start).collect::<Vec<_>>());
     })
 }
 

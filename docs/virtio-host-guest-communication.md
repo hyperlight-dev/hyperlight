@@ -470,19 +470,23 @@ waits only for the messages queued before it. The guest reads results
 anywhere in a batch and rejects unknown or repeated IDs.
 
 The G2H queue size caps outstanding host calls. The guest counts a call until
-its result arrives, even if its future drops first. It fails a call over the
-cap at once and never reuses the ID of an outstanding call. The host poisons
-the sandbox on ID zero, a reused ID or a call over the cap. Error replies
-would let a guest grow host memory without bound.
+its result arrives, even if its future drops first. A call over the cap waits
+in the guest. Waiting calls go out in call order as results arrive, so an
+outstanding call must not depend on a waiting one.
+
+The guest never reuses the ID of an outstanding call. The host poisons the
+sandbox on ID zero, a reused ID or a call over the cap. Error replies would let
+a guest grow host memory without bound.
 
 A result that cannot transfer its readers, fails to encode or exceeds the H2G
 capacity becomes a host function error. An error that cannot be sent poisons
 the sandbox. A synchronous `Request` to an async function returns a guest
 error without running it. A `Post` to one fails like other posts.
 
-Dropping the guest future discards the result on arrival, which closes its
-readers. The host function still runs. There is no cancel message. A host
-built without `async-calls` rejects `AsyncRequest` and poisons the sandbox.
+Dropping the guest future cancels a call that waits in the guest. A sent call
+has no cancel message, so its host function still runs. The guest discards the
+result on arrival, which closes its readers. A host built without `async-calls`
+rejects `AsyncRequest` and poisons the sandbox.
 
 ## Guest posts a host call
 

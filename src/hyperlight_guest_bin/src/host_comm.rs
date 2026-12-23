@@ -35,9 +35,11 @@ pub fn call_host<T: ValueTuple>(
 /// Call a host function returning `T` from a guest task.
 ///
 /// The call starts on the first poll. The host runs the function while the guest continues, and
-/// the result arrives in a later turn. Dropping the future after the first poll discards the
-/// result, though the function still runs. A call fails at once if as many calls already wait as
-/// G2H has descriptors.
+/// the result arrives in a later turn. While as many calls are outstanding as G2H has descriptors,
+/// further calls wait in the guest and go out in call order as results arrive.
+///
+/// Dropping the future cancels a waiting call. After the guest sent the call, dropping the future
+/// discards the result, though the function still runs.
 #[cfg(feature = "async-calls")]
 pub async fn call_host_async<T: ValueTuple>(
     function_name: impl AsRef<str>,
@@ -46,7 +48,7 @@ pub async fn call_host_async<T: ValueTuple>(
     let func = function_name.as_ref();
     let params = args.into_value();
 
-    let call = transport::with_ctx(|ctx| ctx.start_host_call(func, params, T::TYPES))?;
+    let call = transport::with_ctx(|ctx| ctx.start_host_call(func, params, T::TYPES));
     host_return(call.await?)
 }
 

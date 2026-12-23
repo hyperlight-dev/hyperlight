@@ -168,11 +168,11 @@ The guest runs other tasks until the result arrives in a later turn. An
 `async fn` can also await a function registered with `host_function`. A
 synchronous host call to an async function returns an error.
 
-`SandboxBuilder::guest_to_host_queue_size` caps how many host calls a guest
-can await at once. Further calls fail immediately. Dropping the future
-discards the result, but the host function still runs. Snapshots fail while
-host functions run or their results wait. Restore and poisoning drop the host
-futures.
+`SandboxBuilder::guest_to_host_queue_size` caps how many async host calls run
+at once. Further calls wait in the guest and start in call order as results
+arrive. Dropping the future of a started call discards the result, but the
+host function still runs. Snapshots fail while host functions run or their
+results wait. Restore and poisoning drop the host futures.
 
 ### Advanced: manual entry point and dispatch
 
