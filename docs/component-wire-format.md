@@ -88,17 +88,12 @@ sandbox like any failed post. The Rust host takes the value out of its table
 and drops it. The C# host removes the table's reference without calling
 `Dispose`.
 
-A Wasm component drops its handle through Wasmtime. The hyperlight-wasm guest
-runtime does not forward that drop to the host, so the value stays in the
-host table.
-
 ## Streams
 
 A `stream<u8>` value is the index of its reader in the `StreamReaders` list of
 the parameters or the result. Each index appears at most once. Receivers drop
 readers that no value references, which closes them. Bindings reject other
-stream element types. The C# generator and the hyperlight-wasm guest runtime
-reject streams.
+stream element types. The C# generator rejects streams.
 
 ## Futures
 
@@ -115,8 +110,7 @@ encoded value and ends the stream. A `future` without a payload carries `()`.
 
 The first three encodings match `FutureValue`. A value is at most `MAX_VALUE`
 bytes. Bytes that do not encode exactly one value fail the read. Payloads cannot
-hold borrows, streams or futures. The C# generator and the hyperlight-wasm
-guest runtime reject futures.
+hold borrows, streams or futures. The C# generator rejects futures.
 
 A received future that crosses again passes on its stream, which carries the
 bytes that the peer encoded. So it crosses only as the payload type that it
@@ -156,7 +150,7 @@ them in call order, after their own future. A restore drops them.
 
 Async functions need the `async-calls` feature. Their results cannot hold
 streams or futures, and their parameters cannot hold borrows. The C# generator
-and the hyperlight-wasm guest runtime reject async functions.
+rejects async functions.
 
 ## Tests
 
