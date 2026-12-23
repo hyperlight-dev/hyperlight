@@ -11,9 +11,10 @@ use crate::emit::{
 };
 use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
 use crate::hl::{
-    emit_fn_hl_name, emit_hl_marshal_lowered_result, emit_hl_marshal_param,
+    any_func, emit_fn_hl_name, emit_hl_marshal_lowered_result, emit_hl_marshal_param,
     emit_hl_marshal_readers, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
-    emit_hl_unmarshal_result, emit_resource_drop_hl_name, has_borrow, has_stream, lowered_result,
+    emit_hl_unmarshal_result, emit_resource_drop_hl_name, emit_wrapper_imports_bound, has_borrow,
+    has_stream, lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -196,8 +197,9 @@ fn emit_export_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &
         quote! { #ns::#trait_name }
     };
     let callable = callable_bound(&it.exports);
+    let bound = emit_wrapper_imports_bound(&it.exports);
     s.root_mod.items.extend(quote! {
-        impl<I: #root_ns::#imports_name<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: #callable> #trait_path <::hyperlight_common::component::Positive #(,#tvs)*> for #wrapper_name<I, S> {
+        impl<I: #root_ns::#imports_name<::hyperlight_common::component::Negative> #bound, S: #callable> #trait_path <::hyperlight_common::component::Positive #(,#tvs)*> for #wrapper_name<I, S> {
             #(#exports)*
         }
     });
@@ -206,15 +208,7 @@ fn emit_export_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &
 /// The trait that a sandbox implements to call each function of
 /// `exports` and of the instances in it.
 fn callable_bound(exports: &[ExternDecl]) -> TokenStream {
-    fn has_async_func(exports: &[ExternDecl]) -> bool {
-        exports.iter().any(|ed| match &ed.desc {
-            ExternDesc::Func(ft) => ft.async_,
-            ExternDesc::Instance(it) => has_async_func(&it.exports),
-            _ => false,
-        })
-    }
-
-    if has_async_func(exports) {
+    if any_func(exports, |ft| ft.async_) {
         quote! { ::hyperlight_host::sandbox::AsyncCallable }
     } else {
         quote! { ::hyperlight_host::sandbox::Callable }
@@ -613,6 +607,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .map(|ed| emit_export_extern_decl(&mut s, ed))
         .collect::<Vec<_>>();
     let callable = callable_bound(&ct.instance.unqualified.exports);
+    let bound = emit_wrapper_imports_bound(&ct.instance.unqualified.exports);
 
     s.root_mod.items.extend(quote! {
         pub enum SyncOrAsync<S> {
@@ -665,10 +660,10 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             #(#drops)*
             Ok(rts)
         }
-        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: #callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> #bound, S: #callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
             #(#exports)*
         }
-        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::BlockOn> #wrapper_name<I, S> {
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative>, S: ::hyperlight_host::sandbox::BlockOn> #wrapper_name<I, S> {
             /// Run `work` on this thread until it completes. `work` gets a handle that
             /// lends this wrapper while it is polled, so it can call async exports.
             pub fn block_on<T, E, F>(&mut self, work: impl FnOnce(::hyperlight_common::access::SyncHandle<Self>) -> F) -> ::std::result::Result<T, E>
@@ -717,7 +712,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         // bindgen macros are not warned about generated code they did not write.
         #[allow(deprecated)]
         impl #ns::#r#trait<::hyperlight_common::component::Positive> for ::hyperlight_host::sandbox::UninitializedSandbox {
-            type Exports<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static> = #wrapper_name<I, ::hyperlight_host::sandbox::Sandbox>;
+            type Exports<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send #bound> = #wrapper_name<I, ::hyperlight_host::sandbox::Sandbox>;
             fn instantiate<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static>(mut self, i: I) -> <::hyperlight_common::component::Positive as ::hyperlight_common::component::Positivity>::CallResult<Self::Exports<I>> {
                 let rts = register_host_functions(&mut self, i)?;
                 let sb = self.evolve()?;

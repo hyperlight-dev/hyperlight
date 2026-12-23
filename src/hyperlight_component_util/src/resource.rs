@@ -82,7 +82,7 @@ pub fn emit_tables<'a, 'b, 'c>(
     s.root_mod.items.extend(quote! {
         pub(crate) struct #rtsid<I: #bound #sv> {
             #(#fields,)*
-            _phantomI: ::core::marker::PhantomData<I>,
+            _phantomI: ::core::marker::PhantomData<fn() -> I>,
             #sphantom
         }
         impl<I: #bound #sv> #rtsid<I #svs> {

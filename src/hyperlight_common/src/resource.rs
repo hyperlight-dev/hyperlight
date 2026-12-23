@@ -50,6 +50,8 @@ pub enum ResourceEntry<T> {
     Owned(RefCell<Option<T>>),
     Borrowed(Arc<RwLock<bool>>, *const T),
 }
+// SAFETY: Sending an entry sends an owned `T`, or a pointer to a lent one.
+// Unless `T: Sync`, `lend` requires that uses of a lent `T` do not race.
 unsafe impl<T: Send> Send for ResourceEntry<T> {}
 
 pub struct LentResourceGuard<'a> {
@@ -121,6 +123,9 @@ impl<T> ResourceEntry<T> {
     /// # Safety
     /// The caller must ensure that the destructor of the returned
     /// `LentResourceGuard` is run before its `'a` lifetime expires.
+    ///
+    /// Unless `T: Sync`, uses of `x` on different threads must not race.
+    /// This includes uses through a [`BorrowedResourceGuard`].
     pub unsafe fn lend<'a>(x: &'a T) -> (LentResourceGuard<'a>, ResourceEntry<T>) {
         let flag = Arc::new(RwLock::new(true));
         (

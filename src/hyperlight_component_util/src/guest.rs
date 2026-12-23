@@ -455,7 +455,7 @@ fn emit_component<'a, 'b, 'c>(
     resource::emit_tables(
         &mut s,
         rtsid.clone(),
-        quote! { #ns::#import_trait<::hyperlight_common::component::Negative> + ::core::marker::Send + 'static },
+        quote! { #ns::#import_trait<::hyperlight_common::component::Negative> },
         Some(quote! { #ns::#export_trait<::hyperlight_common::component::Positive, I> }),
         true,
     );

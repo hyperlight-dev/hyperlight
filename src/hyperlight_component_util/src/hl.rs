@@ -5,7 +5,9 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{ResolvedBoundVar, State, kebab_to_cons, kebab_to_flags_const, kebab_to_var};
-use crate::etypes::{self, Defined, Func, Handleable, IntWidth, Tyvar, Value};
+use crate::etypes::{
+    self, Defined, ExternDecl, ExternDesc, Func, Handleable, IntWidth, Tyvar, Value,
+};
 use crate::rtypes;
 
 /// Construct the string that identifies a function on the wire
@@ -1049,6 +1051,33 @@ pub fn has_stream(vt: &Value) -> bool {
         | Value::Enum(_)
         | Value::Own(_)
         | Value::Borrow(_) => false,
+    }
+}
+
+/// Return whether `pred` holds for a function of `exports` or of the instances in it.
+pub(crate) fn any_func(exports: &[ExternDecl], pred: fn(&Func) -> bool) -> bool {
+    exports.iter().any(|ed| match &ed.desc {
+        ExternDesc::Func(ft) => pred(ft),
+        ExternDesc::Instance(it) => any_func(&it.exports, pred),
+        _ => false,
+    })
+}
+
+/// Emit the bound that the host wrapper needs on its imports type to implement `exports`.
+///
+/// Async calls and the codecs of futures with resources box closures that capture the resource
+/// table, whose type names the imports. Every stream and future counts, to keep the rule simple.
+pub(crate) fn emit_wrapper_imports_bound(exports: &[ExternDecl]) -> TokenStream {
+    let needs_static = |ft: &Func| {
+        let mut tys = ft.params.iter().map(|p| &p.ty).chain(&ft.result);
+
+        ft.async_ || tys.any(has_stream)
+    };
+
+    if any_func(exports, needs_static) {
+        quote! { + 'static }
+    } else {
+        TokenStream::new()
     }
 }
 

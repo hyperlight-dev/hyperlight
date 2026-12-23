@@ -19,6 +19,7 @@ use crate::etypes::{
     self, Component, Defined, ExternDecl, ExternDesc, Func, Handleable, ImportExport, Instance,
     Param, TypeBound, Tyvar, Value,
 };
+use crate::hl::emit_wrapper_imports_bound;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum EmitPositivity {
@@ -1063,21 +1064,18 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .collect::<Vec<_>>();
     s.cur_trait().tvs.insert(
         format_ident!("I"),
-        (
-            None,
-            quote! { #import_name<P::NegativeOfThis> + ::core::marker::Send },
-        ),
+        (None, quote! { #import_name<P::NegativeOfThis> }),
     );
     s.cur_trait().items.extend(quote! { #(#exports)* });
 
     s.cur_helper_mod = None;
     s.cur_trait = None;
 
+    let bound = emit_wrapper_imports_bound(&ct.instance.unqualified.exports);
     s.cur_mod().items.extend(quote! {
         pub trait #base_name<P: ::hyperlight_common::component::Positivity> {
-            // Host functions and resource future codecs close over
-            // the imports and their resource table, so `I` is 'static.
-            type Exports<I: #import_name<P::NegativeOfThis> + ::core::marker::Send + 'static>: #export_name<P, I>;
+            type Exports<I: #import_name<P::NegativeOfThis> + ::core::marker::Send #bound>: #export_name<P, I>;
+            // Host functions close over the imports and their resource table, so `I` is 'static.
             fn instantiate<I: #import_name<P::NegativeOfThis> + ::core::marker::Send + 'static>(self, imports: I) -> <P as ::hyperlight_common::component::Positivity>::CallResult<Self::Exports<I>>;
         }
     });

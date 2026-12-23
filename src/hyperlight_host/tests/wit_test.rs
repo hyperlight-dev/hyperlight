@@ -450,11 +450,11 @@ mod wit_test {
     use proptest::prelude::*;
 
     use crate::bindings::test::wit::{
-        Failable, Roundtrip, TestExports, TestHostResource, roundtrip,
+        Failable, Roundtrip, TestExports, TestHostResource, TestImports, roundtrip,
     };
     #[allow(deprecated)]
     use crate::{
-        GuestBinary, Host, Sandbox, SyncOrAsync, TestSandbox, UninitializedSandbox,
+        GuestBinary, Host, Negative, Sandbox, SyncOrAsync, TestSandbox, UninitializedSandbox,
         c_simple_guest_as_pathbuf, register_host_functions, sb, sb_from_guest,
         simple_guest_as_pathbuf, wit_guest_as_pathbuf,
     };
@@ -1409,6 +1409,18 @@ mod wit_test {
         drop(guard);
     }
 
+    /// The imports trait is the only bound that code over any imports needs.
+    #[test]
+    fn exports_are_callable_with_any_imports() {
+        fn roundtrip<I: TestImports<Negative>, S: Callable>(
+            sb: &mut TestSandbox<I, S>,
+        ) -> anyhow::Result<bool> {
+            sb.roundtrip().roundtrip_bool(true)
+        }
+
+        assert!(roundtrip(&mut sb()).unwrap());
+    }
+
     #[test]
     #[should_panic(expected = "into_parts cannot take apart the wrapper that a drive lends")]
     fn into_parts_panics_on_a_lent_wrapper() {
@@ -1524,7 +1536,7 @@ mod bindgen_test_cases {
     }
 
     #[allow(refining_impl_trait)]
-    impl<I: test::bindgen_test_cases::BindgenTestCasesImports<Negative> + Send>
+    impl<I: test::bindgen_test_cases::BindgenTestCasesImports<Negative>>
         test::bindgen_test_cases::BindgenTestCasesExports<Positive, I> for ExportHost
     {
         type Executor = Self;
