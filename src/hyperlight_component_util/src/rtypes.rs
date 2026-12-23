@@ -741,13 +741,13 @@ fn emit_extern_decl<'a, 'b, 'c>(
         ExternDesc::CoreModule(_) => panic!("core module (im/ex)ports are not supported"),
         ExternDesc::Func(ft) => {
             if ft.async_ {
-                // An async call returns a future of its result, whose payload cannot carry readers.
+                // The glue of async functions passes no reader list with a result.
                 if ft.result.as_ref().is_some_and(crate::hl::has_stream) {
                     panic!("async function results cannot hold streams or futures");
                 }
 
-                // A lend ends when the call returns its future, but the task that runs the
-                // function outlives the call.
+                // An async call runs on after its caller drops the future, so it can outlive a
+                // borrow.
                 if ft.params.iter().any(|p| crate::hl::has_borrow(&p.ty)) {
                     panic!(
                         "async function parameters cannot hold borrows, including a method's self"
@@ -757,7 +757,7 @@ fn emit_extern_decl<'a, 'b, 'c>(
 
             let mut s = s.push_origin(origin_was_export, ed.kebab_name);
 
-            // Host tasks run async imports, and the sandbox that holds them is `Send`.
+            // The sandbox holds the futures of async imports, and is `Send`.
             let send = if s.is_guest {
                 TokenStream::new()
             } else {

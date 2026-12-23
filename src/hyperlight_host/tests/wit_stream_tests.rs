@@ -728,7 +728,7 @@ fn exports_wrapper_run_until_runs_in_a_spawned_task() {
     assert_eq!(runtime.block_on(task).unwrap().unwrap(), 5);
 }
 
-/// The host task yields once, so the guest awaits its result over several turns.
+/// `delay` yields once, so the guest awaits its result over several turns.
 #[test]
 fn async_host_function_returns_its_result() {
     let mut sb = wit_sandbox();
@@ -764,9 +764,9 @@ fn async_host_function_writes_a_token_future_that_crossed_when_called() {
     );
 }
 
-/// The data spans several windows, so the host task reads most of it after the call returns.
+/// The data spans several windows, so the guest writes it over several turns.
 #[test]
-fn async_host_function_reads_its_stream_after_the_call() {
+fn async_host_function_reads_its_stream_across_turns() {
     let size = 4 * DEFAULT_WINDOW.get() + 17;
     let mut sb = wit_sandbox();
 
@@ -788,7 +788,7 @@ fn async_host_function_returns_an_error() {
     assert_matches!(count, Err(host_streams::ErrorCode::TooLarge(8)));
 }
 
-/// The result future carries the new token to the guest, which reads it with a sync host call.
+/// The guest reads the token with a sync host call.
 #[test]
 fn async_host_function_returns_a_token() {
     let mut sb = wit_sandbox();
@@ -800,7 +800,22 @@ fn async_host_function_returns_a_token() {
     assert_eq!(value, 7);
 }
 
-/// A sync call starts the host task, and a later `Sandbox::block_on` runs it.
+/// The guest gives the token back when it arrives, since nothing awaits it.
+#[test]
+fn async_host_function_dropped_by_the_guest_drops_its_token() {
+    let mut sb = wit_sandbox();
+
+    sb.guest_streams().drop_token_on_host(7).unwrap();
+    sb.block_on(|_| async {
+        yield_once().await;
+        anyhow::Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(DROPPED_TOKENS.take(), [7]);
+}
+
+/// A sync call starts the host function, and a later `Sandbox::block_on` finishes it.
 #[test]
 fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
     let (gate, writer) = future::new();
@@ -822,9 +837,9 @@ fn async_host_function_started_by_a_sync_call_finishes_in_block_on() {
     assert_eq!(value, 7);
 }
 
-/// The host task of `wait-gate` takes the gate on its first poll, so dropping the task closes it.
+/// `wait-gate` takes the gate on its first poll, so dropping its future closes the gate.
 #[test]
-fn restore_drops_a_pending_host_task() {
+fn restore_drops_a_pending_async_host_function() {
     let (gate, writer) = future::new();
     let mut sb = wit_sandbox_with(WitHost {
         kept_tokens: None,
@@ -846,10 +861,9 @@ fn restore_drops_a_pending_host_task() {
     assert_eq!(writer.write(7), Err(StreamError::ReaderClosed));
 }
 
-/// The sandbox holds the unpolled host task of `async-make-token`, and the task holds the
-/// encoder of the token's future, which uses the table.
+/// The sandbox holds the future of `async-make-token`, which uses the table.
 #[test]
-fn resource_table_drops_with_a_pending_host_task() {
+fn resource_table_drops_with_a_pending_async_host_function() {
     let mut sb = wit_sandbox();
     let table = Arc::downgrade(&sb.rt);
 

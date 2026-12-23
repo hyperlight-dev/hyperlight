@@ -11,10 +11,10 @@ use crate::emit::{
 };
 use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
 use crate::hl::{
-    any_func, emit_fn_hl_name, emit_hl_marshal_lowered_result, emit_hl_marshal_param,
-    emit_hl_marshal_readers, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
+    any_func, emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers,
+    emit_hl_marshal_result, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
     emit_hl_unmarshal_result, emit_resource_drop_hl_name, emit_wrapper_imports_bound, has_borrow,
-    has_stream, lowered_result,
+    has_stream,
 };
 use crate::{resource, rtypes};
 
@@ -341,10 +341,9 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 ..
             } = get_self;
             let ret = format_ident!("__ret");
-            let result = lowered_result(ft);
-            let mut marshal_result = emit_hl_marshal_lowered_result(s, ret.clone(), ft);
+            let mut marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
 
-            if result.as_ref().is_some_and(has_stream) {
+            if ft.result.as_ref().is_some_and(has_stream) {
                 let marshal_readers = emit_hl_marshal_readers();
 
                 marshal_result = quote! {
@@ -363,40 +362,50 @@ fn emit_import_extern_decl<'a, 'b, 'c>(
                 .map(|p| kebab_to_var(p.name.name))
                 .collect::<Vec<_>>();
 
-            let call = if ft.async_ {
-                // A host task runs the function and writes its result to the returned future.
-                // The function gets the imports around the call and each poll.
-                quote! {
-                    #(let #ids = #pus;)*
-                    ::core::mem::drop(__rts);
-                    let __hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
-                    let __hl_call = {
-                        #inner_preamble
-                        __hl_handle.with(
-                            ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
-                            || #callname(__hl_handle.clone(), #(#ids),*),
-                        )
-                    };
-                    let #outer_id = ::std::sync::Arc::clone(&#outer_id);
-                    let (#ret, __hl_task) = ::hyperlight_common::future::producer(async move {
-                        let mut __hl_call = ::core::pin::pin!(__hl_call);
+            if ft.async_ {
+                // The closure unmarshals as the call arrives, so calls take their resources in
+                // order. The function runs from the first poll, with the imports lent around each
+                // one.
+                return quote! {
+                    let #outer_id = #orig_id.clone();
+                    let __captured_rts = rts.clone();
+                    sb.register_host_function_async(#hln, move |#(#pds),*| {
+                        let __hl_args = (|| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                            let mut __rts = __captured_rts.lock()
+                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+                            #unmarshal_readers
+                            #(let #ids = #pus;)*
+                            Ok((#(#ids,)*))
+                        })();
+                        let #outer_id = #outer_id.clone();
+                        let __captured_rts = __captured_rts.clone();
 
-                        ::std::future::poll_fn(|__cx| -> ::std::task::Poll<::std::result::Result<_, ::hyperlight_host::error::HyperlightError>> {
-                            #inner_preamble
-                            __hl_handle
-                                .with(
-                                    ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
-                                    || ::core::future::Future::poll(__hl_call.as_mut(), __cx),
-                                )
-                                .map(::std::result::Result::Ok)
-                        })
-                        .await
-                    });
-                    ::hyperlight_host::sandbox::spawn_host_task(__hl_task)?;
-                    let mut __rts = __captured_rts.lock()
-                        .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
-                }
-            } else if ft.params.iter().any(|p| has_borrow(&p.ty)) {
+                        async move {
+                            let (#(#ids,)*) = __hl_args?;
+                            let __hl_handle = ::hyperlight_common::access::SyncHandle::<#type_inst>::new();
+                            let __hl_slf = __hl_handle.clone();
+                            let mut __hl_call = ::core::pin::pin!(async move {
+                                #callname(__hl_slf, #(#ids),*).await
+                            });
+                            let #ret = ::std::future::poll_fn(|__cx| -> ::std::task::Poll<::std::result::Result<_, ::hyperlight_host::error::HyperlightError>> {
+                                #inner_preamble
+                                __hl_handle
+                                    .with(
+                                        ::std::borrow::BorrowMut::<#type_inst>::borrow_mut(&mut #inner_id),
+                                        || ::core::future::Future::poll(__hl_call.as_mut(), __cx),
+                                    )
+                                    .map(::std::result::Result::Ok)
+                            })
+                            .await?;
+                            let mut __rts = __captured_rts.lock()
+                                .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
+                            Ok::<_, ::hyperlight_host::error::HyperlightError>(#marshal_result)
+                        }
+                    })?;
+                };
+            }
+
+            let call = if ft.params.iter().any(|p| has_borrow(&p.ty)) {
                 // Borrows point into the resource table, so it stays locked for the call. The
                 // guard makes the future codecs that the function runs fail instead of deadlocking.
                 quote! {

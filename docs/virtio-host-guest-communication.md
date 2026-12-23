@@ -488,8 +488,10 @@ error without running it. A `Post` to one fails like other posts.
 
 Dropping the guest future cancels a call that waits in the guest. A sent call
 has no cancel message, so its host function still runs. The guest discards the
-result on arrival, which closes its readers. A host built without `async-calls`
-rejects `AsyncRequest` and poisons the sandbox.
+result on arrival, which closes its readers. A dropped call of `guest_bindgen!`
+bindings always finishes in a task, which releases the resources its result
+owns. A host built without `async-calls` rejects `AsyncRequest` and poisons the
+sandbox.
 
 ## Guest posts a host call
 

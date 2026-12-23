@@ -47,7 +47,7 @@ use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
 use hyperlight_guest_bin::guest_function::register::register_function;
 use hyperlight_guest_bin::host_comm::{
-    call_host, call_host_function, post_host, print_output_with_host_print,
+    call_host, call_host_async, call_host_function, post_host, print_output_with_host_print,
 };
 use hyperlight_guest_bin::memory::malloc;
 use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
@@ -1031,6 +1031,12 @@ async fn await_host_echo_i32_around_sync_call(v: i32) -> Result<i32> {
     let awaited = call.await?;
 
     Ok(echoed + awaited)
+}
+
+/// Await the host function `name` with one parameter, whose marshalled bytes are `param`.
+#[guest_function("AwaitHostBytes")]
+async fn await_host_bytes(name: String, param: Vec<u8>) -> Result<Vec<u8>> {
+    call_host_async(name, param).await
 }
 
 /// Start an async call of the host function `HostEchoI32`, then drop it before its result.

@@ -205,6 +205,14 @@ impl GuestStreams<Positive, ErrorCode, HostTicket, HostToken> for Guest {
         <Host as Token<Negative>>::value(&mut Host {}, &token)
     }
 
+    fn drop_token_on_host(&mut self, value: u32) {
+        let token = <Host as HostStreams<Negative>>::async_make_token(SyncHandle::new(), value);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // The first poll sends the call.
+        assert!(pin!(token).poll(&mut cx).is_pending());
+    }
+
     fn wait_on_host(&mut self) -> FutureReader<u32> {
         let value = <Host as HostStreams<Negative>>::wait_gate(SyncHandle::new());
         future::produce(async move { Ok::<_, Infallible>(value.await) })
