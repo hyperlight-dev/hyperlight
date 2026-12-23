@@ -232,7 +232,7 @@ impl Session {
                     if let Some((sender, _timer)) = self.guest_calls.remove(cid) {
                         // A dropped caller still needs its transfers decoded and chain released.
                         let result = recv_result(consumer, &mut self.mux, message, reply)?;
-                        let _ = sender.send(check_guest_result(result));
+                        sender.send(check_guest_result(result));
                         continue;
                     }
 
@@ -294,7 +294,7 @@ impl Session {
                 Message::AsyncRequest(cid, _) => {
                     let entry = self.guest_calls.remove(cid);
 
-                    // Dropping a call that nobody waits for closes its readers.
+                    // Dropping a canceled call closes its readers.
                     let Some((reply, timer)) = entry.filter(|(reply, _)| !reply.is_canceled())
                     else {
                         continue;
@@ -302,7 +302,7 @@ impl Session {
 
                     match self.write_message(mem, message) {
                         Err(err) if !err.is_poison_error() => {
-                            let _ = reply.send(Err(err));
+                            reply.send(Err(err));
                             continue;
                         }
                         res => {

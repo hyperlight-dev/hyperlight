@@ -11,6 +11,8 @@ use std::{mem, ptr};
 
 use hyperlight_common::access::SyncHandle;
 
+#[cfg(feature = "async-calls")]
+use super::session::CallHandle;
 use crate::func::ValueTuple;
 use crate::{Result, new_error};
 
@@ -24,7 +26,14 @@ pub trait Callable {
     ) -> Result<Output>;
 }
 
-/// A [`Callable`] that runs async work. The macros use it to call async guest functions.
+/// A [`Callable`] with async guest calls. The macros use it to call async guest functions.
+#[cfg(feature = "async-calls")]
+pub trait AsyncCallable: Callable {
+    /// Get a handle whose calls run while a drive runs the guest.
+    fn call_handle(&mut self) -> Result<CallHandle>;
+}
+
+/// A [`Callable`] that runs async work. The macros use it to wait for async guest functions.
 ///
 /// [`Sandbox`](crate::Sandbox) implements it with the `streams` or `async-calls` feature.
 pub trait BlockOn: Callable + Sized {

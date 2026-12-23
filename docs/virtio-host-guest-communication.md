@@ -409,9 +409,11 @@ a synchronous call. Responses can arrive in any order. `Status` reports
 whether the guest needs another turn, not which calls have finished.
 
 A call takes its ID when it joins the outbox. The host skips a call whose
-caller dropped its future before the write. After publication the host
-reserves the ID until it receives the response, even if the caller drops
-its future. It decodes the response and releases the chain in either case.
+caller dropped its future before the write. It never skips a call of
+`host_bindgen!` bindings, whose arguments can own resources. After publication
+the host reserves the ID until it receives the response, even if the caller
+drops its future. It decodes the response and releases the chain in either
+case.
 
 ## Guest calls a host function
 

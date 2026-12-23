@@ -172,6 +172,10 @@ impl GuestStreams<Positive, ErrorCode, HostTicket, HostToken> for Guest {
         t
     }
 
+    async fn async_bytes(_slf: SyncHandle<Self>, size: u32) -> Vec<u8> {
+        alloc::vec![7; size as usize]
+    }
+
     fn async_eager(slf: SyncHandle<Self>, x: u32) -> impl Future<Output = u32> {
         slf.get(|_| ());
 

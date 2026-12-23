@@ -38,6 +38,8 @@ mod callable;
 #[cfg(feature = "trace_guest")]
 pub(crate) mod trace;
 
+#[cfg(feature = "async-calls")]
+pub use callable::AsyncCallable;
 pub(crate) use callable::HostTasks;
 /// Spawns the tasks of `host_bindgen!` async host functions.
 #[doc(hidden)]

@@ -733,7 +733,7 @@ mod tests {
         let (reply, receiver) = futures_channel::oneshot::channel();
         let timer = crate::metrics::GuestCallTimer::start("NoOp");
         let mut session = Session::default();
-        session.guest_calls.insert(1, reply, timer);
+        session.guest_calls.insert(1, reply.into(), timer);
         drop(receiver);
 
         let result = halt(&mut mgr, &Mutex::default(), &mut session);

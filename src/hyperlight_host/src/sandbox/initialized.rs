@@ -25,6 +25,8 @@ use hyperlight_common::transport::StatusFlags;
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
 
+#[cfg(feature = "async-calls")]
+use super::AsyncCallable;
 #[cfg(async_driver)]
 use super::BlockOn;
 use super::Callable;
@@ -1370,7 +1372,7 @@ impl Sandbox {
             let cid = match self.allocate_guest_cid() {
                 Ok(cid) => cid,
                 Err(err) => {
-                    let _ = queued.reply.send(Err(err));
+                    queued.reply.send(Err(err));
                     continue;
                 }
             };
@@ -1883,6 +1885,13 @@ impl Callable for Sandbox {
     ) -> Result<Output> {
         self.check_ready()?;
         self.call(func_name, args)
+    }
+}
+
+#[cfg(feature = "async-calls")]
+impl AsyncCallable for Sandbox {
+    fn call_handle(&mut self) -> Result<CallHandle> {
+        self.call_handle()
     }
 }
 
@@ -3471,7 +3480,7 @@ mod tests {
             .unwrap();
         let (reply, receiver) = futures_channel::oneshot::channel();
         let timer = crate::metrics::GuestCallTimer::start("NoOp");
-        sandbox.session.guest_calls.insert(1, reply, timer);
+        sandbox.session.guest_calls.insert(1, reply.into(), timer);
         drop(receiver);
         sandbox.next_guest_cid = u32::MAX;
 

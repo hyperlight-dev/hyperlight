@@ -1322,8 +1322,6 @@ mod stream_params_named_like_generated_locals {
                 future-hl-encode: func(hl-encode: future<res>);
                 future-hl-table: func(hl-table: future<res>);
                 stream-hl-readers: func(hl-readers: stream<u8>);
-                async-slf: async func(slf: u32);
-                async-hl-handle: async func(hl-handle: u32);
             }
 
             world w {

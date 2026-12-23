@@ -3,11 +3,12 @@
 
 //! Streams, futures and async functions of the `streams.wit` bindings.
 
-#![cfg(feature = "streams")]
+#![cfg(all(feature = "streams", feature = "async-calls"))]
 
 extern crate alloc;
 
 use std::assert_matches;
+use std::cell::RefCell;
 use std::future::poll_fn;
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
@@ -17,7 +18,7 @@ use hyperlight_common::component::Negative;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::resource::BorrowedResourceGuard;
 use hyperlight_common::stream::DEFAULT_WINDOW;
-use hyperlight_host::future::{self, FutureReader};
+use hyperlight_host::future::{self, FutureReader, MAX_VALUE};
 use hyperlight_host::stream::{self, StreamError, StreamReader};
 #[allow(deprecated)]
 use hyperlight_host::{GuestBinary, HyperlightError, Sandbox, UninitializedSandbox};
@@ -51,9 +52,20 @@ async fn yield_once() {
     .await
 }
 
+thread_local! {
+    /// The values of the tokens that this thread dropped.
+    static DROPPED_TOKENS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A host token of `streams.wit`.
 #[derive(Debug, PartialEq)]
 struct WitToken(u32);
+
+impl Drop for WitToken {
+    fn drop(&mut self) {
+        DROPPED_TOKENS.with_borrow_mut(|tokens| tokens.push(self.0));
+    }
+}
 
 /// The host functions of `streams.wit`.
 #[derive(Default)]
@@ -620,7 +632,19 @@ fn async_function_reads_its_stream_after_the_call() {
     assert_eq!(count as usize, data.len());
 }
 
-/// The result future carries the owned token back to the host table.
+/// The result is larger than the value of a future can be.
+#[test]
+fn async_function_returns_a_large_result() {
+    let size = 2 * MAX_VALUE;
+    let mut sb = wit_sandbox();
+
+    let bytes = sb
+        .block_on(|sh| async { GuestStreams::async_bytes(sh, size as u32).await })
+        .unwrap();
+
+    assert_eq!(bytes, vec![7; size]);
+}
+
 #[test]
 fn async_function_returns_its_token() {
     let mut sb = wit_sandbox();
@@ -630,6 +654,38 @@ fn async_function_returns_its_token() {
         .unwrap();
 
     assert_eq!(token, WitToken(7));
+}
+
+/// The table holds the token when the caller goes away, so the guest must still run the call.
+#[test]
+fn async_function_dropped_before_the_guest_runs_drops_its_token() {
+    let mut sb = wit_sandbox();
+
+    sb.block_on(|sh| async {
+        assert!(poll_once(GuestStreams::async_token(sh, WitToken(7))).is_pending());
+        yield_once().await;
+        anyhow::Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(DROPPED_TOKENS.take(), [7]);
+}
+
+/// The caller never sees the reply, which gives the token back to the host.
+#[test]
+fn async_function_dropped_after_its_reply_drops_its_token() {
+    let mut sb = wit_sandbox();
+
+    sb.block_on(|sh| async {
+        let mut call = Box::pin(GuestStreams::async_token(sh, WitToken(7)));
+        assert!(poll_once(call.as_mut()).is_pending());
+        yield_once().await;
+        drop(call);
+        anyhow::Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(DROPPED_TOKENS.take(), [7]);
 }
 
 /// `async-eager` is a `fn` returning `impl Future`, so it runs code before its future exists.
@@ -817,4 +873,23 @@ fn resource_table_drops_while_the_host_holds_a_token_future() {
         poll_once(output.into_future()),
         Poll::Ready(Err(StreamError::InvalidValue))
     );
+}
+
+mod async_params_named_like_generated_locals {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:async-param-names;
+
+            interface names {
+                async-slf: async func(slf: u32);
+                async-hl-handle: async func(hl-handle: u32);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
+    });
 }

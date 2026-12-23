@@ -12,8 +12,8 @@ use crate::emit::{
 use crate::etypes::{BoundedTyvar, Component, ExternDecl, ExternDesc, Instance, Tyvar};
 use crate::hl::{
     emit_fn_hl_name, emit_hl_marshal_lowered_result, emit_hl_marshal_param,
-    emit_hl_marshal_readers, emit_hl_unmarshal_lowered_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_readers, emit_resource_drop_hl_name, has_borrow, has_stream, lowered_result,
+    emit_hl_marshal_readers, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
+    emit_hl_unmarshal_result, emit_resource_drop_hl_name, has_borrow, has_stream, lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -29,17 +29,16 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
         ExternDesc::Func(ft) => {
             match kebab_to_fn(ed.kebab_name) {
                 FnName::Plain(n) => {
-                    // An async method reaches the wrapper through its `SyncHandle`.
-                    let recv = if ft.async_ {
-                        quote! { __slf }
+                    // An async function's glue runs without the wrapper, so it clones the table.
+                    let rts_arc = if ft.async_ {
+                        quote! { __hl_rt }
                     } else {
-                        quote! { self }
+                        quote! { self.rt }
                     };
                     let mut s = s.clone();
-                    s.rts_arc = Some(quote! { #recv.rt });
+                    s.rts_arc = Some(rts_arc.clone());
                     let s = &mut s;
 
-                    let result = lowered_result(ft);
                     let param_decls = ft
                         .params
                         .iter()
@@ -53,7 +52,7 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         .iter()
                         .map(|p| emit_hl_marshal_param(s, kebab_to_var(p.name.name), &p.ty))
                         .collect::<Vec<_>>();
-                    let unmarshal = emit_hl_unmarshal_lowered_result(s, ret.clone(), ft);
+                    let unmarshal = emit_hl_unmarshal_result(s, ret.clone(), &ft.result);
 
                     let marshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
                         marshal.push(quote! { __hl_readers });
@@ -62,7 +61,11 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         TokenStream::new()
                     };
 
-                    let (ret_type, unmarshal_readers) = if result.as_ref().is_some_and(has_stream) {
+                    let (ret_type, unmarshal_readers) = if ft
+                        .result
+                        .as_ref()
+                        .is_some_and(has_stream)
+                    {
                         let unmarshal_readers = emit_hl_unmarshal_readers();
 
                         (
@@ -76,23 +79,20 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                         (quote! { ::std::vec::Vec<u8> }, TokenStream::new())
                     };
 
-                    let call = quote! {
-                        let mut __to_cleanup = Vec::<Box<dyn Drop>>::new();
+                    let marshal_args = quote! {
                         let __marshalled = {
-                            let mut __rts = #recv.rt
+                            let mut __rts = #rts_arc
                                 .lock()
                                 .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                             #marshal_readers
                             #[allow(clippy::unused_unit)]
                             (#(#marshal,)*)
                         };
-                        let #ret = #recv.sb.with_sync(|__sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(__sb,
-                            #hln,
-                            __marshalled,
-                        ))?;
+                    };
+                    let unmarshal_result = quote! {
                         #unmarshal_readers
                         #[allow(clippy::unused_unit)]
-                        let mut __rts = #recv.rt
+                        let mut __rts = #rts_arc
                             .lock()
                             .map_err(<::hyperlight_host::error::HyperlightError as From<_>>::from)?;
                         #[allow(clippy::unused_unit)]
@@ -100,20 +100,31 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     };
 
                     if ft.async_ {
-                        // The call returns the future of the result at once. The future
-                        // resolves while the wrapper's `block_on` or `run_until` runs the guest.
+                        // The sandbox unmarshals the result when the guest replies, so the table
+                        // gives up what the result owns even if the caller dropped its future.
                         quote! {
                             async fn #n(__slf: ::hyperlight_common::access::SyncHandle<Self>, #(#param_decls),*) -> #result_decl {
-                                let __hl_future = __slf.get(|__slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
-                                    #call
+                                let (__hl_calls, __hl_rt) = __slf.get(|__slf| -> ::std::result::Result<_, ::hyperlight_host::error::HyperlightError> {
+                                    let __hl_calls = __slf.sb.with_sync(|__sb| ::hyperlight_host::sandbox::AsyncCallable::call_handle(__sb))?;
+                                    ::std::result::Result::Ok((__hl_calls, ::std::sync::Arc::clone(&__slf.rt)))
                                 })?;
-                                ::std::result::Result::Ok(__hl_future.await?)
+                                #marshal_args
+                                let __hl_value = __hl_calls
+                                    .call_with(#hln, __marshalled, move |#ret: #ret_type| { #unmarshal_result })
+                                    .await?;
+                                ::std::result::Result::Ok(__hl_value)
                             }
                         }
                     } else {
                         quote! {
                             fn #n(&mut self, #(#param_decls),*) -> #result_decl {
-                                #call
+                                let mut __to_cleanup = Vec::<Box<dyn Drop>>::new();
+                                #marshal_args
+                                let #ret = self.sb.with_sync(|__sb| ::hyperlight_host::sandbox::Callable::call::<#ret_type>(__sb,
+                                    #hln,
+                                    __marshalled,
+                                ))?;
+                                #unmarshal_result
                             }
                         }
                     }
@@ -184,11 +195,30 @@ fn emit_export_instance<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, it: &
     } else {
         quote! { #ns::#trait_name }
     };
+    let callable = callable_bound(&it.exports);
     s.root_mod.items.extend(quote! {
-        impl<I: #root_ns::#imports_name<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::Callable> #trait_path <::hyperlight_common::component::Positive #(,#tvs)*> for #wrapper_name<I, S> {
+        impl<I: #root_ns::#imports_name<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: #callable> #trait_path <::hyperlight_common::component::Positive #(,#tvs)*> for #wrapper_name<I, S> {
             #(#exports)*
         }
     });
+}
+
+/// The trait that a sandbox implements to call each function of
+/// `exports` and of the instances in it.
+fn callable_bound(exports: &[ExternDecl]) -> TokenStream {
+    fn has_async_func(exports: &[ExternDecl]) -> bool {
+        exports.iter().any(|ed| match &ed.desc {
+            ExternDesc::Func(ft) => ft.async_,
+            ExternDesc::Instance(it) => has_async_func(&it.exports),
+            _ => false,
+        })
+    }
+
+    if has_async_func(exports) {
+        quote! { ::hyperlight_host::sandbox::AsyncCallable }
+    } else {
+        quote! { ::hyperlight_host::sandbox::Callable }
+    }
 }
 
 /// Keep track of how to get the portion of the state that corresponds
@@ -582,6 +612,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
         .iter()
         .map(|ed| emit_export_extern_decl(&mut s, ed))
         .collect::<Vec<_>>();
+    let callable = callable_bound(&ct.instance.unqualified.exports);
 
     s.root_mod.items.extend(quote! {
         pub enum SyncOrAsync<S> {
@@ -634,7 +665,7 @@ fn emit_component<'a, 'b, 'c>(s: &'c mut State<'a, 'b>, wn: WitName, ct: &'c Com
             #(#drops)*
             Ok(rts)
         }
-        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::Callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
+        impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: #callable> #ns::#export_trait<::hyperlight_common::component::Positive, I> for #wrapper_name<I, S> {
             #(#exports)*
         }
         impl<I: #ns::#import_trait<::hyperlight_common::component::Negative> + ::std::marker::Send + 'static, S: ::hyperlight_host::sandbox::BlockOn> #wrapper_name<I, S> {

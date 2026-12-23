@@ -4,7 +4,7 @@
 //! The wasi:http `service` world, with a guest handler that echoes requests to `/echo` and greets
 //! other paths.
 
-#![cfg(feature = "streams")]
+#![cfg(all(feature = "streams", feature = "async-calls"))]
 
 extern crate alloc;
 

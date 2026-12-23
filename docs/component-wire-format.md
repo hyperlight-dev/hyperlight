@@ -139,16 +139,21 @@ it and takes it out when it decodes it, which can happen after the call.
 
 ## Async functions
 
-An `async func(a: A) -> T` crosses as `func(a: A) -> future<T>`, and an
-`async func(a: A)` as `func(a: A) -> future`. The callee decodes the
-parameters and returns the future at once. A task in the callee runs the
-function and writes its result to the future. Dropping the future leaves the
-task running, and drops its result.
+An exported `async func(a: A) -> T` crosses like `func(a: A) -> T`, in an
+[async guest call](virtio-host-guest-communication.md#async-guest-calls). The
+guest runs the function as a task and replies with its result. The first poll
+of a host call encodes the parameters and queues the call. If its future drops
+after that, the call still runs, and the host drops the result when it arrives.
 
-Bindings support async functions that the guest exports or imports. Their
-results cannot hold streams or futures, since future payloads cannot. Borrowed
-parameters are not supported. The C# generator and the hyperlight-wasm guest
-runtime reject async functions.
+An imported `async func(a: A) -> T` crosses as `func(a: A) -> future<T>`, and
+an `async func(a: A)` as `func(a: A) -> future`. The host decodes the
+parameters and returns the future at once. A host task runs the function and
+writes its result to the future. Dropping the future leaves the task running,
+and drops its result.
+
+Exports need the `async-calls` feature and imports need `streams`. Async
+results cannot hold streams or futures. Borrowed parameters are not supported.
+The C# generator and the hyperlight-wasm guest runtime reject async functions.
 
 A guest call of an async import calls the host at once, and its future awaits
 the result. The sandbox holds the host tasks and is `Send`, so host async trait

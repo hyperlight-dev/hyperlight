@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::emit::{
@@ -9,11 +9,13 @@ use crate::emit::{
     kebab_to_exports_name, kebab_to_fn, kebab_to_getter, kebab_to_imports_name, kebab_to_namespace,
     kebab_to_type, kebab_to_var, split_wit_name,
 };
-use crate::etypes::{Component, Defined, ExternDecl, ExternDesc, Handleable, Instance, Tyvar};
+use crate::etypes::{
+    Component, Defined, ExternDecl, ExternDesc, Func, Handleable, Instance, Tyvar,
+};
 use crate::hl::{
-    emit_fn_hl_name, emit_hl_marshal_lowered_result, emit_hl_marshal_param,
-    emit_hl_marshal_readers, emit_hl_unmarshal_lowered_result, emit_hl_unmarshal_param,
-    emit_hl_unmarshal_readers, emit_resource_drop_hl_name, has_stream, lowered_result,
+    emit_fn_hl_name, emit_hl_marshal_param, emit_hl_marshal_readers, emit_hl_marshal_result,
+    emit_hl_unmarshal_lowered_result, emit_hl_unmarshal_param, emit_hl_unmarshal_readers,
+    emit_resource_drop_hl_name, has_stream, lowered_result,
 };
 use crate::{resource, rtypes};
 
@@ -214,6 +216,26 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                     panic!("resources exported from wasm not yet supported")
                 }
             };
+            let get_instance = path
+                .iter()
+                .skip(1)
+                .map(|export| {
+                    let n = kebab_to_getter(export.name);
+                    // TODO: Check that name resolution here works
+                    // properly with nested instances (not yet supported
+                    // in WIT, so we need to use a raw component type to
+                    // check)
+                    quote! {
+                        let mut __state = __state.#n();
+                        let __state = ::core::borrow::BorrowMut::borrow_mut(&mut __state);
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            if ft.async_ {
+                return emit_async_export(s, &fname, n, ft, &get_instance);
+            }
+
             let mut pts = ft.params.iter().map(|_| quote! { ::hyperlight_common::flatbuffer_wrappers::function_types::ValueType::VecBytes }).collect::<Vec<_>>();
             let (pds, pus) = ft.params.iter().enumerate()
                 .map(|(i, p)| {
@@ -241,26 +263,10 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
                 (quote! { __fc }, TokenStream::new())
             };
 
-            let get_instance = path
-                .iter()
-                .skip(1)
-                .map(|export| {
-                    let n = kebab_to_getter(export.name);
-                    // TODO: Check that name resolution here works
-                    // properly with nested instances (not yet supported
-                    // in WIT, so we need to use a raw component type to
-                    // check)
-                    quote! {
-                        let mut __state = __state.#n();
-                        let __state = ::core::borrow::BorrowMut::borrow_mut(&mut __state);
-                    }
-                })
-                .collect::<Vec<_>>();
-            let result = lowered_result(ft);
             let ret = format_ident!("__ret");
-            let marshal_result = emit_hl_marshal_lowered_result(s, ret.clone(), ft);
+            let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
 
-            let (ret_value, ret_types) = if result.as_ref().is_some_and(has_stream) {
+            let (ret_value, ret_types) = if ft.result.as_ref().is_some_and(has_stream) {
                 let marshal_readers = emit_hl_marshal_readers();
 
                 (
@@ -286,52 +292,15 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
             };
 
             let trait_path = s.cur_trait_path();
-            let body = if ft.async_ {
-                let args = ft
-                    .params
-                    .iter()
-                    .map(|p| kebab_to_var(p.name.name))
-                    .collect::<Vec<_>>();
-
-                // The call returns the future of the result at once. A guest task runs the
-                // function and writes its result to the future. The function gets the guest
-                // state around the call and each poll.
-                quote! {
-                    #(#pds)*
-                    #(let #args = #pus;)*
-                    let #ret = ::hyperlight_guest::future::produce(async move {
-                        let __sh = ::hyperlight_common::access::SyncHandle::new();
-                        let __fut = <T as Guest>::with_guest_state(|__state| {
-                            #(#get_instance)*
-                            __sh.with(__state, || #trait_path::#n(__sh.clone(), #(#args,)*))
-                        });
-                        let mut __fut = ::core::pin::pin!(__fut);
-                        let __hl_value = ::core::future::poll_fn(|__cx| {
-                            <T as Guest>::with_guest_state(|__state| {
-                                #(#get_instance)*
-                                __sh.with(__state, || ::core::future::Future::poll(__fut.as_mut(), __cx))
-                            })
-                        })
-                        .await;
-                        ::core::result::Result::Ok::<_, ::core::convert::Infallible>(__hl_value)
-                    });
-                    ::core::result::Result::Ok(#ret_value)
-                }
-            } else {
-                quote! {
+            quote! {
+                fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
+                    #unmarshal_readers
                     <T as Guest>::with_guest_state(|__state| {
                         #(#pds)*
                         #(#get_instance)*
                         let #ret = #trait_path::#n(__state, #(#pus,)*);
                         ::core::result::Result::Ok(#ret_value)
                     })
-                }
-            };
-
-            quote! {
-                fn #n<T: Guest>(#fc: ::hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall) -> ::hyperlight_guest::error::Result<::hyperlight_common::flatbuffer_wrappers::function_types::Values> {
-                    #unmarshal_readers
-                    #body
                 }
                 ::hyperlight_guest_bin::guest_function::register::register_function(
                     ::hyperlight_guest_bin::guest_function::definition::GuestFunctionDefinition::new(
@@ -356,6 +325,74 @@ fn emit_export_extern_decl<'a, 'b, 'c>(
         ExternDesc::Component(_) => {
             panic!("nested components not yet supported in rust bindings");
         }
+    }
+}
+
+/// Emit (via returning) code to register the async function `ft` with
+/// Hyperlight as an async guest function. Its task gives the function
+/// the guest state around the call and each poll.
+///
+/// - `fname`: the Hyperlight name of the function
+/// - `n`: the name of the trait method that implements it
+/// - `get_instance`: statements that take `__state` from the guest
+///   state to the state of the function's instance
+fn emit_async_export(
+    s: &mut State,
+    fname: &str,
+    n: Ident,
+    ft: &Func,
+    get_instance: &[TokenStream],
+) -> TokenStream {
+    let ids = ft
+        .params
+        .iter()
+        .map(|p| kebab_to_var(p.name.name))
+        .collect::<Vec<_>>();
+    let pus = ft
+        .params
+        .iter()
+        .map(|p| emit_hl_unmarshal_param(s, kebab_to_var(p.name.name), &p.ty))
+        .collect::<Vec<_>>();
+    let mut pds = ids
+        .iter()
+        .map(|id| quote! { #id: ::alloc::vec::Vec<u8> })
+        .collect::<Vec<_>>();
+
+    let unmarshal_readers = if ft.params.iter().any(|p| has_stream(&p.ty)) {
+        pds.push(quote! {
+            __hl_readers: ::alloc::vec::Vec<::hyperlight_common::stream::StreamReader<u8>>
+        });
+        emit_hl_unmarshal_readers()
+    } else {
+        TokenStream::new()
+    };
+
+    let ret = format_ident!("__ret");
+    let marshal_result = emit_hl_marshal_result(s, ret.clone(), &ft.result);
+    let trait_path = s.cur_trait_path();
+
+    quote! {
+        ::hyperlight_guest_bin::guest_function::register::register_async_fn(#fname, |#(#pds),*| {
+            #unmarshal_readers
+            #(let #ids = #pus;)*
+
+            async move {
+                let __sh = ::hyperlight_common::access::SyncHandle::new();
+                let __fut = <T as Guest>::with_guest_state(|__state| {
+                    #(#get_instance)*
+                    __sh.with(__state, || #trait_path::#n(__sh.clone(), #(#ids,)*))
+                });
+                let mut __fut = ::core::pin::pin!(__fut);
+                let #ret = ::core::future::poll_fn(|__cx| {
+                    <T as Guest>::with_guest_state(|__state| {
+                        #(#get_instance)*
+                        __sh.with(__state, || ::core::future::Future::poll(__fut.as_mut(), __cx))
+                    })
+                })
+                .await;
+                #marshal_result
+            }
+        });
     }
 }
 
