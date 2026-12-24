@@ -9,7 +9,7 @@ use core::mem::ManuallyDrop;
 
 use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 
-use super::{FfiByteChunks, FfiValue, FfiValueType, FfiVec};
+use super::{FfiByteChunks, FfiString, FfiValue, FfiValueType, FfiVec};
 
 /// An owned FFI return value.
 #[repr(C)]
@@ -80,7 +80,10 @@ impl FfiReturnValue {
         Self {
             tag: FfiValueType::String,
             value: FfiValue {
-                String: value.to_owned().into_raw(),
+                String: FfiString {
+                    len: value.count_bytes(),
+                    data: value.to_owned().into_raw(),
+                },
             },
         }
     }
@@ -129,7 +132,7 @@ impl FfiReturnValue {
                 FfiValueType::Bool => Value::Bool(value.value.Bool),
                 FfiValueType::Void => return None,
                 FfiValueType::String => {
-                    let value = CString::from_raw(value.value.String);
+                    let value = CString::from_raw(value.value.String.data);
                     Value::String(value.to_string_lossy().into_owned())
                 }
                 FfiValueType::VecBytes => Value::VecBytes(value.value.VecBytes.into_vec()),
@@ -151,7 +154,7 @@ impl Drop for FfiReturnValue {
         // SAFETY: constructors initialize the owned field selected by the tag.
         unsafe {
             match self.tag {
-                FfiValueType::String => drop(CString::from_raw(self.value.String)),
+                FfiValueType::String => drop(CString::from_raw(self.value.String.data)),
                 FfiValueType::VecBytes => drop(self.value.VecBytes.into_vec()),
                 FfiValueType::ByteChunks => self.value.ByteChunks.drop_owned(),
                 _ => {}

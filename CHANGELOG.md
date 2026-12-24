@@ -48,6 +48,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* **Breaking:** The C API `hl_Value.String` is an `hl_String` with `data` and
+  `len` fields instead of a `char *`. Read `value.String.data` and
+  `value.String.len`. Set both when passing a string to the host.
+  `HYPERLIGHT_WRAP_FUNCTION` still passes `const char *` arguments.
 * **Breaking:** Exhaustive matches on `hyperlight_common::transport::MsgKind`
   must handle `Post`, `Status` and `AsyncRequest`. Guests that post calls
   require a host that supports posts. Async calls require a guest that
@@ -110,6 +114,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 
 ### Fixed
+* C guests receive string parameters that contain NUL instead of panicking. See https://github.com/hyperlight-dev/hyperlight/issues/2135.
 * GDB memory reads and writes translate each guest page on hosts with larger pages.
 * GDB snapshot recovery handles cancellation and crash detach. Restore rejects installed software breakpoints in ready sandboxes on x86_64 and ARM64.
 * Component bindings return an error when a guest passes an invalid `char` to a host function.
