@@ -99,7 +99,7 @@ hyperlight-component-macro = { workspace = true }
 libtest-mimic = "0.8.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-bindgen = "0.103"
+windows-bindgen = "0.104"
 
 [target.'cfg(unix)'.dev-dependencies]
 proc-maps = "0.5.0"
