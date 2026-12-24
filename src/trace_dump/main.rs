@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -116,9 +116,7 @@ impl SymbolCache {
         self.symbol_cache.entry(addr).or_insert_with(|| {
             let frame = &self.loader.find_frames(addr).ok()?.next().ok()??;
             let function = frame.function.as_ref()?;
-            let demangled =
-                addr2line::demangle_auto(function.name.to_string_lossy(), function.language)
-                    .to_string();
+            let demangled = function.demangle().ok()?.into_owned();
             Some((demangled, frame.location.as_ref()?.line))
         })
     }
@@ -318,7 +316,7 @@ struct BarRenderer<'r> {
     state: &'r mut State,
     now: Duration,
 }
-impl<'a, 's> RenderWrapper for BarRenderer<'_> {
+impl RenderWrapper for BarRenderer<'_> {
     fn render<R: RenderContext>(&mut self, ctx: &mut R, wd: u64, ht: u64) -> Option<()> {
         let v = ViewParams::new(ctx, ht, wd);
         draw_bg(ctx, &v);
@@ -415,7 +413,7 @@ fn draw_flame<R: RenderContext>(
     }
     Some(())
 }
-impl<'a, 's> RenderWrapper for FlameRenderer<'_> {
+impl RenderWrapper for FlameRenderer<'_> {
     fn render<R: RenderContext>(&mut self, ctx: &mut R, wd: u64, ht: u64) -> Option<()> {
         let mut v = ViewParams::new(ctx, ht, wd);
         v.bar_start = v.width / 8.0;
@@ -594,14 +592,10 @@ where
     Some(())
 }
 
-fn mkv_for(out_dir: &PathBuf, vis: Visualisation, start: Duration) -> PathBuf {
+fn mkv_for(out_dir: &Path, vis: Visualisation, start: Duration) -> PathBuf {
     out_dir.join(format!("{:08}.{}.mkv", start.as_micros(), vis))
 }
-fn ffmpeg_for(
-    out_dir: &PathBuf,
-    vis: Visualisation,
-    start: Duration,
-) -> Option<std::process::Child> {
+fn ffmpeg_for(out_dir: &Path, vis: Visualisation, start: Duration) -> Option<std::process::Child> {
     let out = std::fs::File::create(out_dir.join(format!("{:08}.{}.out", start.as_micros(), vis)))
         .ok()?;
     let err = std::fs::File::create(out_dir.join(format!("{:08}.{}.err", start.as_micros(), vis)))

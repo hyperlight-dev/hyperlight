@@ -437,6 +437,11 @@ fmt-apply: (ensure-nightly-fmt)
 clippy target=default-target:
     {{ cargo-cmd }} clippy --all-targets {{ if hyperlight-target-arch == "x86_64" { "--all-features" } else { "" } }} --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} -- -D warnings
     {{ cargo-cmd }} clippy -p hyperlight-ci --all-targets --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -- -D warnings
+    {{ if os() == "windows" { "just clippy-trace-dump " + target } else { "" } }}
+
+# trace_dump needs the cairo and pango development files on Linux. It has no system dependencies on Windows.
+clippy-trace-dump target=default-target:
+    cargo clippy -p trace_dump --all-targets --profile={{ if target == "debug" { "dev" } else { target } }} -- -D warnings
 
 # for use on a linux host-machine when cross-compiling to windows. Uses the windows-gnu which should be sufficient for most purposes
 clippyw target=default-target:
@@ -444,6 +449,7 @@ clippyw target=default-target:
 
 clippy-guests target=default-target: (ensure-cargo-hyperlight)
     cd src/tests/rust_guests && cargo hyperlight clippy --workspace --profile={{ if target == "debug" { "dev" } else { target } }} -- -D warnings
+    cd src/hyperlight_guest_capi && cargo hyperlight clippy --profile={{ if target == "debug" { "dev" } else { target } }} -- -D warnings
 
 clippy-apply-fix-unix:
     cargo clippy --fix --all 

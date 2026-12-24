@@ -93,16 +93,23 @@ pub fn guest_dispatch_function(function_call: FunctionCall) -> Result<Values> {
     Ok(value.into_iter().collect())
 }
 
+/// Register a C guest function under `function_name`.
+///
+/// # Safety
+/// `function_name` must point to a live NUL-terminated string.
+/// `params_type` must be non-null and reference `param_no` valid values.
 #[unsafe(no_mangle)]
-pub extern "C" fn hl_register_function_definition(
+pub unsafe extern "C" fn hl_register_function_definition(
     function_name: *const c_char,
     func_ptr: CGuestFunc,
     param_no: usize,
     params_type: *const FfiValueType,
     return_type: FfiValueType,
 ) {
+    // SAFETY: The caller supplies a live NUL-terminated string.
     let func_name = unsafe { CStr::from_ptr(function_name).to_string_lossy().into_owned() };
 
+    // SAFETY: The caller supplies `param_no` valid values.
     let func_params = unsafe { slice::from_raw_parts(params_type, param_no) }
         .iter()
         .map(|ty| {
