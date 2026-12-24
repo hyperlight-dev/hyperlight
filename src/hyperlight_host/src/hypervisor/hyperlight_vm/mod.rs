@@ -620,6 +620,16 @@ impl HyperlightVm {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    fn prefault_scratch(&self, scratch_size: usize, budget: usize) -> Result<(), MapMemoryError> {
+        crate::hypervisor::virtual_machine::whp::prefault_scratch(
+            self.vm.partition_handle(),
+            hyperlight_common::layout::scratch_base_gpa(scratch_size),
+            scratch_size,
+            budget,
+        )
+    }
+
     /// Get the current stack top virtual address
     pub(crate) fn get_stack_top(&mut self) -> u64 {
         self.rsp_gva

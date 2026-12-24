@@ -367,6 +367,28 @@ impl SandboxBuilder {
         self.cfg.get_scratch_size()
     }
 
+    /// Populates a prefix of writable scratch during WHP sandbox creation.
+    ///
+    /// Defaults to zero, which leaves memory population lazy. The byte budget
+    /// is rounded down to guest pages and capped at the scratch size.
+    /// Populating memory can reduce cold-call latency at the cost of startup
+    /// work and resident memory.
+    ///
+    /// Applies to creation from a guest binary or snapshot, including recreation.
+    /// Restoring an existing sandbox does not reapply this setting.
+    /// Population failures fail [`Self::build`].
+    #[cfg(target_os = "windows")]
+    pub fn whp_prefault_bytes(mut self, bytes: usize) -> Self {
+        self.cfg.set_whp_prefault_bytes(bytes);
+        self
+    }
+
+    /// Returns the requested WHP scratch pre-population budget.
+    #[cfg(target_os = "windows")]
+    pub fn get_whp_prefault_bytes(&self) -> usize {
+        self.cfg.get_whp_prefault_bytes()
+    }
+
     /// Chooses how snapshot restore clears scratch to zero.
     ///
     /// `ZeroInPlace` writes zeros to existing pages and keeps their mappings.
