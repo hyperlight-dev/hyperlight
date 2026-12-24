@@ -48,7 +48,7 @@ fuzz_target!(
                 // to call with.
                 HyperlightError::HostFunctionNotFound(_) => {}
                 HyperlightError::GuestError(ErrorCode::HostFunctionError, msg) if msg == format!("HostFunction {} was not found", host_func_name) => {}
-                HyperlightError::GuestError(ErrorCode::HostFunctionError, msg) if msg == "Host response exceeds virtqueue capacity" => {}
+                HyperlightError::GuestError(ErrorCode::HostFunctionError, msg) if msg.starts_with("Host response exceeds virtqueue capacity") => {}
                 HyperlightError::UnexpectedNoOfValues(_, _) => {},
                 HyperlightError::GuestError(ErrorCode::HostFunctionError, msg) if msg.contains("The number of values is wrong") => {}
                 HyperlightError::ValueConversionFailure(_, _) => {},

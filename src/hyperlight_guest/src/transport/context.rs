@@ -3,6 +3,7 @@
 
 //! Guest virtqueue context.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -80,6 +81,9 @@ pub struct QueueConfig {
     /// Size of each upper-tier buffer.
     pub buffer_size: usize,
 }
+
+/// Error text for a guest function result that does not fit the free guest-to-host buffers.
+const OVERSIZED_GUEST_RESPONSE: &str = "Guest response exceeds virtqueue capacity";
 
 /// Writable capacity reserved on a G2H request chain.
 #[derive(Clone, Copy, Debug)]
@@ -502,14 +506,17 @@ impl GuestContext {
             .encode(&mut self.encode_buffer)
             .with_context(|| "failed to encode guest function result")?;
 
+        let response_len = message.total_len();
         let res = Self::send_deferred(&mut self.g2h_producer, &message);
         drop(message);
 
         match pending.settle(res) {
             Ok(()) => Ok(None),
-            Err(error) if error.is_transient() => Ok(Some(
-                "Guest response exceeds virtqueue capacity".to_string(),
-            )),
+            Err(error) if error.is_transient() => Ok(Some(format!(
+                "{OVERSIZED_GUEST_RESPONSE}: {response_len} bytes encoded. Raise \
+                 guest_to_host_pool_pages, guest_to_host_queue_size and scratch_size, or return a \
+                 stream for large results"
+            ))),
             Err(error) => bail!("G2H response submission failed: {error}"),
         }
     }

@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 use anyhow::{Context, anyhow};
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
-use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
+use hyperlight_common::flatbuffer_wrappers::function_types::{
+    FunctionCallResult, Values, max_result_len,
+};
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
@@ -18,6 +20,9 @@ use crate::HyperlightError;
 use crate::mem::virtq::{G2hConsumer, G2hReply, RecvMessage, try_write_response};
 use crate::metrics::{METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE};
 use crate::sandbox::host_funcs::FunctionRegistry;
+
+/// Error text for a host function result that does not fit the guest's reply buffers.
+const OVERSIZED_HOST_RESPONSE: &str = "Host response exceeds virtqueue capacity";
 
 /// Errors while receiving a G2H message or sending its reply.
 #[derive(Debug, thiserror::Error)]
@@ -182,12 +187,15 @@ pub(crate) fn recv_request(
         .try_lock()
         .map_err(|err| DispatchError::LockFailed(file!(), line!(), err.to_string()))?;
 
+    // A fixed-size return type bounds the reply the guest posted.
+    let bounded = max_result_len(&call.return_types).is_some();
     let result = fns
         .call_host_function(&call.function_name, call.parameters)
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
 
     drop(fns);
 
+    let host_error = result.is_err();
     let result = FunctionCallResult::new(result);
     let resp_capacity = resp.capacity();
 
@@ -203,29 +211,50 @@ pub(crate) fn recv_request(
     };
 
     // Capacity is checked before writing, so an oversized result leaves the chain untouched.
-    let published = {
+    let oversized_len = {
         let encoded = pending
             .encode(encode_buffer)
             .map_err(DispatchError::write)?;
 
-        try_write_response(&mut resp, &encoded).map_err(DispatchError::write)?
+        if try_write_response(&mut resp, &encoded).map_err(DispatchError::write)? {
+            None
+        } else {
+            Some(encoded.total_len())
+        }
     };
 
-    if !published {
-        drop(pending);
+    if let Some(response_len) = oversized_len {
+        let remedy = if host_error {
+            "Shorten the error message"
+        } else if bounded {
+            "Return the type the guest declared for this host function"
+        } else {
+            "Raise guest_to_host_pool_pages, guest_to_host_queue_size and scratch_size, or return a \
+             stream for large results"
+        };
+        let detailed = format!(
+            "{OVERSIZED_HOST_RESPONSE}: {response_len} bytes encoded, {resp_capacity} bytes of \
+             reply buffers posted by the guest. {remedy}"
+        );
 
-        let fallback = FunctionCallResult::new(Err(GuestError::new(
-            ErrorCode::HostFunctionError,
-            "Host response exceeds virtqueue capacity".into(),
-        )));
+        // The detailed message falls back to the fixed text when it does not fit the reply.
+        let mut published = false;
+        for text in [detailed, OVERSIZED_HOST_RESPONSE.to_string()] {
+            let error = GuestError::new(ErrorCode::HostFunctionError, text);
+            pending =
+                PendingMessage::new_result(FunctionCallResult::new(Err(error)), cid, &mut *mux)
+                    .map_err(DispatchError::write)?;
+            let encoded = pending
+                .encode(encode_buffer)
+                .map_err(DispatchError::write)?;
 
-        pending = PendingMessage::new_result(fallback, cid, mux).map_err(DispatchError::write)?;
+            if try_write_response(&mut resp, &encoded).map_err(DispatchError::write)? {
+                published = true;
+                break;
+            }
+        }
 
-        let encoded = pending
-            .encode(encode_buffer)
-            .map_err(DispatchError::write)?;
-
-        if !try_write_response(&mut resp, &encoded).map_err(DispatchError::write)? {
+        if !published {
             return Err(DispatchError::write(format_args!(
                 "Writable response capacity {resp_capacity} cannot hold a transport error"
             )));
