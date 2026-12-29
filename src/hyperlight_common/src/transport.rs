@@ -534,9 +534,12 @@ impl<'a> PendingMessage<'a> {
         let mut externals = ExternalValues::new();
 
         let (kind, cid, control) = match &self.body {
-            PendingBody::Call { kind, cid, call, xfers } => {
-                (*kind, *cid, call.encode(buffer, &mut externals, xfers)?)
-            }
+            PendingBody::Call {
+                kind,
+                cid,
+                call,
+                xfers,
+            } => (*kind, *cid, call.encode(buffer, &mut externals, xfers)?),
             PendingBody::Message { message, xfers } => {
                 let (kind, cid) = message.header();
 
@@ -583,7 +586,8 @@ impl<'a> PendingMessage<'a> {
             Ok(value) => {
                 match self.body {
                     PendingBody::Call { call, xfers, .. } => {
-                        self.streams.commit_transfers(call.into_readers().zip(xfers));
+                        self.streams
+                            .commit_transfers(call.into_readers().zip(xfers));
                     }
                     PendingBody::Message { message, xfers } => match message {
                         Message::Post(call)

@@ -89,7 +89,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** A result holds one value per returned value, so a tuple result is the list of its elements. `FunctionCallResult` holds `Values`, which is empty for `()`. `ReturnType::Void` and `ReturnValue::Void` are removed. `ValueTuple` replaces `SupportedReturnType` as the bound on function results and converts `()`, each `SupportedType` and tuples of up to 32 values. `()` does not implement `SupportedType`. A value count mismatch fails with `UnexpectedNoOfValues`.
 * **Breaking:** `host_comm::call_host_function` returns `Values`. Use `call_host::<T>` for a typed result. `GuestFunc`, `guest_dispatch_function` and `#[dispatch]` functions return `Result<Values>` instead of `Result<ReturnValue>`.
 * **Breaking:** Encode function calls and results through `transport::PendingMessage`, which owns their values until publication settles. `FunctionCall::decode` and `FunctionCallResult::decode` take `streams: &mut Mux` as their last argument.
-* **Breaking:** Calls no longer accept owned `String` or `Vec<u8>` arguments. Pass `s.as_str()` or `&v` instead, as in `sandbox.call::<i32>("Parse", ("text", &bytes))`. This applies to `Sandbox::call`, `Callable::call` and guest `call_host` and `post_host`. Guest `#[host_function]` declarations take `&str` and `&[u8]` instead of `String` and `Vec<u8>`.
+* **Breaking:** Synchronous calls no longer accept owned `String` or `Vec<u8>` arguments. Pass `s.as_str()` or `&v` instead, as in `sandbox.call::<i32>("Parse", ("text", &bytes))`. This applies to `Sandbox::call`, `Callable::call` and guest `call_host` and `post_host`. Synchronous guest `#[host_function]` declarations take `&str` and `&[u8]` instead of `String` and `Vec<u8>`.
 * **Breaking:** Byte parameters and return values are `Vec<Bytes>` instead of `Vec<u8>`. Call `concat()` to get one contiguous buffer. Use `ByteChunks` instead of the `VecBytes` variants of `ValueType` and `Value`.
 * **Breaking:** C guests use `ByteChunks` instead of `VecBytes`, and `hl_get_host_return_value_as_ByteChunks` instead of `hl_get_host_return_value_as_VecBytes`. Join chunks with `hl_byte_chunks_concat` and free the result with `hl_free_vec`.
 * **Breaking:** Snapshots use ABI 16 and config v9. Rebuild guests and regenerate snapshots.
@@ -118,7 +118,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
 * **Breaking:** `HyperlightError::UnexpectedParameterValueType` and `UnexpectedReturnValueType`, and the `func::Error` variants of the same names. Nothing constructed them.
 * **Breaking:** Remove `Sandbox::call_guest_function_by_name`. Use `call`, with explicit `snapshot` and `restore` for rollback.
-* **Breaking:** Remove `FunctionCall::new`. Use `OutgoingCall::new`.
 * **Breaking:** Remove `ExternalValueSource::take_bytes`.
 
 ### Fixed

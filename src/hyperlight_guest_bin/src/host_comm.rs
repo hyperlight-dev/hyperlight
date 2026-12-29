@@ -36,6 +36,7 @@ pub fn call_host<'a, T: ValueTuple>(
 }
 
 /// Call a host function returning `T` from a guest task.
+/// Queued calls own their arguments.
 ///
 /// The call starts on the first poll. The host runs the function while the guest continues, and
 /// the result arrives in a later turn. While as many calls are outstanding as G2H has descriptors,

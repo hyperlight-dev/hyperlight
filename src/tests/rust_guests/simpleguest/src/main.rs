@@ -991,11 +991,11 @@ async fn await_host_echo_i32(v: i32) -> Result<i32> {
 }
 
 #[host_function("HostEchoVecBytes")]
-async fn host_echo_vec_bytes_async(v: Vec<u8>) -> Result<Vec<u8>>;
+async fn host_echo_vec_bytes_async(v: Vec<Bytes>) -> Result<Vec<Bytes>>;
 
 /// Await the host function `HostEchoVecBytes` from a guest task.
 #[guest_function("AwaitHostEchoVecBytes")]
-async fn await_host_echo_vec_bytes(v: Vec<u8>) -> Result<Vec<u8>> {
+async fn await_host_echo_vec_bytes(v: Vec<Bytes>) -> Result<Vec<Bytes>> {
     host_echo_vec_bytes_async(v).await
 }
 

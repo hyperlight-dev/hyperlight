@@ -1803,18 +1803,22 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use std::{assert_matches, thread};
 
-    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
+    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
     #[cfg(any(feature = "streams", feature = "async-calls"))]
     use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
+    #[cfg(feature = "async-calls")]
+    use hyperlight_common::flatbuffer_wrappers::function_types::Values;
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
     use hyperlight_common::func::{Bytes, ValueTuple};
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, DEFAULT_WINDOW, Mux, Side};
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{StreamError, StreamReader};
+    #[cfg(feature = "async-calls")]
+    use hyperlight_common::transport::Message;
     #[cfg(feature = "streams")]
     use hyperlight_common::transport::PendingMessage;
-    use hyperlight_common::transport::{Message, StatusFlags};
+    use hyperlight_common::transport::StatusFlags;
     #[cfg(feature = "streams")]
     use hyperlight_common::virtq::Segments;
     use hyperlight_testing::sandbox_sizes::{
@@ -3729,7 +3733,7 @@ mod tests {
             Err(HyperlightError::StreamsActive)
         );
 
-        let second: String = sandbox.call("Echo", "second".to_string()).unwrap();
+        let second: String = sandbox.call("Echo", "second").unwrap();
         assert_eq!(second, "second");
 
         assert_eq!(sandbox.block_on(first).unwrap(), "first");

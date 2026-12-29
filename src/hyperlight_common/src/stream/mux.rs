@@ -674,7 +674,7 @@ mod tests {
     use bytes::Buf;
 
     use super::*;
-    use crate::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType, OutgoingCall};
+    use crate::flatbuffer_wrappers::function_call::{FunctionCallType, OutgoingCall};
     use crate::flatbuffer_wrappers::function_types::{FunctionCallResult, Value};
     use crate::func::ParameterValueRef;
     use crate::stream::{BatchEncoder, DEFAULT_WINDOW, StreamError};

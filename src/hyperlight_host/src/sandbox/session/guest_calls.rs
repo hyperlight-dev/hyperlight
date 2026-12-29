@@ -102,6 +102,7 @@ pub struct CallHandle {
 
 impl CallHandle {
     /// Call a synchronous or async guest function. The first poll queues the call.
+    /// Queued calls own their arguments.
     ///
     /// Calls can finish in any order. Dropping the future before dispatch skips the
     /// call. Dropping it after dispatch discards its result but does not cancel the
