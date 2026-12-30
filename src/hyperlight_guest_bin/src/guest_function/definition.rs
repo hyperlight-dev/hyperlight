@@ -68,6 +68,9 @@ pub trait IntoAsyncGuestFunction<Output, Args> {
 }
 
 /// Trait for functions that can be converted to a `GuestFunctionDefinition<GuestFunc>`
+#[diagnostic::on_unimplemented(
+    note = "parameters and return values must be supported types, with bytes as `Vec<Bytes>`"
+)]
 pub trait AsGuestFunctionDefinition<Output, Args>
 where
     Self: Function<Output, Args, HyperlightGuestError>,

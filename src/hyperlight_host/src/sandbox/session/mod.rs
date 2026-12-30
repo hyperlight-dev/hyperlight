@@ -20,6 +20,7 @@ pub use guest_calls::CallHandle;
 use guest_calls::GuestCalls;
 #[cfg(feature = "async-calls")]
 use host_calls::HostCalls;
+use hyperlight_common::flatbuffer_wrappers::function_call::OutgoingCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
@@ -340,10 +341,27 @@ impl Session {
         mem: &mut HostMem,
         message: Message,
     ) -> Result<Option<Message>> {
+        let pending = PendingMessage::new(message, &mut self.mux)?;
+        Ok(Self::write_pending(mem, pending)?.and_then(PendingMessage::into_message))
+    }
+
+    pub(crate) fn write_call(
+        &mut self,
+        mem: &mut HostMem,
+        call: OutgoingCall<'_>,
+        cid: u32,
+    ) -> Result<bool> {
+        let pending = PendingMessage::new_call(call, cid, &mut self.mux)?;
+        Ok(Self::write_pending(mem, pending)?.is_none())
+    }
+
+    fn write_pending<'a>(
+        mem: &mut HostMem,
+        pending: PendingMessage<'a>,
+    ) -> Result<Option<PendingMessage<'a>>> {
         let buffer_size = mem.layout.get_h2g_buffer_size();
         let consumer = attached(&mut mem.h2g_consumer)?;
 
-        let pending = PendingMessage::new(message, &mut self.mux)?;
         let encoded = pending.encode(&mut mem.encode_buffer)?;
         let needed = encoded.total_len().div_ceil(buffer_size);
 
@@ -360,7 +378,7 @@ impl Session {
                     return Err(new_error!("H2G capacity cannot provide {needed} buffers"));
                 }
 
-                Ok(pending.into_message())
+                Ok(Some(pending))
             }
             Err(err) => {
                 pending.fail();
@@ -545,13 +563,14 @@ mod tests {
     #[cfg(feature = "streams")]
     use hyperlight_common::flatbuffer_wrappers::function_types::Value;
     use hyperlight_common::flatbuffer_wrappers::function_types::Values;
+    use hyperlight_common::flatbuffer_wrappers::util::byte_chunks_from_vec;
     #[cfg(feature = "streams")]
     use hyperlight_common::stream::{self, StreamWriter};
     use hyperlight_common::transport::MsgHeader;
     use hyperlight_common::virtq::DescFlags;
 
     use super::*;
-    use crate::func::ValueTuple;
+    use crate::func::{Arguments, ValueTuple};
     use crate::mem::mgr::tests::manager;
     use crate::mem::virtq::tests::{H2G_BUFFER_SIZE, SCRATCH_SIZE, TestCase};
 
@@ -560,7 +579,7 @@ mod tests {
         let params = if bytes == 0 {
             Values::new()
         } else {
-            vec![0xa5u8; bytes].into_value()
+            byte_chunks_from_vec(vec![0xa5u8; bytes]).into_value()
         };
 
         FunctionCall::new("call".to_string(), params, FunctionCallType::Guest, &[])
@@ -662,7 +681,7 @@ mod tests {
         let mut mgr = manager(&case);
         let mut session = Session::default();
         let cursor = mgr.h2g_consumer.as_ref().unwrap().avail_cursor();
-        let params = vec![0xa5u8; H2G_BUFFER_SIZE * 4].into_value();
+        let params = byte_chunks_from_vec(vec![0xa5u8; H2G_BUFFER_SIZE * 4]).into_value();
         let (call, mut writer) = h2g_stream_call(params, b"hello");
 
         let error = session
@@ -720,6 +739,60 @@ mod tests {
         assert_eq!(external, vec![0xa5; external_len]);
     }
 
+    #[test]
+    fn writes_borrowed_call_into_all_posted_buffers() {
+        let case = TestCase::new();
+        let mut mgr = manager(&case);
+        let mut session = Session::default();
+        let data = vec![0x5a; H2G_BUFFER_SIZE * 3];
+        let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
+        let call = OutgoingCall::new(
+            "call",
+            data.as_slice().into_parameters(),
+            FunctionCallType::Guest,
+            &[],
+        );
+
+        assert!(session.write_call(&mut mgr, call, 42).unwrap());
+        assert_eq!(mgr.h2g_consumer.as_ref().unwrap().avail_cursor().head(), 4);
+
+        let wire: Vec<u8> = (0..4)
+            .flat_map(|index| case.h2g_buffer(index, buffers[index as usize]))
+            .collect();
+        let header = MsgHeader::from_bytes(&wire[..MsgHeader::SIZE]).unwrap();
+        assert_eq!((header.kind, header.cid), (MsgKind::Request, 42));
+        assert_eq!(&wire[MsgHeader::SIZE + header.control_len as usize..], data);
+    }
+
+    #[cfg(feature = "streams")]
+    #[test]
+    fn borrowed_call_admission_closes_reader() {
+        let case = TestCase::new();
+        let mut mgr = manager(&case);
+        let mut session = Session::default();
+        let cursor = mgr.h2g_consumer.as_ref().unwrap().avail_cursor();
+        let data = vec![0x5a; H2G_BUFFER_SIZE * 4];
+        let (reader, mut writer) = stream::new::<u8>();
+        let call = OutgoingCall::new(
+            "call",
+            (data.as_slice(), reader).into_parameters(),
+            FunctionCallType::Guest,
+            &[],
+        );
+
+        let error = session.write_call(&mut mgr, call, 42).unwrap_err();
+        assert!(error.to_string().contains("H2G capacity"), "{error:#}");
+        assert!(!error.is_poison_error());
+        assert_eq!(mgr.h2g_consumer.as_ref().unwrap().avail_cursor(), cursor);
+        assert!(!session.mux.has_live_streams());
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            pin!(writer.write(b"!")).poll(&mut cx),
+            Poll::Ready(Err(stream::StreamError::ReaderClosed))
+        );
+    }
+
     /// Stream messages follow the Request in the buffers it leaves posted.
     #[cfg(feature = "streams")]
     #[test]
@@ -728,7 +801,7 @@ mod tests {
         let mut mgr = manager(&case);
         let mut session = Session::default();
         let buffers: Vec<_> = (0..4).map(|index| case.h2g_desc(index).addr).collect();
-        let params = vec![0xa5u8; H2G_BUFFER_SIZE * 2].into_value();
+        let params = byte_chunks_from_vec(vec![0xa5u8; H2G_BUFFER_SIZE * 2]).into_value();
         let (call, _writer) = h2g_stream_call(params, b"hello");
 
         let cid = 42;
@@ -850,7 +923,7 @@ mod tests {
 
         /// A result holding `len` external bytes.
         fn bytes_result(len: usize) -> FunctionCallResult {
-            FunctionCallResult::new(Ok(vec![0xa5u8; len].into_value()))
+            FunctionCallResult::new(Ok(byte_chunks_from_vec(vec![0xa5u8; len]).into_value()))
         }
 
         /// A result returning a reader whose stream holds `data`, with its open writer.
@@ -983,7 +1056,9 @@ mod tests {
             assert!(session.outbox.is_empty());
 
             let (cid, result) = response(&case, &[(3, buffers[3]), (4, buffers[0])]);
-            let bytes = Vec::<u8>::from_value(result.into_inner().unwrap()).unwrap();
+            let bytes = Vec::<Bytes>::from_value(result.into_inner().unwrap())
+                .unwrap()
+                .concat();
             assert_eq!((cid, bytes), (2, vec![0xa5; H2G_BUFFER_SIZE]));
 
             let (cid, result) = response(&case, &[(5, buffers[1])]);

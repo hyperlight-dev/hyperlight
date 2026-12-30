@@ -163,7 +163,7 @@ impl CpuVendor {
 
 /// Top-level Hyperlight snapshot config JSON. Lives at
 /// `blobs/sha256/<config-digest>` with media type
-/// `application/vnd.hyperlight.snapshot.config.v8+json`.
+/// `application/vnd.hyperlight.snapshot.config.v9+json`.
 ///
 /// In OCI terms this is the "image config" blob that the manifest's
 /// `config` descriptor points to. It describes the accompanying
@@ -292,7 +292,6 @@ enum ValueTypeRepr {
     Double,
     String,
     Bool,
-    VecBytes,
     ByteChunks,
     StreamReader,
 }
@@ -308,7 +307,6 @@ impl From<&ValueType> for ValueTypeRepr {
             ValueType::Double => Self::Double,
             ValueType::String => Self::String,
             ValueType::Bool => Self::Bool,
-            ValueType::VecBytes => Self::VecBytes,
             ValueType::ByteChunks => Self::ByteChunks,
             ValueType::StreamReader => Self::StreamReader,
         }
@@ -326,7 +324,6 @@ impl From<ValueTypeRepr> for ValueType {
             ValueTypeRepr::Double => Self::Double,
             ValueTypeRepr::String => Self::String,
             ValueTypeRepr::Bool => Self::Bool,
-            ValueTypeRepr::VecBytes => Self::VecBytes,
             ValueTypeRepr::ByteChunks => Self::ByteChunks,
             ValueTypeRepr::StreamReader => Self::StreamReader,
         }
@@ -696,7 +693,6 @@ mod tests {
             ValueType::Double,
             ValueType::String,
             ValueType::Bool,
-            ValueType::VecBytes,
             ValueType::ByteChunks,
             ValueType::StreamReader,
         ];

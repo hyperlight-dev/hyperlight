@@ -12,6 +12,8 @@ use std::task::Poll;
 use std::{assert_matches, thread};
 
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
+use hyperlight_common::flatbuffer_wrappers::util::byte_chunks_from_vec;
+use hyperlight_common::func::Bytes;
 use hyperlight_host::sandbox::snapshot::SnapshotOptions;
 use hyperlight_host::{HyperlightError, Result, new_error};
 use metrics::Key;
@@ -400,7 +402,7 @@ fn a_send_error_of_a_waiting_host_call_fails_only_its_task() {
         builder
             .guest_to_host_queue_size(2)
             .host_function_async("HostEchoI32", |value: i32| async move { value })
-            .host_function_async("HostEchoVecBytes", |value: Vec<u8>| async move { value })
+            .host_function_async("HostEchoVecBytes", |value: Vec<Bytes>| async move { value })
     });
     let calls = sandbox.call_handle().unwrap();
     let large = vec![0u8; 3 * 4096];
@@ -409,7 +411,8 @@ fn a_send_error_of_a_waiting_host_call_fails_only_its_task() {
         .block_on(async {
             let first = calls.call::<i32>("AwaitHostEchoI32", 1i32);
             let second = calls.call::<i32>("AwaitHostEchoI32", 2i32);
-            let third = calls.call::<Vec<u8>>("AwaitHostEchoVecBytes", large);
+            let third =
+                calls.call::<Vec<Bytes>>("AwaitHostEchoVecBytes", byte_chunks_from_vec(large));
 
             Result::Ok(tokio::join!(biased; first, second, third))
         })
@@ -438,10 +441,10 @@ fn calls_cannot_starve_a_host_call_result() {
         let awaited = calls.call::<i32>("AwaitHostEchoI32", 1i32);
         let filling = async {
             let first = calls
-                .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(large.clone()))
                 .await;
             let second = calls
-                .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(large.clone()))
                 .await;
             (first, second)
         };
@@ -532,7 +535,7 @@ fn poisoning_drops_running_host_calls() {
     // The test, the registered closure and the running call each hold `started`.
     assert_eq!(Arc::strong_count(&started), 3);
 
-    let abort = sandbox.call::<()>("guest_panic", String::from("abort"));
+    let abort = sandbox.call::<()>("guest_panic", "abort");
 
     assert_matches!(abort, Err(HyperlightError::GuestAborted(..)));
     assert!(sandbox.status().is_poisoned());
@@ -683,7 +686,8 @@ fn admission_failure_only_fails_its_caller() {
 
     let (large, small) = sandbox
         .block_on(async {
-            let large = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![0u8; 8192]);
+            let large = calls
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(vec![0u8; 8192]));
             let small = calls.call::<u32>("EchoU32", 42u32);
             Result::Ok(tokio::join!(biased; large, small))
         })
@@ -772,14 +776,16 @@ fn a_call_that_does_not_fit_waits_for_the_next_turn() {
 
     let (first, second) = sandbox
         .block_on(async {
-            let first = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![1u8; 6000]);
-            let second = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![2u8; 6000]);
+            let first = calls
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(vec![1u8; 6000]));
+            let second = calls
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(vec![2u8; 6000]));
             Result::Ok(tokio::join!(first, second))
         })
         .unwrap();
 
-    assert_eq!(first.unwrap(), vec![1u8; 6000]);
-    assert_eq!(second.unwrap(), vec![2u8; 6000]);
+    assert_eq!(first.unwrap().concat(), vec![1u8; 6000]);
+    assert_eq!(second.unwrap().concat(), vec![2u8; 6000]);
 }
 
 /// The echo takes every H2G buffer, so the add waits in the outbox until the select drops it.
@@ -795,12 +801,12 @@ fn a_call_dropped_in_the_outbox_never_runs() {
     let echoed = sandbox.block_on(async {
         tokio::select! {
             biased;
-            echoed = calls.call::<Vec<u8>>("EchoGuestVecBytes", vec![0u8; 6000]) => echoed,
+            echoed = calls.call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(vec![0u8; 6000])) => echoed,
             _ = calls.call::<i32>("AddToStatic", 1i32) => panic!("the add finished first"),
         }
     });
 
-    assert_eq!(echoed.unwrap().len(), 6000);
+    assert_eq!(echoed.unwrap().iter().map(Bytes::len).sum::<usize>(), 6000);
 
     let value = sandbox.block_on(calls.call::<i32>("GetStatic", ()));
 
@@ -877,10 +883,10 @@ fn calls_cannot_starve_stream_records() {
     let value = sandbox.block_on(async {
         let filling = async {
             let first = calls
-                .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(large.clone()))
                 .await;
             let second = calls
-                .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(large.clone()))
                 .await;
             (first, second)
         };
@@ -917,10 +923,10 @@ fn results_cannot_starve_stream_records() {
         .block_on(async {
             let filling = async {
                 let first = calls
-                    .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                    .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(large.clone()))
                     .await;
                 let second = calls
-                    .call::<Vec<u8>>("EchoGuestVecBytes", large.clone())
+                    .call::<Vec<Bytes>>("EchoGuestByteChunks", byte_chunks_from_vec(large.clone()))
                     .await;
                 (first, second)
             };

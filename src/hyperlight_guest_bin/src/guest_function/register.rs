@@ -77,7 +77,12 @@ fn register(definition: GuestFunctionDefinition<GuestHandler>) {
 }
 
 /// Register a guest function that accepts a decoded call.
+#[deprecated(note = "Use register_fn to derive the signature and decoder from a function.")]
 pub fn register_function(definition: GuestFunctionDefinition<GuestFunc>) {
+    register_sync(definition);
+}
+
+fn register_sync(definition: GuestFunctionDefinition<GuestFunc>) {
     register(GuestFunctionDefinition::new(
         definition.function_name,
         definition.parameter_types,
@@ -94,7 +99,7 @@ pub fn register_fn<Output, Args>(
     Args: ValueTuple,
     Output: ValueTuple,
 {
-    register_function(f.as_guest_function_definition(name));
+    register_sync(f.as_guest_function_definition(name));
 }
 
 /// Register a typed guest function that can await work across guest turns.

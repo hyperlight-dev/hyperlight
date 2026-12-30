@@ -20,7 +20,7 @@ fuzz_target!(
         SANDBOX.set(Mutex::new(sandbox)).unwrap();
     },
 
-    |data: String| -> Corpus {
+    |data: &str| -> Corpus {
         let mut sandbox = SANDBOX.get().unwrap().lock().unwrap();
         let len: i32 = sandbox.call::<i32>(
             "PrintOutput",

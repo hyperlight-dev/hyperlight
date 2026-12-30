@@ -136,13 +136,6 @@ pub extern "C" fn hl_get_host_return_value_as_String() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn hl_get_host_return_value_as_VecBytes() -> Box<FfiVec> {
-    let vec_value: Vec<u8> = take_last_host_return();
-
-    Box::new(unsafe { FfiVec::from_vec(vec_value) })
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn hl_get_host_return_value_as_ByteChunks() -> *mut FfiByteChunks {
     let chunks: Vec<Bytes> = take_last_host_return();
 
@@ -157,4 +150,29 @@ pub extern "C" fn hl_get_host_return_value_as_ByteChunks() -> *mut FfiByteChunks
 pub unsafe extern "C" fn hl_free_byte_chunks(value: *mut FfiByteChunks) {
     // SAFETY: required by the caller.
     unsafe { OwnedFfiByteChunks::free(value) };
+}
+
+/// Join `value` into one owned buffer. This copies the bytes once.
+///
+/// # Safety
+///
+/// Every pointer in `value` must reference its declared number of bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hl_byte_chunks_concat(value: FfiByteChunks) -> Box<FfiVec> {
+    // SAFETY: required by the caller.
+    let joined = unsafe { value.chunk_slices() }.concat();
+    // SAFETY: `hl_free_vec` reclaims the allocation.
+    Box::new(unsafe { FfiVec::from_vec(joined) })
+}
+
+/// # Safety
+///
+/// `value` must be null or a pointer returned by [`hl_byte_chunks_concat`]
+/// that has not already been freed. Its `data` and `len` must be unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hl_free_vec(value: *mut FfiVec) {
+    if !value.is_null() {
+        // SAFETY: required by the caller.
+        drop(unsafe { Box::from_raw(value).into_vec() });
+    }
 }

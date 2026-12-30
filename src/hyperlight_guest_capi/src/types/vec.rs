@@ -16,17 +16,6 @@ pub struct FfiVec {
 }
 
 impl FfiVec {
-    /// Creates a non-owning FFI view over `value` without copying.
-    ///
-    /// The caller must keep `value` alive and at a stable address while the
-    /// view is used. The view must not be passed to [`Self::into_vec`].
-    pub(crate) fn from_mut_slice(value: &mut [u8]) -> Self {
-        Self {
-            data: value.as_mut_ptr(),
-            len: value.len(),
-        }
-    }
-
     /// Creates a new `FfiVec` from the given Vec<u8> without copying memory.
     /// # Safety
     /// The caller must later reclaim memory by calling `into_vec`, otherwise memory will be leaked.
@@ -51,17 +40,5 @@ impl FfiVec {
         self.data = ptr::null_mut();
         self.len = 0;
         res
-    }
-
-    /// Copies the contents of `self` to a new independent `Vec<u8>`.
-    /// # Safety
-    /// `data` must reference `len` readable bytes when `len` is nonzero.
-    pub unsafe fn copy_to_vec(&self) -> Vec<u8> {
-        if self.len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: required by the caller.
-            unsafe { slice::from_raw_parts(self.data, self.len) }.to_vec()
-        }
     }
 }

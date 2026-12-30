@@ -29,7 +29,7 @@ fn run_once(test_file: &Path, label: &str) -> hyperlight_host::Result<()> {
         std::fs::metadata(test_file)?.len()
     );
 
-    let result: String = sandbox.call("Echo", format!("{label}: mapped_file_cow works!"))?;
+    let result: String = sandbox.call("Echo", &format!("{label}: mapped_file_cow works!"))?;
     eprintln!("[{label}] guest returned: {result}");
     Ok(())
 }
