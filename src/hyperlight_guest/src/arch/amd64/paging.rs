@@ -219,7 +219,7 @@ pub mod barrier {
         unsafe {
             // todo: use TLBI RVAE1IS if FEAT_TLBIRANGE is available
             for va in var.step_by(vmem::PAGE_SIZE) {
-                core::arch::asm!("invlpg [{}]", in(reg) va, options(readonly, nostack, preserves_flags));
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
             }
         }
     }
