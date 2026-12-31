@@ -38,8 +38,13 @@ mod callable;
 #[cfg(feature = "trace_guest")]
 pub(crate) mod trace;
 
-/// Trait used by the macros to paper over the differences between hyperlight and hyperlight-wasm
-pub use callable::Callable;
+#[cfg(feature = "async-calls")]
+pub use callable::AsyncCallable;
+/// Traits used by the macros to paper over the differences between hyperlight and hyperlight-wasm
+pub use callable::{BlockOn, Callable};
+/// Resource table locks for `host_bindgen!` bindings.
+#[doc(hidden)]
+pub use callable::{ReentryGuard, lock_table};
 /// Memory reset settings for a sandbox.
 pub use config::MemoryResetStrategy;
 /// Settings for one guest transport queue.

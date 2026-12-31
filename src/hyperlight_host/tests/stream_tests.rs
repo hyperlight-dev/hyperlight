@@ -5,6 +5,8 @@
 
 #![cfg(feature = "streams")]
 
+extern crate alloc;
+
 use std::cell::Cell;
 use std::future::{pending, poll_fn};
 use std::pin::pin;
@@ -23,6 +25,7 @@ use hyperlight_host::stream::{self, StreamError, StreamReader, StreamWriter};
 use hyperlight_host::{HyperlightError, SandboxBuilder};
 
 pub mod common; // pub to disable dead_code warning
+use crate::common::streams::{closed_stream, read_ended, read_received};
 use crate::common::{poll_once, with_c_sandbox, with_rust_sandbox, with_rust_sandbox_from};
 
 #[test]
@@ -34,18 +37,6 @@ fn call_only_guest_rejects_a_reader_signature() {
         assert_matches!(result, Err(HyperlightError::GuestAborted(_, message))
             if message.contains("streams are disabled"));
     });
-}
-
-/// Append the chunks that `reader` holds to `bytes`, and return whether the stream ended.
-fn read_received(reader: &mut StreamReader<u8>, bytes: &mut Vec<u8>) -> bool {
-    loop {
-        match poll_once(reader.read_chunk()) {
-            Poll::Ready(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
-            Poll::Ready(Ok(None)) => return true,
-            Poll::Ready(Err(error)) => panic!("stream failed: {error}"),
-            Poll::Pending => return false,
-        }
-    }
 }
 
 /// Write what fits of `data` without waiting, and return how many bytes were written.
@@ -429,6 +420,173 @@ fn block_on_kill_between_turns_keeps_streams_usable() {
             .unwrap();
 
         assert_eq!(received, b"two");
+    });
+}
+
+/// A guest call inside a drive keeps an earlier kill, and fails before it enters the guest.
+#[test]
+fn block_on_call_keeps_an_earlier_kill() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+
+        let result = sandbox.block_on_with_self_access(|sb| async move {
+            assert!(!handle.kill());
+
+            let call = sb.get(|sandbox| sandbox.call::<i32>("EchoI32", 7));
+            assert_matches!(call, Err(HyperlightError::ExecutionCanceledByHost()));
+
+            tokio::task::yield_now().await;
+            Ok::<_, HyperlightError>(())
+        });
+
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+
+        // A call outside a drive ignores the earlier kill.
+        assert_eq!(sandbox.call::<i32>("EchoI32", 7).unwrap(), 7);
+    });
+}
+
+/// A nested drive keeps a kill of the drive it runs in.
+#[test]
+fn nested_block_on_keeps_an_outer_kill() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+
+        let result = sandbox.block_on_with_self_access(|sb| async move {
+            assert!(!handle.kill());
+
+            sb.get(|sandbox| sandbox.block_on(async { Ok::<_, HyperlightError>(()) }))?;
+
+            tokio::task::yield_now().await;
+            Ok::<_, HyperlightError>(())
+        });
+
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+    });
+}
+
+/// After a nested drive ends, a kill on another thread still wakes the parked outer drive.
+#[test]
+fn block_on_wakes_for_a_kill_after_a_nested_block_on() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+        let (wake_tx, wake_rx) = mpsc::channel::<Waker>();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let killer = thread::spawn(move || {
+            let fallback = wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(10));
+
+            // The guest is not running, so the kill interrupts no vCPU.
+            assert!(!handle.kill());
+
+            if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                fallback.wake();
+                panic!("kill did not wake the outer driver");
+            }
+        });
+
+        let result = sandbox.block_on_with_self_access(|sb| async move {
+            sb.get(|sandbox| sandbox.block_on(async { Ok::<_, HyperlightError>(()) }))?;
+
+            poll_fn(|cx| {
+                wake_tx.send(cx.waker().clone()).unwrap();
+                Poll::Ready(())
+            })
+            .await;
+
+            pending::<Result<(), HyperlightError>>().await
+        });
+
+        done_tx.send(()).unwrap();
+        killer.join().unwrap();
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
+    });
+}
+
+/// The ticker counts the polls that end while the read waits. Each progress turn ends a poll.
+#[test]
+fn run_until_yields_between_progress_turns() {
+    let window = DEFAULT_WINDOW.get() as usize;
+    let pattern: Vec<u8> = (0..4 * window).map(|i| (i % 251) as u8).collect();
+
+    with_rust_sandbox(|mut sandbox| {
+        let mut reader: StreamReader<u8> =
+            sandbox.call("StreamPattern", pattern.len() as u32).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let ticks = Cell::new(0);
+
+        let read = sandbox.run_until(async {
+            let mut received = Vec::new();
+
+            while let Some(chunk) = reader.read_chunk().await? {
+                received.extend_from_slice(&chunk);
+            }
+
+            Ok::<_, DriveError>(received)
+        });
+
+        let ticker = poll_fn(|_| {
+            ticks.set(ticks.get() + 1);
+            Poll::<()>::Pending
+        });
+
+        let received = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                received = read => received.unwrap(),
+                () = ticker => unreachable!(),
+            }
+        });
+
+        assert_eq!(received, pattern);
+        assert!(ticks.get() > 0);
+    });
+}
+
+/// A kill on another thread wakes the drive's task, and ends the drive without poisoning.
+#[test]
+fn run_until_wakes_for_a_kill_on_another_thread() {
+    with_rust_sandbox(|mut sandbox| {
+        let handle = sandbox.interrupt_handle();
+        let (polled_tx, polled_rx) = mpsc::channel();
+
+        let killer = thread::spawn(move || {
+            polled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(Duration::from_millis(10));
+
+            // The guest is not running, so the kill interrupts no vCPU.
+            assert!(!handle.kill());
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let work = async {
+            polled_tx.send(()).unwrap();
+            pending::<Result<(), HyperlightError>>().await
+        };
+
+        let result = runtime.block_on(async {
+            // The timer goes first, so its wake fails the test before the drive sees the kill.
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(Duration::from_secs(5)) => panic!("kill did not wake the drive"),
+                result = sandbox.run_until(work) => result,
+            }
+        });
+
+        killer.join().unwrap();
+        assert_matches!(result, Err(HyperlightError::ExecutionCanceledByHost()));
+        assert!(sandbox.status().is_ready());
     });
 }
 
@@ -1111,5 +1269,66 @@ fn host_function_tuple_returns_to_its_origin() {
             poll_once(two.into_future()),
             Poll::Ready(Ok("two".to_string()))
         );
+    });
+}
+
+/// The guest echoes each reader of a list. The echoes return in reverse order within the call.
+#[test]
+fn guest_function_echoes_a_reader_list_in_reverse() {
+    with_rust_sandbox(|mut sandbox| {
+        let inputs = vec![closed_stream(b"one"), closed_stream(b"two")];
+        let mut outputs: Vec<StreamReader<u8>> = sandbox.call("ReverseStreams", inputs).unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(read_ended(&mut outputs[0]), b"two");
+        assert_eq!(read_ended(&mut outputs[1]), b"one");
+    });
+}
+
+/// A reader list in a tuple returns to its origin in order.
+#[test]
+fn host_function_reader_list_returns_to_its_origin() {
+    let configure = |builder: SandboxBuilder| {
+        builder.host_function("HostStreams", || {
+            let readers = vec![closed_stream(b"one"), closed_stream(b"two")];
+            (b"hi".to_vec(), readers)
+        })
+    };
+
+    with_rust_sandbox_from(configure, |mut sandbox| {
+        let (bytes, mut readers): (Vec<u8>, Vec<StreamReader<u8>>) =
+            sandbox.call("ForwardHostStreams", ()).unwrap();
+
+        assert_eq!(bytes, b"hi");
+        assert_eq!(readers.len(), 2);
+        assert_eq!(read_ended(&mut readers[0]), b"one");
+        assert_eq!(read_ended(&mut readers[1]), b"two");
+    });
+}
+
+mod stream_params_named_like_generated_locals {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:stream-param-names;
+
+            interface types {
+                resource res;
+            }
+
+            interface names {
+                use types.{res};
+
+                stream-i: func(i: stream<u8>);
+                future-hl-encode: func(hl-encode: future<res>);
+                future-hl-table: func(hl-table: future<res>);
+                stream-hl-readers: func(hl-readers: stream<u8>);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
     });
 }

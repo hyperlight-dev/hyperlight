@@ -5,14 +5,47 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hyperlight_component_util::etypes::{
-    Defined, ExternDesc, Handleable, ImportExport, TypeBound, Tyvar, Value,
+    Defined, ExternDesc, Handleable, ImportExport, IntWidth, TypeBound, Tyvar, Value,
 };
-use hyperlight_component_util::{emit, guest, rtypes, util};
+use hyperlight_component_util::{emit, guest, hl, host, rtypes, util};
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
 
 static TEMP_WASM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fixture_path(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
+}
+
+/// Runs `f` in the state of wasmtime guest glue whose stream bridge is `crate::bridge`, and
+/// returns the code that `f` emits, pretty-printed in the body of a function.
+fn emit_wasmtime_glue(mut f: impl FnMut(&mut emit::State) -> TokenStream) -> String {
+    let mut glue = TokenStream::new();
+
+    emit::run_state(true, true, |s| {
+        s.stream_bridge = Some(quote! { crate::bridge });
+        glue = f(s);
+    });
+
+    let glue: syn::File =
+        syn::parse2(quote! { fn glue() { #glue; } }).expect("generated Rust should parse");
+    prettyplease::unparse(&glue)
+}
+
+/// Returns the generic parameters of the trait `name` in pretty-printed `generated` code, the
+/// text between `pub trait <name><` and the trait's body.
+///
+/// Guest type aliases bound their parameters by `'static` too, so a search of the whole code
+/// could match an alias instead of the trait.
+fn trait_generics<'a>(generated: &'a str, name: &str) -> &'a str {
+    let (_, rest) = generated
+        .split_once(&format!("pub trait {name}<"))
+        .unwrap_or_else(|| panic!("generated code should have a {name} trait"));
+    let (generics, _) = rest
+        .split_once('{')
+        .expect("generated trait should have a body");
+
+    generics
 }
 
 fn encode_wit_fixture_to_wasm(path: &Path) -> PathBuf {
@@ -159,4 +192,649 @@ fn read_wit_type_accepts_inline_wit() {
     );
 
     assert_eq!(kebab_name, "test:inline-bindgen/inline-world");
+}
+
+#[test]
+fn codegen_resolves_alias_chains_across_interfaces() {
+    let source = r#"
+        package test:alias-chain;
+
+        interface types {
+            type duration = u64;
+        }
+
+        interface clock {
+            use types.{duration};
+
+            now: func() -> duration;
+        }
+
+        interface api {
+            use clock.{duration};
+
+            wait: func(how-long: duration) -> duration;
+        }
+
+        world alias-chain {
+            import api;
+            export api;
+        }
+    "#;
+
+    util::read_wit_type(
+        util::WitSource::Inline(source.to_string()),
+        Some("alias-chain".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                host::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+
+    util::read_wit_type(
+        util::WitSource::Inline(source.to_string()),
+        Some("alias-chain".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, false, |s| {
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+                guest::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+}
+
+#[test]
+fn read_wit_type_keeps_stream_and_future_payloads() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:payloads;
+
+                world payloads {
+                    export forward: func(s: stream<string>) -> future<stream<u8>>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("payloads".to_string()),
+        |_, ct| {
+            let forward = ct
+                .instance
+                .unqualified
+                .exports
+                .iter()
+                .find(|export| export.kebab_name == "forward")
+                .expect("forward should be exported");
+            let ExternDesc::Func(ft) = &forward.desc else {
+                panic!("forward should be a function");
+            };
+
+            let Value::Stream(param) = &ft.params[0].ty else {
+                panic!("the parameter should be a stream");
+            };
+            assert!(matches!(param.as_ref(), Some(Value::String)));
+
+            let Some(Value::Future(result)) = &ft.result else {
+                panic!("the result should be a future");
+            };
+            let Some(Value::Stream(result)) = result.as_ref() else {
+                panic!("the future payload should be a stream");
+            };
+            assert!(matches!(result.as_ref(), Some(Value::U(IntWidth::I8))));
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "BorrowOutsideParam")]
+fn read_wit_type_rejects_futures_of_borrows() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                interface handles {
+                    resource handle;
+
+                    forward: func(f: future<borrow<handle>>);
+                }
+
+                world futures {
+                    export handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "BorrowOutsideParam")]
+fn read_wit_type_rejects_streams_of_borrows() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                interface handles {
+                    resource handle;
+
+                    forward: func(s: stream<borrow<handle>>);
+                }
+
+                world streams {
+                    export handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "AsyncConstructor")]
+fn read_wit_type_rejects_async_constructors() {
+    // WIT has no syntax for an async constructor.
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                (component
+                  (type (component
+                    (type (component
+                      (type (instance
+                        (export "r" (type (sub resource)))
+                        (type (own 0))
+                        (type (func async (result 1)))
+                        (export "[constructor]r" (func (type 2)))
+                      ))
+                      (export "t:t/i" (instance (type 0)))
+                    ))
+                    (export "t:t/w" (component (type 0)))
+                  ))
+                  (export "w" (type 0))
+                )
+            "#
+            .to_string(),
+        ),
+        None,
+        |_, _| (),
+    );
+}
+
+#[test]
+#[should_panic(expected = "only stream<u8> is supported")]
+fn rtypes_rejects_non_byte_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(s: stream<string>) -> stream<string>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "future payloads cannot hold streams or futures")]
+fn rtypes_rejects_futures_of_records_with_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                interface bodies {
+                    record body {
+                        contents: stream<u8>,
+                    }
+
+                    forward: func(f: future<body>);
+                }
+
+                world futures {
+                    export bodies;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "future payloads cannot hold streams or futures")]
+fn rtypes_rejects_futures_of_futures() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                world futures {
+                    export forward: func(f: future<future<u8>>);
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+fn wasmtime_guest_codegen_maps_streams_to_bridge_readers() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(contents: stream<u8>) -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("r#contents: crate::bridge::StreamReader<u8>,"));
+    assert_eq!(
+        generated.matches("crate::bridge::StreamReader<u8>").count(),
+        2
+    );
+    assert!(!generated.contains("::hyperlight_common::stream::StreamReader"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_maps_futures_to_bridge_readers() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:futures;
+
+                world futures {
+                    export forward: func(
+                        value: future<u32>,
+                        text: future<string>,
+                        done: future,
+                    ) -> future<u32>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("futures".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("r#value: crate::bridge::FutureReader<u32>,"));
+    assert!(generated.contains("r#text: crate::bridge::FutureReader<alloc::string::String>,"));
+    assert!(generated.contains("r#done: crate::bridge::FutureReader<()>,"));
+    assert_eq!(
+        generated
+            .matches("crate::bridge::FutureReader<u32>")
+            .count(),
+        2
+    );
+    assert!(!generated.contains("::hyperlight_common::future::FutureReader"));
+}
+
+#[test]
+fn rtypes_maps_streams_and_futures_to_bridge_readers() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(contents: stream<u8>, done: future<u32>) -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, false, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("r#contents: crate::bridge::StreamReader<u8>,"));
+    assert!(generated.contains("r#done: crate::bridge::FutureReader<u32>,"));
+    assert!(!generated.contains("::hyperlight_common::stream::StreamReader"));
+    assert!(!generated.contains("::hyperlight_common::future::FutureReader"));
+}
+
+#[test]
+#[should_panic(expected = "wasmtime guest streams and futures need a bridge")]
+fn wasmtime_guest_codegen_requires_a_bridge_for_stream_types() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(contents: stream<u8>) -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+}
+
+#[test]
+#[should_panic(expected = "only stream<u8> is supported")]
+fn wasmtime_guest_codegen_rejects_non_byte_streams() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: func(s: stream<string>) -> stream<string>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(true, true, |s| {
+                s.stream_bridge = Some(quote! { crate::bridge });
+                rtypes::emit_toplevel(s, &kebab_name, ct);
+            })
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "async function results cannot hold streams or futures")]
+fn rtypes_rejects_async_stream_results() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:streams;
+
+                world streams {
+                    export forward: async func() -> stream<u8>;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("streams".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "async function parameters cannot hold borrows")]
+fn rtypes_rejects_async_borrow_params() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface handles {
+                    resource handle;
+
+                    inspect: async func(h: borrow<handle>) -> u32;
+                }
+
+                world calls {
+                    import handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "async function parameters cannot hold borrows")]
+fn rtypes_rejects_async_methods() {
+    util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface handles {
+                    resource handle {
+                        get: async func() -> u32;
+                    }
+                }
+
+                world calls {
+                    import handles;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| {
+            emit::run_state(false, false, |s| rtypes::emit_toplevel(s, &kebab_name, ct))
+        },
+    );
+}
+
+#[test]
+fn wasmtime_guest_codegen_accepts_async_functions() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                world calls {
+                    export add-one: async func(x: u32) -> u32;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("fn r#add_one("));
+    assert!(generated.contains(") -> impl core::future::Future<"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bounds_interface_trait_parameters_by_static() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface types {
+                    resource response;
+                }
+
+                interface handler {
+                    use types.{response};
+
+                    handle: async func() -> response;
+                }
+
+                world calls {
+                    export handler;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(trait_generics(&generated, "Handler").contains("Response: 'static"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bounds_resource_trait_parameters_by_static() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface types {
+                    resource response;
+                }
+
+                interface handler {
+                    use types.{response};
+
+                    resource responder {
+                        respond: static async func() -> response;
+                    }
+                }
+
+                world calls {
+                    export handler;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(trait_generics(&generated, "Responder").contains("Response: 'static"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bounds_resource_types_by_static() {
+    let generated = util::read_wit_type(
+        util::WitSource::Inline(
+            r#"
+                package test:calls;
+
+                interface types {
+                    resource response;
+                }
+
+                world calls {
+                    import types;
+                }
+            "#
+            .to_string(),
+        ),
+        Some("calls".to_string()),
+        |kebab_name, ct| emit::run_state(true, true, |s| rtypes::emit_toplevel(s, &kebab_name, ct)),
+    );
+    let generated: syn::File = syn::parse2(generated).expect("generated Rust should parse");
+    let generated = prettyplease::unparse(&generated);
+
+    assert!(generated.contains("type T: ::core::marker::Send + 'static;"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_marshaled_streams() {
+    let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_marshal_param(s, format_ident!("contents"), &stream));
+
+    assert!(glue.contains(
+        "let contents_reader = crate::bridge::stream_to_hl(&mut __hl_bridge_cx, contents);"
+    ));
+    assert!(glue.contains("__hl_readers.push(contents_reader);"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_unmarshaled_streams() {
+    let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_param(s, format_ident!("contents"), &stream));
+
+    assert!(
+        glue.contains("(crate::bridge::stream_from_hl(&mut __hl_bridge_cx, contents_reader), 4)")
+    );
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_marshaled_futures() {
+    let future = Value::Future(Box::new(Some(Value::U(IntWidth::I32))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_marshal_param(s, format_ident!("value"), &future));
+
+    assert!(
+        glue.contains(
+            "let value_future = crate::bridge::future_to_hl(&mut __hl_bridge_cx, value);"
+        )
+    );
+    assert!(glue.contains("::hyperlight_common::future::FutureReader::into_stream_with("));
+    assert!(glue.contains("value_future,"));
+    assert!(glue.contains("__hl_readers.push(value_future_stream);"));
+    assert!(!glue.contains("stream_to_hl"));
+}
+
+#[test]
+fn wasmtime_guest_codegen_bridges_unmarshaled_futures() {
+    let future = Value::Future(Box::new(Some(Value::U(IntWidth::I32))));
+
+    let glue =
+        emit_wasmtime_glue(|s| hl::emit_hl_unmarshal_param(s, format_ident!("value"), &future));
+
+    assert!(glue.contains("crate::bridge::future_from_hl("));
+    assert!(glue.contains("&mut __hl_bridge_cx,"));
+    assert!(glue.contains("::hyperlight_common::future::FutureReader::from_stream_with("));
+    assert!(glue.contains("value_reader,"));
+    assert!(!glue.contains("stream_from_hl"));
+}
+
+#[test]
+#[should_panic(expected = "wasmtime guest streams and futures need a bridge")]
+fn wasmtime_guest_codegen_requires_a_bridge_to_marshal_streams() {
+    let stream = Value::Stream(Box::new(Some(Value::U(IntWidth::I8))));
+
+    emit::run_state(true, true, |s| {
+        hl::emit_hl_marshal_param(s, format_ident!("contents"), &stream);
+    });
 }

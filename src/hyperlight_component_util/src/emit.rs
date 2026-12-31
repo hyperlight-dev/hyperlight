@@ -419,6 +419,32 @@ pub struct State<'a, 'b, M = Mod> {
     /// emitted, e.g. `wasi:http/types@0.2.0`. Wire function names are
     /// derived from it.
     pub cur_instance: Option<String>,
+    /// Whether the host glue being emitted holds the resource table
+    /// locked in `__rts`. Otherwise it locks the table, whose `Arc`
+    /// is `__hl_rt`, for each access.
+    pub holds_table: bool,
+    /// The path of a module that represents streams and futures in
+    /// the glue being emitted, for glue that hands them to another
+    /// runtime, such as Wasmtime in hyperlight-wasm. When it is set,
+    /// the bindings map `stream<u8>` to the module's
+    /// `StreamReader<u8>` and `future<T>` to its `FutureReader<T>`,
+    /// and marshaling converts them to and from Hyperlight readers.
+    /// The glue binds the state that the conversions need, such as a
+    /// Wasmtime store, mutably to `__hl_bridge_cx`, and each function
+    /// takes `&mut __hl_bridge_cx` and a reader:
+    ///
+    /// - `stream_to_hl` turns a `StreamReader<u8>` of the module into
+    ///   a Hyperlight one.
+    /// - `stream_from_hl` turns a Hyperlight `StreamReader<u8>` into
+    ///   one of the module.
+    /// - `future_to_hl` turns a `FutureReader<T>` of the module into a
+    ///   Hyperlight one.
+    /// - `future_from_hl` turns a Hyperlight `FutureReader<T>` into one
+    ///   of the module.
+    ///
+    /// The wasmtime guest glue cannot use Hyperlight readers, so it
+    /// needs a bridge for streams and futures.
+    pub stream_bridge: Option<TokenStream>,
 }
 
 /// Create a State with all of its &mut references pointing to
@@ -473,6 +499,8 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             is_wasmtime_guest,
             colliding_import_names: HashSet::new(),
             cur_instance: None,
+            holds_table: false,
+            stream_bridge: None,
         }
     }
     pub fn clone<'c>(&'c mut self) -> State<'c, 'b, M> {
@@ -496,6 +524,8 @@ impl<'a, 'b, M> State<'a, 'b, M> {
             is_wasmtime_guest: self.is_wasmtime_guest,
             colliding_import_names: self.colliding_import_names.clone(),
             cur_instance: self.cur_instance.clone(),
+            holds_table: self.holds_table,
+            stream_bridge: self.stream_bridge.clone(),
         }
     }
     /// Resolve a type variable as far as possible: either this ends
@@ -905,6 +935,9 @@ fn kebab_to_camel(n: &str) -> Ident {
 
 /// Convert a kebab name to something suitable for use as a
 /// (value-level) variable
+///
+/// The result never starts with `_`, so the bindings start their glue
+/// locals with `__` to keep them apart from WIT names.
 pub fn kebab_to_var(n: &str) -> Ident {
     kebab_to_snake(n)
 }
@@ -1013,6 +1046,7 @@ mod tests {
         ExternDecl {
             kebab_name,
             desc: ExternDesc::Func(crate::etypes::Func {
+                async_: false,
                 params: Vec::new(),
                 result: None,
             }),

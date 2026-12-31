@@ -27,6 +27,9 @@ pub mod outb;
 pub mod resource;
 
 /// cbindgen:ignore
+pub mod access;
+
+/// cbindgen:ignore
 pub mod stream;
 
 /// cbindgen:ignore

@@ -16,10 +16,41 @@ use crate::Result;
 use crate::func::ValueTuple;
 use crate::metrics::GuestCallTimer;
 
-/// Delivers an admission error or the guest's result to one caller.
-type ReplySender = oneshot::Sender<Result<Values>>;
+/// Delivers an admission error or the guest's result of one call.
+pub(crate) enum ReplySender {
+    /// Sends the result to the caller. The driver can skip an unpublished call if the caller drops
+    /// its future.
+    Caller(oneshot::Sender<Result<Values>>),
+    /// Runs on the driver with the result, whether or not the caller still waits. The driver never
+    /// skips the call.
+    Driver(Box<dyn FnOnce(Result<Values>) + Send>),
+}
 
-/// The driver can skip an unpublished call if the caller drops its future.
+impl ReplySender {
+    /// Whether nothing needs the result, so the driver can skip the call.
+    pub(crate) fn is_canceled(&self) -> bool {
+        match self {
+            Self::Caller(sender) => sender.is_canceled(),
+            Self::Driver(_) => false,
+        }
+    }
+
+    /// Deliver `result`. It drops if the caller is gone.
+    pub(crate) fn send(self, result: Result<Values>) {
+        match self {
+            Self::Caller(sender) => drop(sender.send(result)),
+            Self::Driver(deliver) => deliver(result),
+        }
+    }
+}
+
+impl From<oneshot::Sender<Result<Values>>> for ReplySender {
+    fn from(sender: oneshot::Sender<Result<Values>>) -> Self {
+        Self::Caller(sender)
+    }
+}
+
+/// A call that waits for the driver.
 pub(crate) struct QueuedGuestCall {
     /// Guest function, arguments and expected return types.
     pub(crate) call: FunctionCall,
@@ -111,6 +142,42 @@ impl CallHandle {
         func_name: &str,
         args: impl ValueTuple,
     ) -> Result<Output> {
+        let (reply, receiver) = oneshot::channel();
+        self.submit::<Output>(func_name, args, reply.into())?;
+
+        let values = receiver.await.map_err(|_| "Guest call session ended")??;
+        Ok(Output::from_value(values)?)
+    }
+
+    /// Like [`call`](Self::call), but the sandbox maps the result with `f` when the guest replies.
+    ///
+    /// Dropping the future after the first poll skips neither the call nor `f`, so resources that
+    /// the arguments and the result own do not leak. A value that nobody waits for drops.
+    #[doc(hidden)]
+    pub async fn call_with<Output: ValueTuple, T: Send + 'static>(
+        &self,
+        func_name: &str,
+        args: impl ValueTuple,
+        f: impl FnOnce(Output) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (reply, receiver) = oneshot::channel();
+
+        let deliver = move |result: Result<Values>| {
+            let value = result.and_then(|values| f(Output::from_value(values)?));
+            drop(reply.send(value));
+        };
+
+        self.submit::<Output>(func_name, args, ReplySender::Driver(Box::new(deliver)))?;
+        receiver.await.map_err(|_| "Guest call session ended")?
+    }
+
+    /// Queue a call that returns `Output` and delivers its result to `reply`.
+    fn submit<Output: ValueTuple>(
+        &self,
+        func_name: &str,
+        args: impl ValueTuple,
+        reply: ReplySender,
+    ) -> Result<()> {
         FunctionCall::check_return_types(Output::TYPES)?;
 
         let call = FunctionCall::new(
@@ -120,12 +187,10 @@ impl CallHandle {
             Output::TYPES,
         );
 
-        let (reply, receiver) = oneshot::channel();
         self.sender
             .unbounded_send(QueuedGuestCall { call, reply })
             .map_err(|_| "Guest call handle is closed")?;
 
-        let values = receiver.await.map_err(|_| "Guest call session ended")??;
-        Ok(Output::from_value(values)?)
+        Ok(())
     }
 }

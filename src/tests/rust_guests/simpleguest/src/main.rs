@@ -47,7 +47,7 @@ use hyperlight_guest_bin::exception::arch::{Context, ExceptionInfo};
 use hyperlight_guest_bin::guest_function::definition::{GuestFunc, GuestFunctionDefinition};
 use hyperlight_guest_bin::guest_function::register::register_function;
 use hyperlight_guest_bin::host_comm::{
-    call_host, call_host_function, post_host, print_output_with_host_print,
+    call_host, call_host_async, call_host_function, post_host, print_output_with_host_print,
 };
 use hyperlight_guest_bin::memory::malloc;
 use hyperlight_guest_bin::{guest_function, guest_logger, host_function};
@@ -558,6 +558,12 @@ fn echo_stream(mut input: StreamReader<u8>) -> StreamReader<u8> {
     })
 }
 
+/// Return a reader of each input's bytes, in reverse order.
+#[guest_function("ReverseStreams")]
+fn reverse_streams(inputs: Vec<StreamReader<u8>>) -> Vec<StreamReader<u8>> {
+    inputs.into_iter().rev().map(echo_stream).collect()
+}
+
 /// Fill a window, then panic after the host returns credit.
 #[guest_function("StreamPanic")]
 fn stream_panic() -> StreamReader<u8> {
@@ -905,6 +911,23 @@ fn forward_host_tuple() -> Result<(StreamReader<u8>, Vec<u8>, FutureReader<Strin
     host_tuple()
 }
 
+#[host_function("HostStreams")]
+fn host_streams() -> Result<(Vec<u8>, Vec<StreamReader<u8>>)>;
+
+/// Return the tuple that the host function `HostStreams` returns.
+#[guest_function("ForwardHostStreams")]
+fn forward_host_streams() -> Result<(Vec<u8>, Vec<StreamReader<u8>>)> {
+    host_streams()
+}
+
+/// Call the host function `name` with a stream parameter as bindings marshal it: `index`, then
+/// the reader list that it indexes, which is empty.
+#[guest_function("SendStreamIndex")]
+fn send_stream_index(name: String, index: u32) -> Result<Vec<u8>> {
+    let readers = Vec::<StreamReader<u8>>::new();
+    call_host(name, (index.to_le_bytes().to_vec(), readers))
+}
+
 #[guest_function("EchoI32")]
 fn echo_i32(v: i32) -> i32 {
     v
@@ -1008,6 +1031,12 @@ async fn await_host_echo_i32_around_sync_call(v: i32) -> Result<i32> {
     let awaited = call.await?;
 
     Ok(echoed + awaited)
+}
+
+/// Await the host function `name` with one parameter, whose marshalled bytes are `param`.
+#[guest_function("AwaitHostBytes")]
+async fn await_host_bytes(name: String, param: Vec<u8>) -> Result<Vec<u8>> {
+    call_host_async(name, param).await
 }
 
 /// Start an async call of the host function `HostEchoI32`, then drop it before its result.

@@ -88,6 +88,10 @@ fn emit_extern_decl<'b>(s: &mut S<'_, 'b>, ed: &ExternDecl<'b>, top: bool) -> Re
 }
 
 fn visit_func<'b>(s: &mut S<'_, 'b>, f: &Func<'b>) -> Result<(), Error> {
+    if f.async_ {
+        return Err(error("async functions are not supported"));
+    }
+
     for p in &f.params {
         visit_value(s, &p.ty)?;
     }
@@ -126,6 +130,8 @@ fn visit_value<'b>(s: &mut S<'_, 'b>, v: &Value<'b>) -> Result<(), Error> {
         Value::Record(_) | Value::Variant(_) | Value::Enum(_) | Value::Flags(_) => Err(error(
             "anonymous records, variants, enums and flags are not supported",
         )),
+        Value::Stream(_) => Err(error("streams are not supported")),
+        Value::Future(_) => Err(error("futures are not supported")),
         Value::Var(..) => Err(error("unresolved type variable")),
     }
 }

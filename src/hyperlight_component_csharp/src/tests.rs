@@ -163,15 +163,30 @@ fn escapes_record_member_clone() {
 }
 
 #[test]
-#[should_panic(expected = "async")]
 fn rejects_streams() {
-    let _ = generate_str("package a:b; world w { export f: func(x: stream<u8>); }");
+    let error = generate_str("package a:b; world w { export f: func(x: stream<u8>); }")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("streams are not supported"), "{error}");
 }
 
 #[test]
-#[should_panic(expected = "async")]
+fn rejects_futures() {
+    let error = generate_str("package a:b; world w { export f: func(x: future<u8>); }")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("futures are not supported"), "{error}");
+}
+
+#[test]
 fn rejects_async_functions() {
-    let _ = generate_str("package a:b; world w { export f: async func(); }");
+    let error = generate_str("package a:b; world w { export f: async func(); }")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("async functions are not supported"),
+        "{error}"
+    );
 }
 
 #[test]

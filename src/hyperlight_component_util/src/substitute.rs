@@ -99,6 +99,8 @@ where
             ),
             Value::Own(h) => Value::Own(self.handleable_(h)?),
             Value::Borrow(h) => Value::Borrow(self.handleable_(h)?),
+            Value::Stream(vt) => Value::Stream(Box::new(self.value_option(vt)?)),
+            Value::Future(vt) => Value::Future(Box::new(self.value_option(vt)?)),
             Value::Var(tv, vt) => Value::Var(
                 tv.as_ref().and_then(|tv| match self.var(tv) {
                     Ok(Some(Defined::Handleable(Handleable::Var(tv)))) => Some(tv),
@@ -133,6 +135,7 @@ where
 
     fn func(&self, ft: &Func<'a>) -> Result<Func<'a>, Self::Error> {
         Ok(Func {
+            async_: ft.async_,
             params: self.params(&ft.params)?,
             result: self.result(&ft.result)?,
         })
@@ -469,6 +472,43 @@ impl<'c, 'p, 'a> Innerize<'c, 'p, 'a> {
             ctx,
             outer_boundary,
         }
+    }
+}
+
+/// An outer shift substitution moves a type from an ancestor context
+/// into a context `by` levels inside it. Free variables count outer
+/// contexts from the context that holds the type, so their outer
+/// indices grow by `by`.
+pub struct OuterShift {
+    /// How many contexts inward the type moves
+    by: u32,
+}
+impl<'a> Shiftable<'a> for OuterShift {
+    type Inner = Self;
+    fn shifted<'b>(&'b self) -> Shifted<'b, Self::Inner> {
+        Shifted::new(self)
+    }
+}
+impl<'a> Substitution<'a> for OuterShift {
+    type Error = Void;
+    fn subst_bvar(&self, _i: u32) -> Result<Option<Defined<'a>>, Self::Error> {
+        Ok(None)
+    }
+    fn subst_evar(&self, o: u32, i: u32) -> Result<Option<Defined<'a>>, Self::Error> {
+        Ok(Some(Defined::Handleable(Handleable::Var(Tyvar::Free(
+            FreeTyvar::E(o + self.by, i),
+        )))))
+    }
+    fn subst_uvar(&self, o: u32, i: u32) -> Result<Option<Defined<'a>>, Self::Error> {
+        Ok(Some(Defined::Handleable(Handleable::Var(Tyvar::Free(
+            FreeTyvar::U(o + self.by, i),
+        )))))
+    }
+}
+impl OuterShift {
+    /// Creates a substitution that moves a type `by` contexts inward.
+    pub fn new(by: u32) -> Self {
+        OuterShift { by }
     }
 }
 

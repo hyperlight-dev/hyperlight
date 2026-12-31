@@ -17,7 +17,7 @@ use super::function_types::{FunctionCallResult, Value, ValueType, Values, smallv
 use super::guest_error::{ErrorCode, GuestError};
 use super::guest_log_data::GuestLogData;
 use super::guest_log_level::LogLevel;
-use super::wire::WireValue;
+use super::wire::{TransferList, WireValue};
 use crate::stream::{DEFAULT_WINDOW, Mux, Side, StreamId, Transfer};
 use crate::transport::{ExternalValues, MsgHeader, MsgKind, PendingMessage};
 
@@ -166,6 +166,7 @@ fn value_tags() {
             }),
             9,
         ),
+        (WireValue::StreamReaders(TransferList::Borrowed(&[])), 10),
     ];
     for (value, tag) in cases {
         let what = alloc::format!("{value:?}");
@@ -187,6 +188,7 @@ fn return_type_tags() {
         ValueType::VecBytes,
         ValueType::ByteChunks,
         ValueType::StreamReader,
+        ValueType::StreamReaders,
     ];
     for (tag, value) in types.into_iter().enumerate() {
         let what = alloc::format!("ValueType::{value:?}");

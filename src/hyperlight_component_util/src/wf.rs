@@ -113,8 +113,11 @@ pub enum Error<'a> {
     DuplicateExternName(&'a str, bool),
     /// A value type owns or borrows a type that is not a resource type
     NotAResource(subtype::Error<'a>),
-    /// A borrow type exists somewhere other than a function parameter
+    /// A borrow type exists somewhere other than a function
+    /// parameter, or in a future or stream payload
     BorrowOutsideParam,
+    /// A resource constructor is an async function
+    AsyncConstructor(&'a str),
 }
 
 fn error_if_duplicates_by<T, U: Eq + std::hash::Hash, E>(
@@ -212,9 +215,18 @@ impl<'p, 'a> Ctx<'p, 'a> {
                     Err(Error::BorrowOutsideParam)
                 }
             }
+            // A payload outlives the call that passes it, so it cannot
+            // hold borrows.
+            Value::Stream(vt) | Value::Future(vt) => {
+                let p_ = ValueTypePosition {
+                    is_param: false,
+                    ..p_
+                };
+                self.wf_value_option(p_, vt)
+            }
             Value::Var(tv, vt) => tv
                 .as_ref()
-                .map(|tv| self.wf_type_bound(p.dtp, self.var_bound(tv)))
+                .map(|tv| self.wf_type_bound(p.dtp, &self.var_bound(tv)))
                 .unwrap_or(Ok(()))
                 .and(self.wf_value(p.not_anon_export(), vt)),
         }
@@ -271,7 +283,7 @@ impl<'p, 'a> Ctx<'p, 'a> {
         ht: &'r Handleable,
     ) -> Result<(), Error<'a>> {
         match ht {
-            Handleable::Var(tv) => self.wf_type_bound(p, self.var_bound(tv)),
+            Handleable::Var(tv) => self.wf_type_bound(p, &self.var_bound(tv)),
             Handleable::Resource(rid) => {
                 if p.is_export {
                     Err(Error::BareResourceExport)
@@ -314,6 +326,13 @@ impl<'p, 'a> Ctx<'p, 'a> {
         p: DefinedTypePosition,
         ed: &'r ExternDecl<'a>,
     ) -> Result<(), Error<'a>> {
+        if let ExternDesc::Func(ft) = &ed.desc
+            && ft.async_
+            && ed.kebab_name.starts_with("[constructor]")
+        {
+            return Err(Error::AsyncConstructor(ed.kebab_name));
+        }
+
         self.wf_extern_desc(p, &ed.desc)
     }
     fn wf_instance<'r>(

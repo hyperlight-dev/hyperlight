@@ -30,37 +30,46 @@ impl<'p, 'a> Ctx<'p, 'a> {
         // unwrap because failure is an internal invariant violation
         &self.parents().nth(o as usize).unwrap().evars[i as usize]
     }
-    /// Find a bound for the given free tyvar. Panics if given a
-    /// TV_bound; by the time you call this, you should have used
-    /// bound_to_[e/u]var.
-    pub fn var_bound<'c>(&'c self, tv: &Tyvar) -> &'c TypeBound<'a> {
-        match tv {
+    /// Find a bound for the given free tyvar, relative to this
+    /// context. Panics if given a TV_bound; by the time you call this,
+    /// you should have used bound_to_[e/u]var.
+    pub fn var_bound(&self, tv: &Tyvar) -> TypeBound<'a> {
+        let (o, bound) = match tv {
             Tyvar::Bound(_) => panic!("Requested bound for Bound tyvar"),
-            Tyvar::Free(FreeTyvar::U(o, i)) => &self.lookup_uvar(*o, *i).0.bound,
-            Tyvar::Free(FreeTyvar::E(o, i)) => &self.lookup_evar(*o, *i).0.bound,
-        }
+            Tyvar::Free(FreeTyvar::U(o, i)) => (*o, &self.lookup_uvar(*o, *i).0.bound),
+            Tyvar::Free(FreeTyvar::E(o, i)) => (*o, &self.lookup_evar(*o, *i).0.bound),
+        };
+
+        substitute::OuterShift::new(o).type_bound(bound).not_void()
     }
     /// Try really hard to resolve a tyvar to a definite type or a
-    /// descriptive bound.
+    /// descriptive bound, relative to this context.
     pub fn resolve_tyvar<'c>(&'c self, v: &Tyvar) -> ResolvedTyvar<'a> {
-        let check_deftype = |dt: &Defined<'a>| match dt {
-            Defined::Handleable(Handleable::Var(v_)) => self.resolve_tyvar(v_),
-            _ => ResolvedTyvar::Definite(dt.clone()),
+        // A bound or definition stored `o` contexts up is relative to
+        // that context. Shift it to this context before resolving it.
+        let check_deftype = |o: u32, dt: &Defined<'a>| {
+            let dt = substitute::OuterShift::new(o).defined(dt).not_void();
+
+            match dt {
+                Defined::Handleable(Handleable::Var(v_)) => self.resolve_tyvar(&v_),
+                dt => ResolvedTyvar::Definite(dt),
+            }
         };
+
         match *v {
             Tyvar::Bound(i) => ResolvedTyvar::Bound(i),
             Tyvar::Free(FreeTyvar::E(o, i)) => {
                 let (tv, def) = self.lookup_evar(o, i);
                 match (&tv.bound, def) {
-                    (TypeBound::Eq(dt), _) => check_deftype(dt),
-                    (_, Some(dt)) => check_deftype(dt),
+                    (TypeBound::Eq(dt), _) => check_deftype(o, dt),
+                    (_, Some(dt)) => check_deftype(o, dt),
                     (tb, _) => ResolvedTyvar::E(o, i, tb.clone()),
                 }
             }
             Tyvar::Free(FreeTyvar::U(o, i)) => {
                 let (tv, _) = self.lookup_uvar(o, i);
                 match &tv.bound {
-                    TypeBound::Eq(dt) => check_deftype(dt),
+                    TypeBound::Eq(dt) => check_deftype(o, dt),
                     tb => ResolvedTyvar::U(o, i, tb.clone()),
                 }
             }

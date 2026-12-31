@@ -442,19 +442,21 @@ mod wit_test {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use hyperlight_common::access::SyncHandle;
     use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
     use hyperlight_host::func::ValueTuple;
     use hyperlight_host::sandbox::Callable;
-    use hyperlight_host::{HostFunctions, HyperlightError};
+    use hyperlight_host::{HostFunctions, HyperlightError, SandboxBuilder};
     use proptest::prelude::*;
 
     use crate::bindings::test::wit::{
-        Failable, Roundtrip, TestExports, TestHostResource, roundtrip,
+        Failable, Roundtrip, TestExports, TestHostResource, TestImports, roundtrip,
     };
     #[allow(deprecated)]
     use crate::{
-        GuestBinary, UninitializedSandbox, c_simple_guest_as_pathbuf, sb, sb_from_guest,
-        simple_guest_as_pathbuf,
+        GuestBinary, Host, Negative, Sandbox, SyncOrAsync, TestSandbox, UninitializedSandbox,
+        c_simple_guest_as_pathbuf, register_host_functions, sb, sb_from_guest,
+        simple_guest_as_pathbuf, wit_guest_as_pathbuf,
     };
 
     #[test]
@@ -467,14 +469,18 @@ mod wit_test {
                 .unwrap(),
             "before snapshot"
         );
-        let snapshot = source.sb.snapshot().unwrap();
+        let snapshot = source.sb.with_sync(|sb| sb.snapshot().unwrap());
 
         let mut rust_target = sb_from_guest(simple_guest_as_pathbuf());
         assert_eq!(
-            rust_target.sb.call::<i32>("AddToStatic", 17i32).unwrap(),
+            rust_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("AddToStatic", 17i32).unwrap()),
             17
         );
-        rust_target.sb.restore(snapshot.clone()).unwrap();
+        rust_target
+            .sb
+            .with_sync(|sb| sb.restore(snapshot.clone()).unwrap());
         assert_eq!(
             rust_target
                 .roundtrip()
@@ -483,7 +489,7 @@ mod wit_test {
             "restored over Rust"
         );
         assert!(matches!(
-            rust_target.sb.call::<i32>("GetStatic", ()),
+            rust_target.sb.with_sync(|sb| sb.call::<i32>("GetStatic", ())),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -492,10 +498,12 @@ mod wit_test {
 
         let mut c_target = sb_from_guest(c_simple_guest_as_pathbuf());
         assert_eq!(
-            c_target.sb.call::<i32>("StackAllocate", 256i32).unwrap(),
+            c_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 256i32).unwrap()),
             256
         );
-        c_target.sb.restore(snapshot).unwrap();
+        c_target.sb.with_sync(|sb| sb.restore(snapshot).unwrap());
         assert_eq!(
             c_target
                 .roundtrip()
@@ -504,7 +512,7 @@ mod wit_test {
             "restored over C"
         );
         assert!(matches!(
-            c_target.sb.call::<i32>("StackAllocate", 512i32),
+            c_target.sb.with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32)),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -531,8 +539,15 @@ mod wit_test {
                 .unwrap(),
             "WIT before Rust"
         );
-        rust_target.sb.restore(rust_snapshot).unwrap();
-        assert_eq!(rust_target.sb.call::<i32>("GetStatic", ()).unwrap(), 42);
+        rust_target
+            .sb
+            .with_sync(|sb| sb.restore(rust_snapshot).unwrap());
+        assert_eq!(
+            rust_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("GetStatic", ()).unwrap()),
+            42
+        );
 
         let mut c_source =
             UninitializedSandbox::new(GuestBinary::FilePath(c_simple_guest_as_pathbuf()), None)
@@ -550,9 +565,11 @@ mod wit_test {
                 .unwrap(),
             "WIT before C"
         );
-        c_target.sb.restore(c_snapshot).unwrap();
+        c_target.sb.with_sync(|sb| sb.restore(c_snapshot).unwrap());
         assert_eq!(
-            c_target.sb.call::<i32>("StackAllocate", 512i32).unwrap(),
+            c_target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32).unwrap()),
             512
         );
     }
@@ -576,22 +593,32 @@ mod wit_test {
                 .unwrap(),
             "WIT source"
         );
-        let wit_snapshot = wit_source.sb.snapshot().unwrap();
+        let wit_snapshot = wit_source.sb.with_sync(|sb| sb.snapshot().unwrap());
 
         let mut target = sb_from_guest(c_simple_guest_as_pathbuf());
-        assert_eq!(target.sb.call::<i32>("StackAllocate", 256i32).unwrap(), 256);
+        assert_eq!(
+            target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("StackAllocate", 256i32).unwrap()),
+            256
+        );
 
-        target.sb.restore(rust_snapshot).unwrap();
-        assert_eq!(target.sb.call::<i32>("GetStatic", ()).unwrap(), 42);
+        target.sb.with_sync(|sb| sb.restore(rust_snapshot).unwrap());
+        assert_eq!(
+            target
+                .sb
+                .with_sync(|sb| sb.call::<i32>("GetStatic", ()).unwrap()),
+            42
+        );
         assert!(matches!(
-            target.sb.call::<i32>("StackAllocate", 512i32),
+            target.sb.with_sync(|sb| sb.call::<i32>("StackAllocate", 512i32)),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
             )) if name == "StackAllocate"
         ));
 
-        target.sb.restore(wit_snapshot).unwrap();
+        target.sb.with_sync(|sb| sb.restore(wit_snapshot).unwrap());
         assert_eq!(
             target
                 .roundtrip()
@@ -600,7 +627,7 @@ mod wit_test {
             "WIT restored"
         );
         assert!(matches!(
-            target.sb.call::<i32>("GetStatic", ()),
+            target.sb.with_sync(|sb| sb.call::<i32>("GetStatic", ())),
             Err(HyperlightError::GuestError(
                 ErrorCode::GuestFunctionNotFound,
                 name
@@ -611,11 +638,15 @@ mod wit_test {
     #[test]
     fn host_rejects_an_invalid_char_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
-        crate::char_array_bindings::register_host_functions(
-            &mut target.sb,
-            crate::CharArrayHost::default(),
-        )
-        .unwrap();
+        target
+            .sb
+            .with_sync(|sb| {
+                crate::char_array_bindings::register_host_functions(
+                    sb,
+                    crate::CharArrayHost::default(),
+                )
+            })
+            .unwrap();
 
         // `FuzzHostFunc` forwards raw bytes that the bindings cannot produce.
         for (function, prefix) in [
@@ -632,9 +663,9 @@ mod wit_test {
             for invalid in [0xD800u32, 0xDFFF, 0x110000, u32::MAX] {
                 let mut bytes = prefix.clone();
                 bytes.extend(invalid.to_le_bytes());
-                let result = target
-                    .sb
-                    .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes));
+                let result = target.sb.with_sync(|sb| {
+                    sb.call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), bytes))
+                });
                 assert!(matches!(
                     result,
                     Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -647,7 +678,12 @@ mod wit_test {
                 assert_eq!(
                     target
                         .sb
-                        .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), valid.clone()),)
+                        .with_sync(|sb| {
+                            sb.call::<Vec<u8>>(
+                                "FuzzHostFunc",
+                                (function.to_string(), valid.clone()),
+                            )
+                        })
                         .unwrap(),
                     valid
                 );
@@ -658,19 +694,25 @@ mod wit_test {
     #[test]
     fn host_roundtrips_an_empty_fixed_array() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
-        crate::char_array_bindings::register_host_functions(
-            &mut target.sb,
-            crate::CharArrayHost::default(),
-        )
-        .unwrap();
+        target
+            .sb
+            .with_sync(|sb| {
+                crate::char_array_bindings::register_host_functions(
+                    sb,
+                    crate::CharArrayHost::default(),
+                )
+            })
+            .unwrap();
 
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>(
-                    "FuzzHostFunc",
-                    ("roundtrip-empty".to_string(), Vec::<u8>::new()),
-                )
+                .with_sync(|sb| {
+                    sb.call::<Vec<u8>>(
+                        "FuzzHostFunc",
+                        ("roundtrip-empty".to_string(), Vec::<u8>::new()),
+                    )
+                })
                 .unwrap(),
             Vec::<u8>::new()
         );
@@ -682,23 +724,29 @@ mod wit_test {
             let drops = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
             let drop_counts = || drops.each_ref().map(|count| count.load(Relaxed));
             let mut target = sb_from_guest(simple_guest_as_pathbuf());
-            crate::char_array_bindings::register_host_functions(
-                &mut target.sb,
-                crate::CharArrayHost {
-                    drops: drops.clone(),
-                    next_resource: 0,
-                },
-            )
-            .unwrap();
+            target
+                .sb
+                .with_sync(|sb| {
+                    crate::char_array_bindings::register_host_functions(
+                        sb,
+                        crate::CharArrayHost {
+                            drops: drops.clone(),
+                            next_resource: 0,
+                        },
+                    )
+                })
+                .unwrap();
 
             let mut bytes = Vec::new();
             for index in 0..2 {
                 let handle = target
                     .sb
-                    .call::<Vec<u8>>(
-                        "FuzzHostFunc",
-                        "test:char-array/resources#[constructor]tracked".to_string(),
-                    )
+                    .with_sync(|sb| {
+                        sb.call::<Vec<u8>>(
+                            "FuzzHostFunc",
+                            "test:char-array/resources#[constructor]tracked".to_string(),
+                        )
+                    })
                     .unwrap();
                 bytes.extend(handle);
                 let scalar = if invalid_index == Some(index) {
@@ -710,10 +758,12 @@ mod wit_test {
             }
             assert_eq!(drop_counts(), [0, 0]);
 
-            let result = target.sb.call::<Vec<u8>>(
-                "FuzzHostFunc",
-                ("test:char-array/resources#consume".to_string(), bytes),
-            );
+            let result = target.sb.with_sync(|sb| {
+                sb.call::<Vec<u8>>(
+                    "FuzzHostFunc",
+                    ("test:char-array/resources#consume".to_string(), bytes),
+                )
+            });
             if invalid_index.is_some() {
                 assert!(matches!(
                     result,
@@ -745,13 +795,15 @@ mod wit_test {
         let handle = u32::MAX.to_le_bytes().to_vec();
         let err = target
             .sb
-            .call::<Vec<u8>>(
-                "FuzzHostFunc",
-                (
-                    "test:wit/host-resource#[resource-drop]testresource".to_string(),
-                    handle,
-                ),
-            )
+            .with_sync(|sb| {
+                sb.call::<Vec<u8>>(
+                    "FuzzHostFunc",
+                    (
+                        "test:wit/host-resource#[resource-drop]testresource".to_string(),
+                        handle,
+                    ),
+                )
+            })
             .unwrap_err();
 
         assert!(matches!(
@@ -765,10 +817,12 @@ mod wit_test {
     fn host_rejects_a_truncated_value_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            ("test:wit/roundtrip#roundtrip-u32".to_string(), vec![1u8, 2]),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                ("test:wit/roundtrip#roundtrip-u32".to_string(), vec![1u8, 2]),
+            )
+        });
         assert!(matches!(
             result,
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -780,13 +834,35 @@ mod wit_test {
     fn host_rejects_a_string_longer_than_its_buffer() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (
-                "test:wit/roundtrip#roundtrip-string".to_string(),
-                vec![5, 0, 0, 0, b'a'],
-            ),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/roundtrip#roundtrip-string".to_string(),
+                    vec![5, 0, 0, 0, b'a'],
+                ),
+            )
+        });
+        assert!(matches!(
+            result,
+            Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
+                if message == "truncated value"
+        ));
+    }
+
+    #[test]
+    fn host_rejects_a_byte_list_longer_than_its_buffer() {
+        let mut target = sb_from_guest(simple_guest_as_pathbuf());
+
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/roundtrip#roundtrip-list".to_string(),
+                    u32::MAX.to_le_bytes().to_vec(),
+                ),
+            )
+        });
         assert!(matches!(
             result,
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -798,13 +874,15 @@ mod wit_test {
     fn host_rejects_invalid_utf8_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (
-                "test:wit/roundtrip#roundtrip-string".to_string(),
-                vec![1u8, 0, 0, 0, 0xff],
-            ),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/roundtrip#roundtrip-string".to_string(),
+                    vec![1u8, 0, 0, 0, 0xff],
+                ),
+            )
+        });
         assert!(matches!(
             result,
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -816,13 +894,15 @@ mod wit_test {
     fn host_rejects_an_unknown_enum_case_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (
-                "test:wit/roundtrip#roundtrip-enum".to_string(),
-                3u32.to_le_bytes().to_vec(),
-            ),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/roundtrip#roundtrip-enum".to_string(),
+                    3u32.to_le_bytes().to_vec(),
+                ),
+            )
+        });
         assert!(matches!(
             result,
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -835,10 +915,12 @@ mod wit_test {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
         let function = "test:wit/roundtrip#roundtrip-variant";
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (function.to_string(), 4u32.to_le_bytes().to_vec()),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (function.to_string(), 4u32.to_le_bytes().to_vec()),
+            )
+        });
 
         assert!(matches!(
             result,
@@ -850,7 +932,9 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .with_sync(|sb| {
+                    sb.call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                })
                 .unwrap(),
             variant_a
         );
@@ -861,9 +945,9 @@ mod wit_test {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
         let function = "test:wit/roundtrip#roundtrip-variant";
 
-        let result = target
-            .sb
-            .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), vec![0u8; 3]));
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), vec![0u8; 3]))
+        });
 
         assert!(matches!(
             result,
@@ -875,7 +959,9 @@ mod wit_test {
         assert_eq!(
             target
                 .sb
-                .call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                .with_sync(|sb| {
+                    sb.call::<Vec<u8>>("FuzzHostFunc", (function.to_string(), variant_a.clone()))
+                })
                 .unwrap(),
             variant_a
         );
@@ -885,13 +971,15 @@ mod wit_test {
     fn host_rejects_an_invalid_owned_handle_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (
-                "test:wit/host-resource#return-own".to_string(),
-                99u32.to_le_bytes().to_vec(),
-            ),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/host-resource#return-own".to_string(),
+                    99u32.to_le_bytes().to_vec(),
+                ),
+            )
+        });
         assert!(matches!(
             result,
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -903,14 +991,16 @@ mod wit_test {
     fn host_rejects_an_invalid_borrowed_handle_from_the_guest() {
         let mut target = sb_from_guest(simple_guest_as_pathbuf());
 
-        let result = target.sb.call::<Vec<u8>>(
-            "FuzzHostFunc",
-            (
-                "test:wit/host-resource#[method]testresource.append-char".to_string(),
-                99u32.to_le_bytes().to_vec(),
-                u32::from('a').to_le_bytes().to_vec(),
-            ),
-        );
+        let result = target.sb.with_sync(|sb| {
+            sb.call::<Vec<u8>>(
+                "FuzzHostFunc",
+                (
+                    "test:wit/host-resource#[method]testresource.append-char".to_string(),
+                    99u32.to_le_bytes().to_vec(),
+                    u32::from('a').to_le_bytes().to_vec(),
+                ),
+            )
+        });
         assert!(matches!(
             result,
             Err(HyperlightError::GuestError(ErrorCode::HostFunctionError, message))
@@ -1015,7 +1105,7 @@ mod wit_test {
                 .unwrap();
             let rt = bindings::register_host_functions(&mut sb, Host).unwrap();
             let mut target = bindings::TestSandbox {
-                sb: ReadAfterRejectedConsume(sb),
+                sb: bindings::SyncOrAsync::Sync(ReadAfterRejectedConsume(sb)),
                 rt,
             };
 
@@ -1043,7 +1133,7 @@ mod wit_test {
             crate::bindings::register_host_functions(&mut HostFunctions::empty(), crate::Host {})
                 .unwrap();
         let mut target = crate::TestSandbox {
-            sb: ReplyWith(5u32.to_le_bytes().to_vec()),
+            sb: crate::SyncOrAsync::Sync(ReplyWith(5u32.to_le_bytes().to_vec())),
             rt,
         };
 
@@ -1055,6 +1145,198 @@ mod wit_test {
             err.downcast_ref::<HyperlightError>(),
             Some(HyperlightError::Error(message)) if message == "truncated value"
         ));
+    }
+
+    /// Malformed values that hold a resource before the byte that they lack.
+    ///
+    /// The glue takes the resource out of the table, then drops it. A destructor can lock the
+    /// table, for example to write a future of a resource that crossed.
+    mod truncated_after_a_resource {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use hyperlight_common::component::Negative;
+        use hyperlight_host::Sandbox;
+
+        use super::{
+            Callable, HostFunctions, ReplyWith, SandboxBuilder, ValueTuple, simple_guest_as_pathbuf,
+        };
+
+        mod bindings {
+            hyperlight_component_macro::host_bindgen!(
+                inline: r#"
+                    package test:truncated;
+
+                    world test {
+                        import resources;
+                        export guest;
+                    }
+
+                    interface resources {
+                        resource item;
+                        consume: func(x: tuple<item, bool>);
+                    }
+
+                    interface guest {
+                        use resources.{item};
+                        swap: func(x: item) -> tuple<item, bool>;
+                    }
+                "#
+            );
+        }
+
+        use bindings::test::truncated::{Guest, Resources, TestExports, TestImports, resources};
+
+        /// Sends whether its table is unlocked when it drops.
+        struct Item {
+            table: Arc<Mutex<bindings::TestResources<Host>>>,
+            unlocked: mpsc::Sender<bool>,
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                self.unlocked.send(self.table.try_lock().is_ok()).unwrap();
+            }
+        }
+
+        struct Host;
+
+        #[allow(refining_impl_trait)]
+        impl TestImports<Negative> for Host {
+            type Resources = Self;
+
+            fn resources(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl resources::Item<Negative> for Host {
+            type T = Item;
+        }
+
+        impl Resources<Negative> for Host {
+            fn consume(&mut self, _x: (Item, bool)) {}
+        }
+
+        /// Stands in for a guest that passes its argument, a handle, to `consume`.
+        struct ConsumeHandle(Sandbox);
+
+        impl Callable for ConsumeHandle {
+            fn call<Output: ValueTuple>(
+                &mut self,
+                _func_name: &str,
+                args: impl ValueTuple,
+            ) -> hyperlight_host::Result<Output> {
+                let (handle,) = <(Vec<u8>,)>::from_value(args.into_value())?;
+                let name = "test:truncated/resources#consume".to_string();
+
+                self.0.call("FuzzHostFunc", (name, handle))
+            }
+        }
+
+        #[test]
+        fn argument_drops_its_resource_with_the_table_unlocked() {
+            let mut sb = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .build()
+                .unwrap();
+            let table = bindings::register_host_functions(&mut sb, Host).unwrap();
+            let mut target = bindings::TestSandbox::new(ConsumeHandle(sb), table.clone());
+            let (unlocked, receiver) = mpsc::channel();
+
+            assert!(target.guest().swap(Item { table, unlocked }).is_err());
+            assert_eq!(receiver.try_recv(), Ok(true));
+        }
+
+        #[test]
+        fn result_drops_its_resource_with_the_table_unlocked() {
+            let table =
+                bindings::register_host_functions(&mut HostFunctions::empty(), Host).unwrap();
+            let first_handle = ReplyWith(0u32.to_le_bytes().to_vec());
+            let mut target = bindings::TestSandbox::new(first_handle, table.clone());
+            let (unlocked, receiver) = mpsc::channel();
+
+            assert!(target.guest().swap(Item { table, unlocked }).is_err());
+            assert_eq!(receiver.try_recv(), Ok(true));
+        }
+    }
+
+    /// Two resources in one value. The glue locks the table once for each of them.
+    mod two_resources {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use hyperlight_common::component::Negative;
+
+        use super::{Callable, HostFunctions, ValueTuple};
+
+        mod bindings {
+            hyperlight_component_macro::host_bindgen!(
+                inline: r#"
+                    package test:two-resources;
+
+                    world test {
+                        import resources;
+                        export guest;
+                    }
+
+                    interface resources {
+                        resource item;
+                    }
+
+                    interface guest {
+                        use resources.{item};
+                        echo: func(x: tuple<item, item>) -> tuple<item, item>;
+                    }
+                "#
+            );
+        }
+
+        use bindings::test::two_resources::{
+            Guest, Resources, TestExports, TestImports, resources,
+        };
+
+        struct Host;
+
+        #[allow(refining_impl_trait)]
+        impl TestImports<Negative> for Host {
+            type Resources = Self;
+
+            fn resources(&mut self) -> &mut Self {
+                self
+            }
+        }
+
+        impl resources::Item<Negative> for Host {
+            type T = u32;
+        }
+
+        impl Resources<Negative> for Host {}
+
+        /// Stands in for a guest that returns its argument.
+        struct Echo;
+
+        impl Callable for Echo {
+            fn call<Output: ValueTuple>(
+                &mut self,
+                _func_name: &str,
+                args: impl ValueTuple,
+            ) -> hyperlight_host::Result<Output> {
+                Ok(Output::from_value(args.into_value())?)
+            }
+        }
+
+        #[test]
+        fn cross_in_one_value() {
+            let table =
+                bindings::register_host_functions(&mut HostFunctions::empty(), Host).unwrap();
+            let mut target = bindings::TestSandbox::new(Echo, table);
+            let (sender, receiver) = mpsc::channel();
+
+            // A second lock hangs the thread that holds the first one.
+            thread::spawn(move || sender.send(target.guest().echo((1, 2)).unwrap()));
+
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok((1, 2)));
+        }
     }
 
     prop_compose! {
@@ -1280,6 +1562,88 @@ mod wit_test {
         drop(sb);
         drop(guard);
     }
+
+    /// The wrapper marshals into a table that the host functions do not use, so the guest drops
+    /// a handle that the host does not know.
+    #[test]
+    fn a_failed_resource_drop_poisons_the_sandbox() {
+        let guard = crate::SERIALIZE_TEST_RESOURCE_TESTS.lock();
+        crate::HAS_BEEN_DROPPED.store(false, Relaxed);
+
+        let mut funcs = HostFunctions::default();
+        register_host_functions(&mut funcs, Host {}).unwrap();
+        let sandbox = SandboxBuilder::from_file(wit_guest_as_pathbuf())
+            .host_functions(funcs)
+            .build()
+            .unwrap();
+        let other_rt = register_host_functions(&mut HostFunctions::default(), Host {}).unwrap();
+        let mut sb = TestSandbox::new(sandbox, other_rt);
+
+        let r = crate::TestResource::new("strabc".to_string(), 'c');
+        let err = sb.test_host_resource().test_drops_own(r).unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Posted host function test:wit/host-resource#[resource-drop]testresource failed: invalid resource handle"),
+            "{msg}"
+        );
+        assert!(sb.sb.with_sync(|sb| sb.status().is_poisoned()));
+
+        drop(sb);
+        drop(guard);
+    }
+
+    #[test]
+    fn wrapper_new_and_into_parts_keep_the_resource_table() {
+        let guard = crate::SERIALIZE_TEST_RESOURCE_TESTS.lock();
+        crate::HAS_BEEN_DROPPED.store(false, Relaxed);
+
+        {
+            let mut funcs = HostFunctions::default();
+            let rt = register_host_functions(&mut funcs, Host {}).unwrap();
+            let sandbox = SandboxBuilder::from_file(wit_guest_as_pathbuf())
+                .host_functions(funcs)
+                .build()
+                .unwrap();
+            let mut sb = TestSandbox::new(sandbox, rt);
+            let inst = sb.test_host_resource();
+            let r = inst.test_makes().unwrap();
+            inst.test_accepts_borrow(&r).unwrap();
+
+            let (sandbox, rt) = sb.into_parts();
+            let mut sb = TestSandbox::new(sandbox, rt);
+            let inst = sb.test_host_resource();
+            inst.test_accepts_own(r).unwrap();
+            inst.test_returns().unwrap();
+        }
+
+        assert!(crate::HAS_BEEN_DROPPED.load(Relaxed));
+        drop(guard);
+    }
+
+    /// The imports trait is the only bound that code over any imports needs.
+    #[test]
+    fn exports_are_callable_with_any_imports() {
+        fn roundtrip<I: TestImports<Negative>, S: Callable>(
+            sb: &mut TestSandbox<I, S>,
+        ) -> anyhow::Result<bool> {
+            sb.roundtrip().roundtrip_bool(true)
+        }
+
+        assert!(roundtrip(&mut sb()).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "into_parts cannot take apart the wrapper that a drive lends")]
+    fn into_parts_panics_on_a_lent_wrapper() {
+        let rt = register_host_functions(&mut HostFunctions::default(), Host {}).unwrap();
+        let lent: TestSandbox<Host, Sandbox> = TestSandbox {
+            sb: SyncOrAsync::Async(SyncHandle::new()),
+            rt,
+        };
+
+        lent.into_parts();
+    }
 }
 
 mod pick_world_bindings {
@@ -1384,7 +1748,7 @@ mod bindgen_test_cases {
     }
 
     #[allow(refining_impl_trait)]
-    impl<I: test::bindgen_test_cases::BindgenTestCasesImports<Negative> + Send>
+    impl<I: test::bindgen_test_cases::BindgenTestCasesImports<Negative>>
         test::bindgen_test_cases::BindgenTestCasesExports<Positive, I> for ExportHost
     {
         type Executor = Self;
@@ -1432,6 +1796,220 @@ mod inline_bindgen_test {
         };
         assert_eq!(result.value, "inline");
     }
+}
+
+mod alias_used_across_interfaces {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:alias-use;
+
+            interface t {
+                record p {
+                    x: u32,
+                }
+
+                type q = p;
+            }
+
+            interface h {
+                use t.{q};
+
+                f: func(x: q) -> q;
+            }
+
+            world w {
+                import h;
+                export h;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod one_element_tuples {
+    use super::Negative;
+
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:one-element-tuple;
+
+            interface single {
+                f: func(x: tuple<u16>) -> tuple<u16>;
+            }
+
+            world w {
+                import single;
+                export single;
+            }
+        "#,
+        world: "w",
+    });
+
+    #[allow(dead_code)]
+    struct Host;
+
+    impl test::one_element_tuple::Single<Negative> for Host {
+        fn f(&mut self, x: (u16,)) -> (u16,) {
+            x
+        }
+    }
+}
+
+mod params_named_like_generated_locals {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:param-names;
+
+            interface types {
+                record r {
+                    x: u32,
+                }
+
+                variant v {
+                    a(u32),
+                    b,
+                }
+
+                flags f {
+                    a,
+                }
+
+                resource res;
+            }
+
+            interface names {
+                use types.{r, v, f, res};
+
+                record-b: func(b: r);
+                variant-n: func(n: v);
+                flags-bytes: func(bytes: f);
+                string-n: func(n: string);
+                list-n: func(n: list<u32>);
+                list-cursor: func(cursor: list<u32>);
+                list-i: func(i: list<u32>);
+                fix-list-cursor: func(cursor: list<u32, 2>);
+                option-n: func(n: option<u32>);
+                result-i: func(i: result<u32>);
+                own-i: func(i: res);
+                borrow-i: func(i: borrow<res>);
+                own-rts: func(rts: u32, i: res);
+                borrow-rts: func(rts: u32, i: borrow<res>);
+                borrow-to-cleanup: func(to-cleanup: u32, i: borrow<res>);
+                u32-captured-rts: func(captured-rts: u32);
+                u32-captured-imports: func(captured-imports: u32);
+                u32-slf: func(slf: u32);
+            }
+
+            world w {
+                import names;
+                export names;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_types {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:world-types;
+
+            world w {
+                record r {
+                    x: u32,
+                }
+
+                variant v {
+                    a(r),
+                    b,
+                }
+
+                enum e {
+                    a,
+                    b,
+                }
+
+                flags f {
+                    a,
+                    b,
+                }
+
+                type t = list<v>;
+
+                import g: func(x: r, y: v, z: e, fl: f, xs: t) -> r;
+                export h: func(x: r, y: v, z: e, fl: f, xs: t) -> r;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_use {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:world-use;
+
+            interface types {
+                record r {
+                    x: u32,
+                }
+            }
+
+            world w {
+                use types.{r};
+
+                import f: func(x: r) -> r;
+                export g: func(x: r) -> r;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod world_level_resources {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:world-resources;
+
+            world w {
+                resource res {
+                    constructor();
+                    get: func() -> u32;
+                }
+
+                import make: func() -> res;
+                export take: func(x: res) -> u32;
+                export give: func() -> res;
+            }
+        "#,
+        world: "w",
+    });
+}
+
+mod borrows_before_owned_resources {
+    hyperlight_component_macro::host_bindgen!({
+        inline: r#"
+            package test:borrow-own;
+
+            interface i {
+                resource res {
+                    constructor();
+                    merge: func(other: res);
+                    attach: func(x: other);
+                }
+
+                resource other;
+
+                list-then-own: func(xs: list<borrow<res>>, x: res);
+                in-one-param: func(x: tuple<borrow<res>, res>);
+            }
+
+            world w {
+                import i;
+            }
+        "#,
+        world: "w",
+    });
 }
 
 mod deeply_nested {

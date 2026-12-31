@@ -240,6 +240,7 @@ message.
 A logical message may span several descriptors or several H2G receive buffers.
 
 A reader value carries its stream ID and consumed byte position inline.
+A reader list carries them for each reader in order.
 Returning a reader to its origin resumes at that position.
 
 The guest reads control data directly when it occupies one segment. It copies
@@ -408,9 +409,11 @@ a synchronous call. Responses can arrive in any order. `Status` reports
 whether the guest needs another turn, not which calls have finished.
 
 A call takes its ID when it joins the outbox. The host skips a call whose
-caller dropped its future before the write. After publication the host
-reserves the ID until it receives the response, even if the caller drops
-its future. It decodes the response and releases the chain in either case.
+caller dropped its future before the write. It never skips a call of
+`host_bindgen!` bindings, whose arguments can own resources. After publication
+the host reserves the ID until it receives the response, even if the caller
+drops its future. It decodes the response and releases the chain in either
+case.
 
 ## Guest calls a host function
 
@@ -485,8 +488,10 @@ error without running it. A `Post` to one fails like other posts.
 
 Dropping the guest future cancels a call that waits in the guest. A sent call
 has no cancel message, so its host function still runs. The guest discards the
-result on arrival, which closes its readers. A host built without `async-calls`
-rejects `AsyncRequest` and poisons the sandbox.
+result on arrival, which closes its readers. A dropped call of `guest_bindgen!`
+bindings always finishes in a task, which releases the resources its result
+owns. A host built without `async-calls` rejects `AsyncRequest` and poisons the
+sandbox.
 
 ## Guest posts a host call
 

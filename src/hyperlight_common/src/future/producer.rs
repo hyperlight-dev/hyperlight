@@ -3,13 +3,14 @@
 
 //! Producer tasks, which resolve a future with the outcome of async work.
 
-use super::{FutureReader, FutureValue, new};
+use super::{FutureReader, new};
 
 /// Create a future that `work` resolves, and return its reader and the task that runs `work`.
 ///
 /// `work`'s outcome ends the future.
 ///
-/// * `Ok` writes the value. A value over [`MAX_VALUE`](super::MAX_VALUE) bytes aborts the future.
+/// * `Ok` writes the value. A crossing value over [`MAX_VALUE`](super::MAX_VALUE) bytes aborts
+///   the future.
 /// * `Err` aborts the future. The reader fails with
 ///   [`StreamError::Aborted`](crate::stream::StreamError::Aborted). The error value is dropped.
 ///
@@ -21,7 +22,7 @@ use super::{FutureReader, FutureValue, new};
 pub fn producer<F, T, E>(work: F) -> (FutureReader<T>, impl Future<Output = ()> + 'static)
 where
     F: Future<Output = Result<T, E>> + 'static,
-    T: FutureValue + 'static,
+    T: 'static,
 {
     let (reader, writer) = new();
 

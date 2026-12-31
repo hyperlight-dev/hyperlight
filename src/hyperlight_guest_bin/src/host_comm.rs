@@ -3,13 +3,21 @@
 
 use alloc::format;
 use alloc::string::ToString;
+#[cfg(feature = "async-calls")]
+use core::pin::Pin;
+#[cfg(feature = "async-calls")]
+use core::task::{Context, Poll, ready};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, Values, smallvec};
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::func::ValueTuple;
 use hyperlight_guest::error::{HyperlightGuestError, Result};
+#[cfg(feature = "async-calls")]
+use hyperlight_guest::task;
 use hyperlight_guest::transport;
+#[cfg(feature = "async-calls")]
+use hyperlight_guest::transport::HostCall;
 
 /// Call a host function returning values of `return_types` in order.
 pub fn call_host_function(
@@ -45,11 +53,71 @@ pub async fn call_host_async<T: ValueTuple>(
     function_name: impl AsRef<str>,
     args: impl ValueTuple,
 ) -> Result<T> {
+    host_return(start_host::<T>(function_name, args).await?)
+}
+
+/// Call a host function like [`call_host_async`], and convert its result with `map`.
+///
+/// If the future drops after its first poll, a task finishes the call, even one that still waits,
+/// and drops the converted result. So resources that the arguments or the result own never leak.
+#[cfg(feature = "async-calls")]
+#[doc(hidden)]
+pub async fn call_host_async_with<T: ValueTuple, R: 'static>(
+    function_name: impl AsRef<str>,
+    args: impl ValueTuple,
+    map: fn(T) -> R,
+) -> Result<R> {
+    let call = Some(start_host::<T>(function_name, args));
+    MappedCall { call, map }.await
+}
+
+/// Start an async call of a host function returning `T`.
+#[cfg(feature = "async-calls")]
+fn start_host<T: ValueTuple>(function_name: impl AsRef<str>, args: impl ValueTuple) -> HostCall {
     let func = function_name.as_ref();
     let params = args.into_value();
 
-    let call = transport::with_ctx(|ctx| ctx.start_host_call(func, params, T::TYPES));
-    host_return(call.await?)
+    transport::with_ctx(|ctx| ctx.start_host_call(func, params, T::TYPES))
+}
+
+/// A host call and the conversion of its result. It moves to a task if it drops first.
+#[cfg(feature = "async-calls")]
+struct MappedCall<T: ValueTuple, R: 'static> {
+    /// The call, until its result arrives.
+    call: Option<HostCall>,
+    map: fn(T) -> R,
+}
+
+#[cfg(feature = "async-calls")]
+impl<T: ValueTuple, R: 'static> Future for MappedCall<T, R> {
+    type Output = Result<R>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(call) = &mut self.call else {
+            panic!("host call polled after its result arrived");
+        };
+
+        let values = ready!(Pin::new(call).poll(cx));
+        self.call = None;
+
+        Poll::Ready(values.and_then(host_return).map(self.map))
+    }
+}
+
+#[cfg(feature = "async-calls")]
+impl<T: ValueTuple, R: 'static> Drop for MappedCall<T, R> {
+    fn drop(&mut self) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+
+        let call = Self {
+            call: Some(call),
+            map: self.map,
+        };
+
+        task::spawn(async move { drop(call.await) });
+    }
 }
 
 /// Convert the values a host function returned to `T`.

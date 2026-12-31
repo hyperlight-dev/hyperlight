@@ -422,8 +422,13 @@ impl<'p, 'a> Ctx<'p, 'a> {
             ComponentDefinedType::FixedLengthList(vt, size) => {
                 Ok(Value::FixList(Box::new(self.elab_value(vt)?), *size))
             }
-            ComponentDefinedType::Future(_) | ComponentDefinedType::Stream(_) => {
-                panic!("async not yet supported")
+            ComponentDefinedType::Stream(vt) => {
+                let vt = vt.map(|vt| self.elab_value(&vt)).transpose()?;
+                Ok(Value::Stream(Box::new(vt)))
+            }
+            ComponentDefinedType::Future(vt) => {
+                let vt = vt.map(|vt| self.elab_value(&vt)).transpose()?;
+                Ok(Value::Future(Box::new(vt)))
             }
             ComponentDefinedType::Map(_, _) => {
                 panic!("map type not yet supported")
@@ -432,10 +437,8 @@ impl<'p, 'a> Ctx<'p, 'a> {
     }
 
     fn elab_func<'c>(&'c mut self, ft: &ComponentFuncType<'a>) -> Result<Func<'a>, Error<'a>> {
-        if ft.async_ {
-            panic!("async not yet supported")
-        }
         Ok(Func {
+            async_: ft.async_,
             params: ft
                 .params
                 .iter()
