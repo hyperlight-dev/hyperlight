@@ -22,6 +22,6 @@ wit-parser = { version = "0.262.0" }
 quote = { version = "1.0.45" }
 proc-macro2 = { version = "1.0.106" }
 syn = { version = "3.0.1" }
-itertools = { version = "0.15.0" }
+itertools = { version = "0.16.0" }
 prettyplease = { version = "0.3.0" }
 tracing = { version = "0.1.44", features = ["log"]}
