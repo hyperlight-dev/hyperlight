@@ -34,6 +34,8 @@ use crate::hypervisor::virtual_machine::{
     HypervisorType, RegisterError, ResetVcpuError, VmError, get_available_hypervisor,
 };
 use crate::mem::mgr::SandboxMemoryManager;
+#[cfg(target_os = "windows")]
+use crate::mem::shared_mem::SharedMemory;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
@@ -148,7 +150,12 @@ impl HyperlightVm {
             initial_debug_stop_pending: false,
         };
         ret.update_snapshot_mapping(snapshot_mem)?;
+        #[cfg(target_os = "windows")]
+        let scratch_size = scratch_mem.mem_size();
         ret.update_scratch_mapping(scratch_mem)?;
+        #[cfg(target_os = "windows")]
+        ret.prefault_scratch(scratch_size, config.get_whp_prefault_bytes())
+            .map_err(VmError::MapMemory)?;
 
         #[cfg(gdb)]
         if ret.gdb_conn.is_some() {

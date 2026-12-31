@@ -42,6 +42,79 @@ fn deprecated_sandbox_paths_stay_public() {
     accepts_finder(None::<legacy::PtRootFinder>);
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn whp_prefault_preserves_guest_and_snapshot_memory() {
+    for budget in [0, 4097, usize::MAX] {
+        let mut sandbox = build_rust_sandbox(|builder| {
+            builder
+                .scratch_size(4 * 1024 * 1024)
+                .whp_prefault_bytes(budget)
+        });
+        sandbox.call::<()>("AllocAndWritePattern", 1024u64).unwrap();
+        let snapshot = sandbox.snapshot().unwrap();
+        let mut restored = SandboxBuilder::from_snapshot(snapshot.clone())
+            .whp_prefault_bytes(budget)
+            .build()
+            .unwrap();
+        let expected: Vec<u8> = (0..1024).map(|i| (i & 0xff) as u8).collect();
+        assert_eq!(
+            restored.call::<Vec<u8>>("ReadPattern", ()).unwrap(),
+            expected
+        );
+        restored.call::<()>("AllocAndWritePattern", 0u64).unwrap();
+        restored.restore(snapshot).unwrap();
+        assert_eq!(
+            restored.call::<Vec<u8>>("ReadPattern", ()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "manual cold-call benchmark, set HL_WHP_PREFAULT_BYTES to compare budgets"]
+fn whp_prefault_cold_start() {
+    use std::time::Instant;
+
+    use hyperlight_host::QueueConfig;
+
+    const MIB: usize = 1024 * 1024;
+    const SIZE: usize = 50 * MIB;
+    let budget = std::env::var_os("HL_WHP_PREFAULT_BYTES")
+        .map(|value| value.into_string().unwrap().parse::<usize>().unwrap())
+        .unwrap_or(256 * MIB);
+    let bytes = vec![0u8; SIZE];
+    let string = String::from_utf8(bytes.clone()).unwrap();
+    let start = Instant::now();
+    let mut sandbox = build_rust_sandbox(|builder| {
+        builder
+            .scratch_size(9 * SIZE)
+            .host_to_guest_queue(QueueConfig {
+                buffer_size: 4 * MIB,
+                pool_pages: (2 * SIZE + 8 * MIB).div_ceil(4096),
+                ..QueueConfig::DEFAULT_HOST_TO_GUEST
+            })
+            .whp_prefault_bytes(budget)
+    });
+    let setup_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut calls_ms = Vec::new();
+    for _ in 0..2 {
+        let call_start = Instant::now();
+        sandbox
+            .call::<()>("LargeParameters", (bytes.clone(), string.clone()))
+            .unwrap();
+        calls_ms.push(call_start.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!(
+        "WHP_PREFAULT_BENCH {}",
+        serde_json::json!({
+            "budget_bytes":budget, "setup_ms":setup_ms,
+            "calls_ms":calls_ms, "total_ms":start.elapsed().as_secs_f64()*1000.0
+        })
+    );
+}
+
 // A host function cannot be interrupted, but we can at least make sure after requesting to interrupt a host call,
 // we don't re-enter the guest again once the host call is done
 #[test]

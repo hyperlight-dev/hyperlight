@@ -26,6 +26,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `host_comm::post_host` or `host_comm::post_host_function`. C guests use
   `hl_post_host_function`. The host runs posts in queue order at the next
   guest notification or halt.
+* `SandboxBuilder::whp_prefault_bytes` opts into bounded scratch pre-population
+  on WHP to reduce cold guest-call latency. It is disabled by default.
 * Add an aarch64 devcontainer image. Both architectures run Hyperlight tests before publication.
 * Add guest libc `getentropy` backed by `RDRAND` on x86-64 and `RNDR` on
   AArch64, with an optional consumer-provided `HostGetEntropy` fallback.
