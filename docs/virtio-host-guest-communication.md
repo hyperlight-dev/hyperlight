@@ -446,6 +446,28 @@ the remaining capacity within the descriptor budget. If reply capacity stays
 unavailable after the backpressure retry, the call returns a guest error
 without publishing the request.
 
+A reply larger than the writable capacity the guest posted is not written.
+The guest call fails with a `HostFunctionError` that starts with `Host response
+exceeds virtqueue capacity` and gives the encoded reply size and the posted
+capacity. For a variable-size return type such as `Vec<u8>` or `String`, the
+guest posts the free upper-tier buffers of the guest-to-host pool, one
+descriptor each. With the default queue settings that is about 44 KiB. A
+fixed-size return type posts only room for its value, at least 256 bytes, so a
+long error message from such a host function is what overflows. In that case
+the error says to shorten the message. If the guest declared a fixed-size type
+and the host function returns something larger, the error says so.
+
+To return larger values, raise `SandboxBuilder::guest_to_host_pool_pages` for
+more buffers, `guest_to_host_queue_size` for more descriptors, and
+`scratch_size` to hold the larger pool. Or return a stream reader (`streams`
+feature) that the guest reads in chunks. A sandbox loaded from a snapshot keeps
+the snapshot's layout, so set these when creating the snapshot. With the
+default 64 descriptors and 4 KiB buffers, a reply tops out near 252 KiB however
+large the pool is. Raising `guest_to_host_buffer_size` alone can lower the
+capacity: a 16 KiB buffer size in the default pool leaves two buffers, 32 KiB
+in all. A guest function result that does not fit the free guest-to-host
+buffers fails the same way with `Guest response exceeds virtqueue capacity`.
+
 The host never retains references into guest scratch. It verifies framing,
 copies control and external data into host owned values, then invokes host
 code.

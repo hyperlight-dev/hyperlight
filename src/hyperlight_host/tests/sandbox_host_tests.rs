@@ -1079,11 +1079,16 @@ fn oversized_host_response_returns_transport_error() {
             .call::<Vec<u8>>("GetOversizedHostVecBytes", ())
             .unwrap_err();
 
-        assert!(matches!(
-            error,
-            HyperlightError::GuestError(_, message)
-                if message == "Host response exceeds virtqueue capacity"
-        ));
+        assert!(
+            matches!(
+                error,
+                HyperlightError::GuestError(_, ref message)
+                    if message.starts_with("Host response exceeds virtqueue capacity")
+                        && message.contains("bytes encoded")
+                        && message.contains("guest_to_host_pool_pages")
+            ),
+            "{error:?}"
+        );
         sandbox.call::<()>("RoundTripHostNoOp", ()).unwrap();
     });
 }
@@ -1105,7 +1110,8 @@ fn oversized_guest_result_returns_guest_error() {
             matches!(
                 &error,
                 HyperlightError::GuestError(ErrorCode::GuestError, message)
-                    if message == "Guest response exceeds virtqueue capacity"
+                    if message.starts_with("Guest response exceeds virtqueue capacity")
+                        && message.contains("bytes encoded")
             ),
             "{error:?}"
         );
@@ -1150,11 +1156,34 @@ fn oversized_fixed_host_error_returns_transport_error() {
         let mut sandbox = sandbox.evolve().unwrap();
 
         let error = sandbox.call::<()>("RoundTripHostNoOp", ()).unwrap_err();
-        assert!(matches!(
-            error,
-            HyperlightError::GuestError(_, message)
-                if message == "Host response exceeds virtqueue capacity"
-        ));
+        assert!(
+            matches!(
+                error,
+                HyperlightError::GuestError(_, ref message)
+                    if message.starts_with("Host response exceeds virtqueue capacity")
+                        && message.contains("error message")
+            ),
+            "{error:?}"
+        );
+    });
+}
+
+#[test]
+fn oversized_mismatched_host_result_returns_transport_error() {
+    with_rust_uninit_sandbox(|mut sandbox| {
+        sandbox.register("HostNoOp", || "x".repeat(1024)).unwrap();
+        let mut sandbox = sandbox.evolve().unwrap();
+
+        let error = sandbox.call::<()>("RoundTripHostNoOp", ()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                HyperlightError::GuestError(_, ref message)
+                    if message.starts_with("Host response exceeds virtqueue capacity")
+                        && message.contains("type the guest declared")
+            ),
+            "{error:?}"
+        );
     });
 }
 
