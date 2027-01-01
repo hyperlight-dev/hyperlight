@@ -66,6 +66,11 @@ hl_ReturnValue *set_byte_array_to_zero(const hl_FunctionCall* params) {
   return hl_result_from_Bytes(x, input.len);
 }
 
+hl_ReturnValue *string_bytes(const hl_FunctionCall *params) {
+  hl_String s = params->parameters[0].value.String;
+  return hl_result_from_Bytes((const uint8_t *)s.data, s.len + 1);
+}
+
 int print_output(const char *message) {
   int res = printf_f("%s", message);
   return res;
@@ -353,7 +358,8 @@ int guest_function(const char *from_host) {
   strncat(guest_message, from_host, len);
 
   hl_Parameter params = {.tag = hl_ValueType_String,
-                         .value = {.String = guest_message}};
+                         .value = {.String = {.data = guest_message,
+                                              .len = strlen(guest_message)}}};
   const hl_FunctionCall host_call = {.function_name = "HostMethod1",
                                      .parameters = &params,
                                      .parameters_len = 1,
@@ -423,7 +429,8 @@ const char* guest_fn_checks_if_host_returns_string_value() {
   hl_Parameter params;
 
   params.tag = hl_ValueType_String;
-  params.value.String = guest_message;
+  params.value.String.data = guest_message;
+  params.value.String.len = strlen(guest_message);
 
   const hl_FunctionCall host_call = {.function_name = "HostAddStrings",
                                      .parameters = &params,
@@ -631,6 +638,7 @@ void hyperlight_main(void)
     // HYPERLIGHT_REGISTER_FUNCTION macro does not work for functions that return VecBytes,
     // so we use hl_register_function_definition directly
     hl_register_function_definition("SetByteArrayToZero", set_byte_array_to_zero, 1, (hl_ValueType[]){hl_ValueType_VecBytes}, hl_ValueType_VecBytes);
+    hl_register_function_definition("StringBytes", string_bytes, 1, (hl_ValueType[]){hl_ValueType_String}, hl_ValueType_VecBytes);
     HYPERLIGHT_REGISTER_FUNCTION("GuestMethod1", guest_function);
     HYPERLIGHT_REGISTER_FUNCTION("PrintOutput", print_output);
     HYPERLIGHT_REGISTER_FUNCTION("CheckLibcStubs", check_libc_stubs);

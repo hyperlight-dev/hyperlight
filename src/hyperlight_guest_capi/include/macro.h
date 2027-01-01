@@ -3,6 +3,19 @@
 
 #include "hyperlight_guest.h"
 
+// Wrapped functions get a String as `const char *`, cut at the first NUL.
+// Register directly to read `String.len`.
+#define HL_ARG_Int(v) (v).Int
+#define HL_ARG_UInt(v) (v).UInt
+#define HL_ARG_Long(v) (v).Long
+#define HL_ARG_ULong(v) (v).ULong
+#define HL_ARG_Float(v) (v).Float
+#define HL_ARG_Double(v) (v).Double
+#define HL_ARG_Bool(v) (v).Bool
+#define HL_ARG_String(v) (v).String.data
+#define HL_ARG_VecBytes(v) (v).VecBytes
+#define HL_ARG_ByteChunks(v) (v).ByteChunks
+
 // Generates a wrapper function called _call_<function_name> that
 // unwraps the argument from the hl_FunctionCall struct then calls the function
 //
@@ -32,7 +45,7 @@ hl_ValueType _##function##_parameter_types[] = { 0 }; \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1 \
+        HL_ARG_##arg1(function_call->parameters[0].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 1; \
@@ -43,8 +56,8 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1 }; \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 2; \
@@ -58,9 +71,9 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 3; \
@@ -75,10 +88,10 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 4; \
@@ -93,11 +106,11 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 5; \
@@ -113,12 +126,12 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5, \
-        function_call->parameters[5].value.arg6 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value), \
+        HL_ARG_##arg6(function_call->parameters[5].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 6; \
@@ -135,13 +148,13 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5, \
-        function_call->parameters[5].value.arg6, \
-        function_call->parameters[6].value.arg7 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value), \
+        HL_ARG_##arg6(function_call->parameters[5].value), \
+        HL_ARG_##arg7(function_call->parameters[6].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 7; \
@@ -159,14 +172,14 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5, \
-        function_call->parameters[5].value.arg6, \
-        function_call->parameters[6].value.arg7, \
-        function_call->parameters[7].value.arg8 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value), \
+        HL_ARG_##arg6(function_call->parameters[5].value), \
+        HL_ARG_##arg7(function_call->parameters[6].value), \
+        HL_ARG_##arg8(function_call->parameters[7].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 8; \
@@ -185,15 +198,15 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5, \
-        function_call->parameters[5].value.arg6, \
-        function_call->parameters[6].value.arg7, \
-        function_call->parameters[7].value.arg8, \
-        function_call->parameters[8].value.arg9 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value), \
+        HL_ARG_##arg6(function_call->parameters[5].value), \
+        HL_ARG_##arg7(function_call->parameters[6].value), \
+        HL_ARG_##arg8(function_call->parameters[7].value), \
+        HL_ARG_##arg9(function_call->parameters[8].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 9; \
@@ -213,16 +226,16 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5, \
-        function_call->parameters[5].value.arg6, \
-        function_call->parameters[6].value.arg7, \
-        function_call->parameters[7].value.arg8, \
-        function_call->parameters[8].value.arg9, \
-        function_call->parameters[9].value.arg10 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value), \
+        HL_ARG_##arg6(function_call->parameters[5].value), \
+        HL_ARG_##arg7(function_call->parameters[6].value), \
+        HL_ARG_##arg8(function_call->parameters[7].value), \
+        HL_ARG_##arg9(function_call->parameters[8].value), \
+        HL_ARG_##arg10(function_call->parameters[9].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 10; \
@@ -243,17 +256,17 @@ hl_ValueType _##function##_parameter_types[] = { hl_ValueType_##arg1, \
 hl_ReturnValue *_call_##function(const hl_FunctionCall *function_call) \
 { \
     return  hl_result_from_##return_type( function( \
-        function_call->parameters[0].value.arg1, \
-        function_call->parameters[1].value.arg2, \
-        function_call->parameters[2].value.arg3, \
-        function_call->parameters[3].value.arg4, \
-        function_call->parameters[4].value.arg5, \
-        function_call->parameters[5].value.arg6, \
-        function_call->parameters[6].value.arg7, \
-        function_call->parameters[7].value.arg8, \
-        function_call->parameters[8].value.arg9, \
-        function_call->parameters[9].value.arg10, \
-        function_call->parameters[10].value.arg11 \
+        HL_ARG_##arg1(function_call->parameters[0].value), \
+        HL_ARG_##arg2(function_call->parameters[1].value), \
+        HL_ARG_##arg3(function_call->parameters[2].value), \
+        HL_ARG_##arg4(function_call->parameters[3].value), \
+        HL_ARG_##arg5(function_call->parameters[4].value), \
+        HL_ARG_##arg6(function_call->parameters[5].value), \
+        HL_ARG_##arg7(function_call->parameters[6].value), \
+        HL_ARG_##arg8(function_call->parameters[7].value), \
+        HL_ARG_##arg9(function_call->parameters[8].value), \
+        HL_ARG_##arg10(function_call->parameters[9].value), \
+        HL_ARG_##arg11(function_call->parameters[10].value) \
     )); \
 } \
 uintptr_t _##function##_parameter_count = 11; \
