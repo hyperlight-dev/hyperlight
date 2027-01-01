@@ -21,7 +21,7 @@
     - [Dynamic Response Sizing](#dynamic-response-sizing)
     - [Type System Design](#type-system-design)
         - [Low Level API](#low-level-api)
-        - [Higher-Level API](#higher-level-api)
+        - [High-Level Virtqueue API](#high-level-virtqueue-api)
     - [Test Plan](#test-plan)
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
