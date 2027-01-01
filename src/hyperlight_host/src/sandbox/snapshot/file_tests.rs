@@ -2526,6 +2526,7 @@ fn save_replaces_descriptor_for_same_tag() {
     let mut sbox = create_test_sandbox();
     sbox.call::<String>("Echo", "first".to_string()).unwrap();
     let snap_first = sbox.snapshot().unwrap();
+    let gen_first = snap_first.snapshot_generation();
     sbox.call::<String>("Echo", "second".to_string()).unwrap();
     let snap_second = sbox.snapshot().unwrap();
     let gen_second = snap_second.snapshot_generation();
@@ -2533,15 +2534,32 @@ fn save_replaces_descriptor_for_same_tag() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
 
-    snap_first
+    let digest_first = snap_first
         .save(&path, &OciTag::new("latest").unwrap())
         .unwrap();
-    snap_second
+    let digest_second = snap_second
         .save(&path, &OciTag::new("latest").unwrap())
         .unwrap();
+    assert_ne!(digest_first, digest_second);
 
     let loaded = Snapshot::checked_load(&path, OciTag::new("latest").unwrap()).unwrap();
     assert_eq!(loaded.snapshot_generation(), gen_second);
+
+    let loaded_by_digest = Snapshot::checked_load(&path, digest_second).unwrap();
+    assert_eq!(loaded_by_digest.snapshot_generation(), gen_second);
+
+    let first_manifest_hex = digest_first.as_str().strip_prefix("sha256:").unwrap();
+    assert!(
+        path.join("blobs")
+            .join("sha256")
+            .join(first_manifest_hex)
+            .exists(),
+        "replaced manifest blob should remain on disk as an orphan"
+    );
+    let err = unwrap_err_snapshot(Snapshot::load(&path, digest_first.clone()));
+    assert_err_contains(err, "no manifest with digest");
+    let err = unwrap_err_snapshot(Snapshot::checked_load(&path, digest_first.clone()));
+    assert_err_contains(err, "no manifest with digest");
 
     let index: Value =
         serde_json::from_slice(&std::fs::read(path.join("index.json")).unwrap()).unwrap();
@@ -2554,6 +2572,23 @@ fn save_replaces_descriptor_for_same_tag() {
         })
         .collect();
     assert_eq!(entries.len(), 1, "expected one descriptor for tag 'latest'");
+
+    let aliased = dir.path().join("store_aliased");
+    let aliased_first = snap_first
+        .save(&aliased, &OciTag::new("latest").unwrap())
+        .unwrap();
+    assert_eq!(aliased_first, digest_first);
+    snap_first
+        .save(&aliased, &OciTag::new("keep").unwrap())
+        .unwrap();
+    snap_second
+        .save(&aliased, &OciTag::new("latest").unwrap())
+        .unwrap();
+
+    let loaded_first = Snapshot::checked_load(&aliased, aliased_first).unwrap();
+    assert_eq!(loaded_first.snapshot_generation(), gen_first);
+    let loaded_latest = Snapshot::checked_load(&aliased, OciTag::new("latest").unwrap()).unwrap();
+    assert_eq!(loaded_latest.snapshot_generation(), gen_second);
 }
 
 /// `save` creates the leaf directory but requires its parent chain to

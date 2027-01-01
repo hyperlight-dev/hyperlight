@@ -316,8 +316,8 @@ impl Snapshot {
     /// [`Snapshot::load`].
     ///
     /// Returns the [`OciDigest`] of the manifest that was written,
-    /// which [`Snapshot::load`] accepts as a stable handle to
-    /// this exact snapshot.
+    /// which [`Snapshot::load`] accepts to select this exact snapshot
+    /// while a descriptor for it remains in `index.json`.
     ///
     /// # `path`
     ///
@@ -335,10 +335,13 @@ impl Snapshot {
     /// [`Snapshot::load`] can load the snapshot back by this tag.
     ///
     /// A tag points to one snapshot at a time. If the layout has a
-    /// snapshot under this tag, the tag is moved to the new snapshot.
-    /// The old snapshot's data stays on disk, reachable by its
-    /// digest but not by this tag. Snapshots under other tags are
-    /// untouched.
+    /// snapshot under this tag, its descriptor in `index.json` is
+    /// replaced with the new snapshot. Because [`Snapshot::load`] only
+    /// resolves manifests listed in `index.json`, the old snapshot
+    /// cannot be loaded by this tag or by its digest unless another
+    /// `index.json` entry, such as another tag, still references it.
+    /// Any blobs left unreferenced stay on disk as orphans. Snapshots
+    /// under other tags are untouched.
     ///
     /// # Immutable blob store
     ///
@@ -742,8 +745,9 @@ impl Snapshot {
     /// # `reference`
     ///
     /// Determines which snapshot in the layout to load, given as
-    /// either an [`OciTag`] or an [`OciDigest`]. Loading fails if no
-    /// snapshot in the layout has the given tag or digest.
+    /// either an [`OciTag`] or an [`OciDigest`]. Both resolve against
+    /// the manifest descriptors listed in `index.json`. Loading fails
+    /// if no entry in `index.json` matches the given tag or digest.
     ///
     /// # Portability
     ///
