@@ -46,6 +46,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
+* Add `Snapshot::required_host_functions`, which lists the name, parameter
+  types and return types of each host function a snapshot needs.
 
 ### Changed
 * **Breaking:** Exhaustive matches on `hyperlight_common::transport::MsgKind`

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 pub(crate) use file::host_cpu_vendor_golden_tag;
 pub use file::reference::{OciDigest, OciReference, OciTag};
+use hyperlight_common::flatbuffer_wrappers::host_function_definition::HostFunctionDefinition;
 use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
 use hyperlight_common::layout::{
     SCRATCH_TOP_GVA, io_page, scratch_base_gpa, scratch_base_gva, scratch_reserved_top_gpa,
@@ -1127,6 +1128,38 @@ impl Snapshot {
         }))
     }
 
+    /// Returns the host functions that a sandbox must register before it can
+    /// use this snapshot.
+    ///
+    /// These are the functions registered when the snapshot was taken,
+    /// including the default `HostPrint`. Each one must be registered under
+    /// the same name with the same parameter and return types. Extra functions
+    /// are allowed.
+    ///
+    /// The order is unspecified. The slice is empty if the snapshot needs no
+    /// host functions.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use hyperlight_host::sandbox::snapshot::Snapshot;
+    /// # fn example(snapshot: &Snapshot) {
+    /// for function in snapshot.required_host_functions() {
+    ///     println!(
+    ///         "{}: {:?} -> {:?}",
+    ///         function.function_name, function.parameter_types, function.return_types
+    ///     );
+    /// }
+    /// # }
+    /// ```
+    pub fn required_host_functions(&self) -> &[HostFunctionDefinition] {
+        self.state
+            .host_functions
+            .host_functions
+            .as_deref()
+            .unwrap_or_default()
+    }
+
     /// Generation number assigned to this snapshot when it was taken.
     pub(crate) fn snapshot_generation(&self) -> u64 {
         self.state.snapshot_generation
@@ -1197,18 +1230,10 @@ impl Snapshot {
         &self,
         provided: &crate::sandbox::host_funcs::FunctionRegistry,
     ) -> Result<()> {
-        let required = match &self.state.host_functions.host_functions {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        if required.is_empty() {
-            return Ok(());
-        }
-
         let mut missing: Vec<String> = Vec::new();
         let mut signature_mismatches: Vec<String> = Vec::new();
 
-        for req in required {
+        for req in self.required_host_functions() {
             match provided.function_signature(&req.function_name) {
                 // Function name is absent from the provided registry.
                 None => missing.push(req.function_name.clone()),
