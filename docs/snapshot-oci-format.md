@@ -181,6 +181,11 @@ entrypoint bounds). The caller is responsible for trusting the source.
 A reference that matches no manifest, or a tag that matches more than
 one manifest in `index.json`, is rejected.
 
+A sandbox can use a snapshot only if it registers every host function the
+snapshot records, with matching parameter and return types.
+`snapshot.required_host_functions()` lists them, so a host can check a loaded
+snapshot before building a sandbox from it.
+
 `snapshot.load_in_lineage(path, reference)` loads an ancestor or descendant.
 One snapshot must list the other's ID in `bases`. A capture after restore
 inherits the restored snapshot's ID and ancestors. Metadata-only copies keep

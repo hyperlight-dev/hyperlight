@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::file::digest::HashState;
-use crate::func::Registerable;
+use crate::func::{HostFunctionDefinition, Registerable, ValueType};
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemory as _};
 use crate::sandbox::snapshot::{
     OciDigest, OciReference, OciTag, Snapshot, SnapshotBlob, SnapshotMemory,
@@ -4382,6 +4382,37 @@ fn round_trip_preserves_tuple_return_types() {
 }
 
 #[test]
+fn required_host_functions_survive_save_and_load() {
+    let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+        .host_function("Add", |a: i32, b: i32| a + b)
+        .host_function("Pair", || (1u32, true))
+        .host_function("Notify", |_: String| ())
+        .build()
+        .unwrap();
+    let snap = sbox.snapshot().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layout");
+    let tag = OciTag::new("latest").unwrap();
+    snap.save(&path, &tag).unwrap();
+    let loaded = Snapshot::checked_load(&path, tag).unwrap();
+
+    let definition = |name: &str, parameters: Vec<ValueType>, returns: Vec<ValueType>| {
+        HostFunctionDefinition::new(name.to_string(), parameters, returns)
+    };
+    let expected = [
+        definition("Add", vec![ValueType::Int; 2], vec![ValueType::Int]),
+        definition("HostPrint", vec![ValueType::String], vec![ValueType::Int]),
+        definition("Notify", vec![ValueType::String], vec![]),
+        definition("Pair", vec![], vec![ValueType::UInt, ValueType::Bool]),
+    ];
+    for snapshot in [snap.as_ref(), &loaded] {
+        let mut required = snapshot.required_host_functions().to_vec();
+        required.sort_by(|a, b| a.function_name.cmp(&b.function_name));
+        assert_eq!(required, expected);
+    }
+}
+
+#[test]
 fn snapshot_with_no_host_functions_round_trips() {
     let snap = create_snapshot();
     let dir = tempfile::tempdir().unwrap();
@@ -4398,6 +4429,7 @@ fn snapshot_with_no_host_functions_round_trips() {
     assert!(cfg["host_functions"].as_array().unwrap().is_empty());
 
     let loaded = Snapshot::load(&path, OciTag::new("latest").unwrap()).unwrap();
+    assert!(loaded.required_host_functions().is_empty());
     let _ = Sandbox::from_snapshot(Arc::new(loaded), HostFunctions::default(), None).unwrap();
 }
 
