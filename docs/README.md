@@ -29,6 +29,7 @@ This project is composed internally of several components, depicted in the below
 * [How code gets executed in a VM](./hyperlight-execution-details.md)
 * [How to build a Hyperlight guest binary](./how-to-build-a-hyperlight-guest-binary.md)
 * [Hyperlight threat model](./threat-model.md)
+* [Hypervisor vs. process isolation (AppContainer and Low IL)](./hypervisor-vs-process-isolation.md)
 * [Technical requirements document](./technical-requirements-document.md)
 
 ## For developers
