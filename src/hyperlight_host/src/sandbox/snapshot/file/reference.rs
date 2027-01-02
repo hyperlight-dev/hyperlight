@@ -97,7 +97,8 @@ impl fmt::Display for OciTag {
 
 /// A sha256 content digest in canonical `sha256:<64 lowercase hex>`
 /// form, identifying one snapshot by the bytes of its manifest.
-/// Names that snapshot for loading even when no tag points at it.
+/// Selects any matching manifest descriptor listed in `index.json`,
+/// whether or not it carries a tag annotation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OciDigest(String);
 
